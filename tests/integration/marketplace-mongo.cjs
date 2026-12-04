@@ -85,7 +85,12 @@ async function run(){
  await pass("bounded catalogue pages contain every public product once and honor current stock",async()=>{
   const ids=Array.from({length:64},()=>new mongoose.Types.ObjectId());
   const docs=ids.map((_id,i)=>({_id,name:"Catalogue fixture "+i,slug:"page-"+i,sku:"PAGE-"+i,price:400+i,stock:6,isActive:true}));
+  docs[0].purchaseCost=25;
+  docs[0].creationDigest="private fixture digest";
   await Product.collection.insertMany(docs);
+  const Review=require("../../models/Review");
+  const reviews=[{user:alice._id,rating:4,createdAt:new Date(1)},{user:bob._id,rating:5,createdAt:new Date(2)}];
+  await Review.collection.insertMany(reviews.map(row=>({...row,product:ids[0],name:"Fixture",comment:"Fixture review only",verified:true})));
   try {
    const url=base.replace("/marketplace","/products");
    const read=async path=>{
@@ -96,6 +101,18 @@ async function run(){
    };
    const first=await read("?view=page&limit=8");
    assert.equal(first.products.length,8);
+   const reviewed=first.products[0];
+   assert.deepEqual(reviewed.reviews.map(row=>row.rating),[5,4]);
+   assert.equal(reviewed.rating,4.5);
+   assert.equal(reviewed.reviewCount,2);
+   assert.equal(reviewed.purchaseCost,undefined);
+   assert.equal(reviewed.creationDigest,undefined);
+   assert.deepEqual(first.products[1].reviews,[]);
+   assert.deepEqual((await read("")).products.find(p=>p.id===reviewed.id),reviewed);
+   // Detail GET retains product defaults for legacy rows, with identical review contracts.
+   const detail=(await read("/"+reviewed.id)).product;
+   assert.deepEqual(detail.reviews,reviewed.reviews);
+   assert.equal(detail.rating,reviewed.rating);
    let page=first,seen=first.products.map(p=>p.id);
    while(page.nextCursor) {
     assert.ok(seen.length<=64);
@@ -119,7 +136,7 @@ async function run(){
     measures.push({pageSize,medianHttpMs:+elapsed.sort((a,b)=>a-b)[3].toFixed(2),documentsExamined:plan.totalDocsExamined,keysExamined:plan.totalKeysExamined,dbMs:plan.executionTimeMillis});
    }
    console.log("CATALOGUE_FIXTURE_MEASUREMENTS",JSON.stringify(measures));
-  } finally {await Product.collection.deleteMany({_id:{$in:ids}});}
+  } finally {await Review.collection.deleteMany({product:ids[0]});await Product.collection.deleteMany({_id:{$in:ids}});}
  });
  await pass("supplier draft/submission stays private until explicit admin approval and publication",async()=>{const r=await S.saveDraft(alice,null,{draft:fixture.draft});assert.equal(await Product.countDocuments({isActive:true}),0);const submitted=await S.submit(alice,r.listing.id,{revision:r.listing.revision});const denied=await request(`/admin/listings/${r.listing.id}/review`,{actor:alice,method:"POST",body:{revision:submitted.listing.revision,decision:"published",prices:fixture.prices,reason:"Not allowed"}});assert.equal(denied.status,403);listing=(await S.review(admin,r.listing.id,{revision:submitted.listing.revision,decision:"published",prices:fixture.prices,reason:"Synthetic supplier amount500, customer550, tax0 fixture reviewed."})).listing;product=await Product.findById(listing.productId).select("+marketplaceAccount +marketplaceCommercial +marketplaceListing");assert.equal(product.variantPrices[0].customerUnitAmount,55000);assert.equal(product.marketplaceCommercial.variants[0].supplierUnitAmount,50000);});
  await pass("customer catalogue and model serialization exclude supplier commercial and bank data",async()=>{const r=await fetch(base.replace("/marketplace",`/products/${product._id}`));assert.equal(r.status,200);const text=await r.text();for(const privateKey of ["supplierUnitAmount","marketplaceCommercial","termsDigest","supplierPromotionMaximumPaise","accountNumber"])assert.ok(!text.includes(privateKey),privateKey);assert.ok(!JSON.stringify(product).includes("supplierUnitAmount"));});

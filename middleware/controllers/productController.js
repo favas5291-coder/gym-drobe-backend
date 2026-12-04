@@ -28,7 +28,7 @@ const {
 const Supplier = require("../../models/Supplier");
 
 const {
-  attachReviews,
+  attachReviews, publicReview, publicReviewsLookup, withPublicReviews,
 } = require("../../utils/productReviews");
 
 const own = (object, key) =>
@@ -1783,27 +1783,39 @@ async function validateSupply(
 }
 
 const publicReads = new Map();
-const publicProjection = "-supplier -purchaseCost -fulfillment -meeshoProductLink -marketplaceAccount -marketplaceListing -marketplaceCommercial";
+// Aggregation does not apply Mongoose's select:false defaults.
+const publicProjection = Object.fromEntries(
+  Object.entries(Product.schema.paths)
+    .filter(([, path]) => path.options.select === false)
+    .map(([name]) => [name, 0])
+);
 
 async function readPublicCatalogue(page) {
   const started = performance.now();
   const filter = { isActive: true };
   if (page?.after) filter._id = { $gt: new mongoose.Types.ObjectId(page.after) };
-  const query = Product.find(filter, publicProjection);
-  if (page) query.sort({ _id: 1 }).limit(page.size + 1);
-  const rows = await query.lean();
+  const pipeline = [{ $match: filter }];
+  if (page) pipeline.push({ $sort: { _id: 1 } }, { $limit: page.size + 1 });
+  pipeline.push({ $project: publicProjection }, publicReviewsLookup());
+
+  let rows;
+  try {
+    rows = await Product.aggregate(pipeline);
+    rows = rows.map(product => withPublicReviews(product, product.reviews.map(publicReview)));
+  } catch (error) {
+    // A popular product's combined review history can exceed a MongoDB
+    // result document's size limit. Preserve the full legacy response.
+    if (![10334, 4568, 3448600].includes(error.code)) throw error;
+    const query = Product.find(filter, publicProjection);
+    if (page) query.sort({ _id: 1 }).limit(page.size + 1);
+    rows = await attachReviews(await query.lean());
+  }
+  const read = performance.now();
   const hasMore = Boolean(page && rows.length > page.size);
   const products = hasMore ? rows.slice(0, page.size) : rows;
-  const productsRead = performance.now();
-  const reviewed = await attachReviews(products);
-  const reviewsRead = performance.now();
-  const body = { success: true, count: reviewed.length, products: reviewed.map(product => serializeProduct(product)) };
+  const body = { success: true, count: products.length, products: products.map(product => serializeProduct(product)) };
   if (page) body.nextCursor = hasMore ? String(products.at(-1)._id) : null;
-  const timing = [
-    `products;dur=${(productsRead - started).toFixed(1)}`,
-    `reviews;dur=${(reviewsRead - productsRead).toFixed(1)}`,
-    `serialize;dur=${(performance.now() - reviewsRead).toFixed(1)}`,
-  ].join(", ");
+  const timing = `catalogue;dur=${(read - started).toFixed(1)}, serialize;dur=${(performance.now() - read).toFixed(1)}`;
   return { body, timing };
 }
 

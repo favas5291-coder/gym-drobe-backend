@@ -37,36 +37,35 @@ async function attachReviews(products) {
     grouped.get(key).push(publicReview(row));
   }
 
-  return products.map((product) => {
-    const data =
-      typeof product.toObject === "function"
-        ? product.toObject()
-        : product;
+  return products.map(product => withPublicReviews(product, grouped.get(String(product._id)) || []));
+}
 
-    const reviews =
-      grouped.get(String(product._id)) || [];
+function withPublicReviews(product, reviews) {
+  const data = typeof product.toObject === "function" ? product.toObject() : product;
+  const rating = reviews.length
+    ? Math.round(reviews.reduce((sum, row) => sum + row.rating, 0) / reviews.length * 10) / 10
+    : 0;
+  return { ...data, reviews, rating, reviewCount: reviews.length };
+}
 
-    const rating = reviews.length
-      ? Math.round(
-          (reviews.reduce(
-            (sum, review) => sum + review.rating,
-            0,
-          ) /
-            reviews.length) *
-            10,
-        ) / 10
-      : 0;
-
-    return {
-      ...data,
-      reviews,
-      rating,
-      reviewCount: reviews.length,
-    };
-  });
+function publicReviewsLookup() {
+  return {
+    $lookup: {
+      from: Review.collection.name,
+      localField: "_id",
+      foreignField: "product",
+      pipeline: [
+        { $sort: { createdAt: -1 } },
+        { $project: { user: 1, name: 1, rating: 1, comment: 1, verified: 1, createdAt: 1, updatedAt: 1 } },
+      ],
+      as: "reviews",
+    },
+  };
 }
 
 module.exports = {
   publicReview,
+  publicReviewsLookup,
+  withPublicReviews,
   attachReviews,
 };
