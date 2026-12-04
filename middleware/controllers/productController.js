@@ -746,6 +746,14 @@ function normalizePayload(body) {
     }
   }
 
+  if (own(body, "codAdvancePaise")) {
+    const amount = body.codAdvancePaise;
+    if (amount != null && (!Number.isSafeInteger(amount) || amount < 100 || amount > 10000000000)) {
+      throw httpError(400, "Enter a COD advance of at least ₹1 in whole paise.");
+    }
+    result.codAdvancePaise = amount;
+  }
+
   if (own(body, "price")) {
     result.price = number(
       body.price,

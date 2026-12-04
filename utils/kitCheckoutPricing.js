@@ -1,3 +1,4 @@
+const { codAdvancePaise, hasProductAdvance } = require("./codAdvance");
 const {
   selectedProductImage,
 } = require("./productImages");
@@ -186,8 +187,9 @@ function snapshotItem(
       color,
     ),
 
-    originalPrice: getOriginalPrice(product),
-    price: getDiscountedPrice(product),
+    codAdvancePaise: product.codAdvancePaise,
+    originalPrice: getOriginalPrice(product, size, color),
+    price: getDiscountedPrice(product, size, color),
     discount: Number(product.discount || 0),
 
     quantity,
@@ -803,7 +805,7 @@ function buildKitCheckoutPricing({
 
   const payNow =
     paymentMethod === "cod-partial"
-      ? Math.round(merchandise / 10)
+      ? codAdvancePaise(merchandise, purchasedItems)
       : paymentMethod === "cod" ? 0 : total;
 
   if (paymentMethod !== "cod" && payNow < 100) {
@@ -834,10 +836,8 @@ function buildKitCheckoutPricing({
       amountToPayNow: payNow / 100,
       amountDue: (total - payNow) / 100,
 
-      advancePercentage:
-        paymentMethod === "cod-partial"
-          ? 10
-          : 0,
+      ...(paymentMethod === "cod-partial" && hasProductAdvance(purchasedItems) ? { advanceBasis: "product" } : {}),
+      advancePercentage: paymentMethod === "cod-partial" && !hasProductAdvance(purchasedItems) ? 10 : 0,
     },
 
     previewOnly: true,

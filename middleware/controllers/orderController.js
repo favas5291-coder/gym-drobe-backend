@@ -1,3 +1,4 @@
+const { codAdvancePaise } = require("../../utils/codAdvance");
 const { standardCod } = require("../../utils/standardCod");
 const {
   returnPolicyIssue,
@@ -679,9 +680,7 @@ function paymentState(
       "COD advance",
     );
 
-    const expectedAdvance = Math.round(
-      merchandise / 10,
-    );
+    const expectedAdvance = codAdvancePaise(merchandise, order.items);
 
     if (
       advance <= 0 ||

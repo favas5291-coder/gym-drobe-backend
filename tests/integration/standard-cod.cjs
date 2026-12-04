@@ -42,6 +42,8 @@ module.exports = async function standardCodAcceptance({ base, admin, alice, bob,
     assert.equal(refused.data.code, "COD_PINCODE_UNAVAILABLE");
     const { quote } = success(await post("/checkout/quote", body));
     body.expectedTotal = quote.pricing.finalTotal;
+    assert.equal(quote.standardCodAvailable, true);
+    assert.equal(quote.purchaseEnabled, false);
     assert.equal(quote.payment.amountToPayNow, 0);
     assert.equal(quote.payment.amountDue, body.expectedTotal);
     assert.equal(quote.payment.advancePercentage, 0);

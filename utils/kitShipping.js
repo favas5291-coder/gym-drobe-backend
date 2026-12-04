@@ -1,4 +1,5 @@
 "use strict";
+const { codAdvancePaise } = require("./codAdvance");
 
 const { reference, confirmedDate, dayRange } = require("./kitDefinitions");
 const MAX_PAISE = 10000000000;
@@ -141,7 +142,7 @@ function buildKitShippingQuote({ quote, products = [], kits = [], plans = [], pr
   const parcelMerchandise = selected.map(row => row.merchandisePaise);
   if (!whole(merchandise) || parcelMerchandise.reduce((sum, value) => sum + value, 0) !== merchandise) return blocked(["Component payment allocations do not match the merchandise total."]);
   const cod = quote.payment.method === "cod-partial";
-  const advances = distribute(cod ? Math.round(merchandise / 10) : 0, parcelMerchandise);
+  const advances = distribute(cod ? codAdvancePaise(merchandise, quote.items) : 0, parcelMerchandise);
   let shippingPaise = 0; let expiry = Infinity;
   const shipments = [];
   for (const [index, entry] of selected.entries()) {

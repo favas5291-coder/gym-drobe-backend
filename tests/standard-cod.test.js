@@ -42,3 +42,13 @@ test("new zero-advance, legacy partial and prepaid quotes use their own collecti
   assert.equal(standardCod({ payment: { method: "cod-partial" }, metadata: { version: "cod-1" } }), false);
   assert.equal(standardCod({ payment: { method: "cod" }, metadata: { version: "cod-1" } }), true);
 });
+
+test("fixed advances are capped at discounted merchandise and cannot be bypassed using full COD", () => {
+  const { codAdvancePaise } = require("../utils/codAdvance");
+  const items = [{ price: 100, quantity: 2, codAdvancePaise: 9900 }, { price: 200, quantity: 1 }];
+  assert.equal(codAdvancePaise(30000, items), 16500);
+  const product = { _id: "507f1f77bcf86cd799439011", category: "Clothing", codAdvancePaise: 9900 };
+  const input = { settings: defaultShippingSettings(), pricing: { subtotal: 100, couponDiscount: 0, totalAfterCoupon: 100 },
+    items: [{ product: product._id, price: 100, quantity: 1 }], products: [product], pincode: "673001", paymentMethod: "cod" };
+  assert.throws(() => shippingWithRecord().priceCheckoutShipping(input), { code: "COD_ADVANCE_REQUIRED" });
+});

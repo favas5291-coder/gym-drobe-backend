@@ -1,3 +1,4 @@
+const { codAdvancePaise, hasProductAdvance } = require("../../utils/codAdvance");
 const { assertCodCoverage } = require("../../utils/standardCod");
 const { checkoutDelivery } = require("../../utils/checkoutDelivery");
 const { customerOwner, customerFilter } = require("../../utils/customerAccess");
@@ -386,7 +387,7 @@ function fail(
   });
 }
 
-function advance(pricing) {
+function advance(pricing, items) {
   const total =
     cents(
       pricing.finalTotal,
@@ -400,7 +401,7 @@ function advance(pricing) {
     );
 
   const amount =
-    Math.round(merchandise / 10);
+    codAdvancePaise(merchandise, items);
 
   if (merchandise > total) {
     throw problem(
@@ -411,7 +412,7 @@ function advance(pricing) {
   }
 
   return {
-    advancePercentage: 10,
+    advancePercentage: hasProductAdvance(items) ? 0 : 10,
     advanceAmount: amount / 100,
     amountDue: (total - amount) / 100,
   };
@@ -451,9 +452,9 @@ function payable(order) {
     (
       amount !==
         cents(
-          advance(order.pricing).advanceAmount,
+          advance(order.pricing, order.items).advanceAmount,
         ) ||
-      payment.advancePercentage !== 10
+      payment.advancePercentage !== (hasProductAdvance(order.items) ? 0 : 10)
     )
   ) {
     throw problem(
@@ -1024,6 +1025,7 @@ async function snapshot(body, session) {
           ),
 
         product: product._id,
+        codAdvancePaise: product.codAdvancePaise,
         legacyId:
           product.legacyId ?? null,
 
@@ -1258,6 +1260,7 @@ function quote(order) {
           item.selectedColor ?? null,
           item.quantity,
           cents(item.price),
+          ...(item.codAdvancePaise == null ? [] : [item.codAdvancePaise]),
         ],
       )
       .sort(
@@ -1482,7 +1485,7 @@ function recordPayment(order, payment) {
       amountsReconciled: true,
 
       advancePercentage:
-        cod ? 10 : 0,
+        cod ? order.payment.advancePercentage : 0,
 
       advanceAmount:
         cod ? paid / 100 : 0,
@@ -2320,10 +2323,6 @@ async function createRazorpayOrder(
         },
       );
 
-    if (!order && body.paymentMethod === "cod-partial" && process.env.STANDARD_COD_ENABLED === "true") {
-      throw problem(409, "Refresh checkout to use standard cash on delivery.", "COD_ADVANCE_RETIRED");
-    }
-
     if (order) {
       if (
         order.payment.method !==
@@ -2455,11 +2454,14 @@ async function createRazorpayOrder(
       );
     }
 
+    const partial = advance(current.pricing, current.items);
+    if (body.paymentMethod === "cod-partial" &&
+        (hasProductAdvance(current.items) || body.expectedAdvanceAmount != null) &&
+        (body.expectedAdvanceAmount == null || cents(body.expectedAdvanceAmount) !== cents(partial.advanceAmount))) {
+      throw problem(409, "Review the current COD advance before paying.", "CHECKOUT_ADVANCE_CHANGED");
+    }
+
     if (!order) {
-      const partial =
-        advance(
-          current.pricing,
-        );
 
       if (
         body.paymentMethod ===
@@ -2573,7 +2575,7 @@ async function createRazorpayOrder(
                   advancePercentage:
                     body.paymentMethod ===
                     "cod-partial"
-                      ? 10
+                      ? partial.advancePercentage
                       : 0,
 
                   advanceAmount:
@@ -3366,7 +3368,7 @@ async function finalizeCapturedPayment(
 
             current.payment.method ===
             "cod-partial"
-              ? `10% COD advance received. Remaining ₹${current.payment.amountDue} is due on delivery.`
+              ? `COD advance received. Remaining ₹${current.payment.amountDue} is due on delivery.`
               : "Online payment verified. Order confirmed by GymDrobe.",
           );
 

@@ -1,4 +1,5 @@
 "use strict";
+const { codAdvancePaise } = require("./codAdvance");
 
 // Backend-only loader.
 // Raw product records must never be returned to customers.
@@ -443,7 +444,7 @@ async function loadCheckoutReview(body) {
 
       const now =
         method === "cod-partial"
-          ? Math.round(merchandise / 10)
+          ? codAdvancePaise(merchandise, quote.items)
           : total;
 
       quote.pricing.shipping =
@@ -516,6 +517,12 @@ async function loadCheckoutReview(body) {
         quote.items,
         ordinaryPincode,
       );
+
+    if (method === "cod" && quote.deliveryReview.ready) {
+      assertCodCoverage(body, ordinaryPincode, true);
+      quote.standardCodAvailable = true;
+      quote.notice = "Cash on delivery is available for this selection and pincode.";
+    }
 
     if (
       !quote.deliveryReview.available

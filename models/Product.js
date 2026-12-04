@@ -724,6 +724,13 @@ const productSchema = new mongoose.Schema(
       maxlength: 50,
     },
 
+    codAdvancePaise: {
+      type: Number,
+      min: 100,
+      max: 10000000000,
+      validate: value => value == null || Number.isSafeInteger(value),
+    },
+
     price: {
       type: Number,
       required: true,

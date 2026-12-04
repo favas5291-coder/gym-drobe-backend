@@ -125,7 +125,7 @@ async function submit(actor,lid,input){return transaction(async s=>{const {l,a}=
 function stockShape(rows){const colors=[...new Set(rows.map(v=>v.color).filter(Boolean))],sizes=[...new Set(rows.map(v=>v.size).filter(Boolean))];const variants={};for(const v of rows){if(colors.length){if(sizes.length){variants[v.color] ||= {};variants[v.color][v.size]=v.stock;}else variants[v.color]=v.stock;}else if(sizes.length)variants[v.size]=v.stock;}return {colors,sizes,variants,stock:rows.reduce((n,v)=>n+v.stock,0)};}
 async function review(actor,lid,input) {
   actorRequired(actor,true);
-  D.object(input,["revision","decision","reason","prices","content"],"Listing review");
+  D.object(input,["revision","decision","reason","prices","content","codAdvancePaise"],"Listing review");
   if(!["approved","published","changes-requested","rejected","paused","archived"].includes(input.decision))D.fail("Choose review decision.");
   const reason=D.text(input.reason,"review reason",1000,3);
   return transaction(async session=>{
@@ -139,6 +139,15 @@ async function review(actor,lid,input) {
       draft=D.draft({...draft,...input.content},true);
       const prices=D.reviewPrices(draft,input.prices);
       const candidate={...draft,variants:prices,terms:a.terms,termsDigest:a.termsDigest,approvedBy:String(actor._id),approvedAt:new Date(),offerRevision:l.offerRevision+1};
+      // Older review clients omit this optional field. Keep the last reviewed
+      // policy when approving or republishing; an explicit null clears it.
+      const prior = l.approvedCandidate || l.live;
+      if (Object.hasOwn(input, "codAdvancePaise")) {
+        candidate.codAdvancePaise = input.codAdvancePaise === null ? null :
+          D.integer(input.codAdvancePaise, "COD advance in paise", 100);
+      } else if (prior && Object.hasOwn(prior, "codAdvancePaise")) {
+        candidate.codAdvancePaise = prior.codAdvancePaise;
+      }
       l.approvedCandidate=candidate;
       if(input.decision==="published"){
         const product=l.product?await Product.findById(l.product).select("+marketplaceCommercial +marketplaceAccount").session(session):new Product();
@@ -154,6 +163,7 @@ async function review(actor,lid,input) {
           brand:draft.brand,category:draft.category,description:draft.description,images:draft.images,image:draft.images[0],colorImages:draft.variantImages,
           material:draft.material,specifications:{...draft.specifications,"Size chart":draft.sizeChart,Manufacturer:draft.manufacturer,Origin:draft.origin,Warranty:draft.warranty,"Packaged weight (grams)":String(draft.weightGrams),"Package dimensions (cm)":`${draft.dimensionsCm.length} × ${draft.dimensionsCm.width} × ${draft.dimensionsCm.height}`,...(draft.batch?{Batch:draft.batch,Expiry:draft.expiryDate}:{})},
           careInstructions:draft.careInstructions,returnPolicy:draft.returnConditions,returnConditions:draft.returnConditions,returnsEligible:draft.returnsEligible,returnWindowDays:draft.returnWindowDays,returnRequestTypes:draft.returnRequestTypes,
+          ...(Object.hasOwn(candidate, "codAdvancePaise") ? {codAdvancePaise: candidate.codAdvancePaise} : {}),
           ...shape,price:min/100,discount:0,isActive:true,supplier:a.supplier,marketplaceAccount:a._id,marketplaceListing:l._id,
           marketplaceCommercial:{...candidate,variants:rows,supplierId:String(a.supplier)},
           variantPrices:rows.map(row=>({size:row.size,color:row.color,customerUnitAmount:row.customerUnitAmount,mrpUnitAmount:row.mrpUnitAmount,taxInclusive:true})),
