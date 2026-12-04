@@ -1,6 +1,8 @@
 const express = require("express");
 
 const {
+  getProductDetail,
+  getCatalogueCards,
   getProducts,
   getProductById,
   getAdminProducts,
@@ -51,7 +53,7 @@ router.post("/source-preview", protect, async (req,res) => {
 });
 
 // Public catalogue.
-router.get("/", getProducts);
+router.get("/", getCatalogueCards, getProducts);
 
 // Named admin routes must come before /admin/:id.
 router.get(
@@ -115,7 +117,7 @@ router.delete(
 );
 
 // Product details.
-router.get("/:id", getProductById);
+router.get("/:id", getProductDetail, getProductById);
 
 // Update product.
 router.put(
