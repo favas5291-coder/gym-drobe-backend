@@ -10,6 +10,9 @@ on:
       - tests/startup-performance.test.js
       - utils/initializeIndexes.js
       - utils/productReviews.js
+      - utils/catalogueCards.js
+      - utils/publicReviewSummary.js
+      - routes/productRoutes.js
       - server.js
       - .github/workflows/backend-catalogue.yml
   workflow_dispatch:
