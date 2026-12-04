@@ -2,19 +2,24 @@ const { Types } = require("mongoose");
 const Product = require("../models/Product");
 const { reviewSummaryLookup, publicReviewSummary } = require("./publicReviewSummary");
 
+const { caps, homePlacementPipeline, placedRows } = require("./homeCardPlacements");
+
 const genders = new Set(["men", "women", "unisex"]);
-const accepted = new Set(["view", "limit", "after", "category", "gender"]);
+const accepted = new Set(["view", "limit", "after", "category", "gender", "placement"]);
 
 function invalidRequest() {
   return Object.assign(new Error("Invalid catalogue card filters or cursor."), { status: 400 });
 }
 
 function cardPage(query) {
-  const { limit = "8", after } = query;
+  const { placement, after } = query;
+  if (placement !== undefined && (typeof placement !== "string" || !Object.hasOwn(caps, placement) ||
+      after !== undefined || query.gender !== undefined || query.category !== undefined)) throw invalidRequest();
+  const limit = query.limit ?? String(placement ? caps[placement] : 8);
   const category = query.category;
   const gender = typeof query.gender === "string" ? query.gender.toLowerCase() : query.gender;
   if (Object.keys(query).some(key => !accepted.has(key)) ||
-      typeof limit !== "string" || !/^[1-9]\d?$/.test(limit) || Number(limit) > 24 ||
+      typeof limit !== "string" || !/^[1-9]\d?$/.test(limit) || Number(limit) > (placement ? caps[placement] : 24) ||
       (category !== undefined && (typeof category !== "string" || !category.trim() ||
         category.length > 100 || /[,\x00-\x1f\x7f]/.test(category))) ||
       (gender !== undefined && !genders.has(gender))) throw invalidRequest();
@@ -29,7 +34,7 @@ function cardPage(query) {
     if (!parts) throw invalidRequest();
     cursor = { rank: Number(parts[1]), id: new Types.ObjectId(parts[2]) };
   }
-  return { match, limit: Number(limit), cursor };
+  return { match, limit: Number(limit), cursor, placement };
 }
 
 // A card carries what the grid displays, including swatch and hover photos.
@@ -69,8 +74,11 @@ function catalogueCardPipeline({ match, cursor, limit }) {
 
 async function readCatalogueCards(query) {
   const page = cardPage(query);
-  const [{ rows, totals }] = await Product.aggregate(catalogueCardPipeline(page))
-    .collation({ locale: "en", strength: 2 });
+  const [result] = page.placement
+    ? await Product.aggregate(homePlacementPipeline(page.placement, projection))
+    : await Product.aggregate(catalogueCardPipeline(page)).collation({ locale: "en", strength: 2 });
+  const { totals } = result;
+  const rows = page.placement ? placedRows(result, page.placement, page.limit) : result.rows;
   const more = rows.length > page.limit;
   if (more) rows.pop();
   const last = rows.at(-1);
@@ -78,7 +86,7 @@ async function readCatalogueCards(query) {
   const products = rows.map(({ cardRank, summary, ...card }) => ({
     ...card, id: String(card._id), ...publicReviewSummary(summary),
   }));
-  return { success: true, view: "cards", count: products.length, total: totals[0]?.count || 0, products, nextCursor };
+  return { success: true, view: "cards", ...(page.placement ? { placement: page.placement } : {}), count: products.length, total: totals[0]?.count || 0, products, nextCursor };
 }
 
 module.exports = { readCatalogueCards, cardPage, catalogueCardPipeline };

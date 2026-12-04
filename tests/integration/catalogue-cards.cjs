@@ -109,6 +109,40 @@ async function run() {
     assert.equal((await read("/" + ids[0] + "?view=detail")).product.isNew, true);
     const unavailable = await fetch(base + "/" + ids[5] + "?view=detail");
     assert.equal(unavailable.status, 404);
+    // The Home rail is editorial, so an item outside the first Shop page can
+    // lead it. New arrivals reserve their own four places when there are no
+    // saved best sellers. Categories are distinct within each section.
+    await Product.updateMany({}, { $set: { isActive: false } });
+    const categories = ["T-shirt","T-shirt","T-shirt","T-shirt","T-shirt","T-shirt","T-shirt","T-shirt",
+      "T-shirt","Trainers","Gym_Bag","Water-flask","Protein","Limited", "Socks","Shaker", "Towel", "Belt"];
+    const gear = categories.map((category, i) => ({
+      _id: new mongoose.Types.ObjectId(), slug: "gear-" + i, sku: "QA-GEAR-" + i, name: "Gear " + i, category,
+      stock: 1, isActive: true, price: 225, gender: i % 2 ? "Women" : "Men",
+      isNewArrival: i >= 13, createdAt: new Date(2026, 1, i + 1),
+    }));
+    gear[13].delivery = { available: false };
+    await Product.collection.insertMany(gear);
+    async function checkPlacement(placement, indexes, limit) {
+      const suffix = limit ? "&limit=" + limit : "";
+      const result = await read("?view=cards&placement=" + placement + suffix);
+      assert.equal(result.placement, placement);
+      assert.equal(result.total, 17);
+      assert.equal(result.nextCursor, null);
+      assert.equal(result.count, indexes.length);
+      assert.deepEqual(result.products.map(row => row.id), indexes.map(i => String(gear[i]._id)));
+    }
+    await checkPlacement("home", [0,9,10,11,1,2,3,4]);
+    await checkPlacement("home", [0,9], 2);
+    await checkPlacement("categories", [0,1,9,10,11,12,14,15]);
+    await Product.collection.updateOne({ _id: gear[9]._id }, { $set: { isNewArrival: true, publishedAt: new Date("2030-01-01") } });
+    await checkPlacement("home", [0,10,11,12,1,2,3,4]);
+    await Product.updateMany({ _id: { $in: [gear[15]._id, gear[17]._id] } }, { $set: { isBestSeller: true } });
+    await checkPlacement("home", [15,17,0,1,2,3,4,5]);
+    for (const q of ["placement=invalid","placement=home&limit=9","placement=categories&limit=13",
+      "placement=home&category=BAG","placement=categories&gender=men","placement=home&after=0." + gear[0]._id]) {
+      assert.equal((await fetch(base + "?view=cards&" + q)).status, 400, q);
+    }
+    console.log("Passed curated Home order, new-arrival reservation, best sellers, category representatives and placement caps.");
     console.log("Passed card ranking, cursors, filtered totals, literal category, private-field projection, review equivalence and three direct product identifiers.");
   } finally {
     await new Promise(resolve => server.close(resolve));
