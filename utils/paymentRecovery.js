@@ -1,4 +1,5 @@
 "use strict";
+const { codAdvancePaise, hasProductAdvance } = require("./codAdvance");
 
 // Recover a missed checkout callback using server-to-server provider reads.
 // Never create another payment, trust a receipt image, or accept browser amounts.
@@ -78,8 +79,8 @@ function expectedAmount(order) {
     (
       cod &&
       (
-        payment.advancePercentage !== 10 ||
-        expected !== Math.round(merchandise / 10)
+        payment.advancePercentage !== (hasProductAdvance(order.items) ? 0 : 10) ||
+        expected !== codAdvancePaise(merchandise, order.items)
       )
     )
   ) {

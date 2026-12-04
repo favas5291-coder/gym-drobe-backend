@@ -1,4 +1,5 @@
 "use strict";
+const { codAdvancePaise } = require("../codAdvance");
 
 const crypto = require("node:crypto");
 const { isIP } = require("node:net");
@@ -846,9 +847,7 @@ function financialMilestones(order) {
     advance < 100 ||
     advance > total ||
     advance !==
-      Math.round(
-        merchandise / 10,
-      ) ||
+      codAdvancePaise(merchandise, order.items) ||
     paid < advance
   ) {
     return [];

@@ -13,7 +13,7 @@ const results=[];let server,base,admin,alice,bob,aid,bid,listing,product,order,p
 const pass=async(name,fn)=>{await fn();results.push({name,passed:true});console.log("PASS",name);};
 const token=user=>jwt.sign({userId:String(user._id),authVersion:user.authVersion||0},process.env.JWT_SECRET,{expiresIn:"1h"});
 async function request(route,{actor,method="GET",body}={}){const r=await fetch(base+route,{method,headers:{...(actor?{Authorization:"Bearer "+token(actor)}:{}),...(body?{"Content-Type":"application/json"}:{})},body:body?JSON.stringify(body):undefined});assert.equal(r.headers.get("cache-control"),"no-store");const data=await r.json();return {status:r.status,...data};}
-async function publish(actor,name){const made=await S.saveDraft(actor,null,{draft:{...fixture.draft,name}});let l=made.listing;l=(await S.submit(actor,l.id,{revision:l.revision})).listing;l=(await S.review(admin,l.id,{revision:l.revision,decision:"published",reason:"Synthetic content, pricing and rights reviewed for test only.",prices:fixture.prices})).listing;return l;}
+async function publish(actor,name,prices=fixture.prices){const made=await S.saveDraft(actor,null,{draft:{...fixture.draft,name}});let l=made.listing;l=(await S.submit(actor,l.id,{revision:l.revision})).listing;l=(await S.review(admin,l.id,{revision:l.revision,decision:"published",reason:"Synthetic content, pricing and rights reviewed for test only.",prices})).listing;return l;}
 async function createOrder(items,method="razorpay",collected=true,priceOverrides={}){const products=[];for(const row of items)products.push(await Product.findById(row.product).select("+marketplaceCommercial +marketplaceAccount +marketplaceListing"));const subtotal=items.reduce((sum,r)=>sum+r.price*r.quantity,0),pricing={subtotal,kitDiscount:0,couponDiscount:0,totalAfterCoupon:subtotal,shipping:0,finalTotal:subtotal,currency:"INR",...priceOverrides};const snapshots=await F.snapshotItems(items,products,pricing);
  return S.transaction(async session=>{const[o]=await Order.create([{orderNumber:"GD-MARKET-FIX-"+crypto.randomBytes(5).toString("hex"),user:alice._id,checkoutToken:crypto.randomUUID(),items:snapshots,pricing,customer:{name:"Fixture Customer",email:"customer@example.test",phone:"9876543210"},shippingAddress:fixture.shippingAddress,status:"confirmed",paymentMethod:method,payment:{method,gateway:"razorpay",status:collected?"paid":"partially-paid",totalAmount:pricing.finalTotal,amountPaid:collected?pricing.finalTotal:pricing.finalTotal/10,grossCollected:collected?pricing.finalTotal:pricing.finalTotal/10,amountDue:collected?0:pricing.finalTotal*.9,amountsReconciled:true,balanceStatus:collected?"not-applicable":"pending"}}],{session});return o;});
 }
@@ -23,7 +23,8 @@ async function run(){
  const dbName="gymdrobe_fixture_marketplace_"+crypto.randomBytes(8).toString("hex");
  await mongoose.connect(uri,{dbName,serverSelectionTimeoutMS:10000});await pass("marketplace models do not create collections or indexes before explicit initialization",async()=>{const existing=new Set((await mongoose.connection.db.listCollections({},{nameOnly:true}).toArray()).map(r=>r.name));for(const model of Object.values(M))assert.equal(existing.has(model.collection.name),false,model.modelName);});await Promise.all([User,Supplier,Product,Order,...Object.values(M)].map(m=>m.createIndexes()));await M.Quota.create({_id:"global",bytes:0});
  admin=await User.create({name:"Fixture Administrator",email:"admin@example.test",password:"Fixture-Admin-Only-123",role:"admin"});
- const app=express();app.use(express.json({limit:"1mb"}));app.use("/api/marketplace",require("../../routes/marketplaceRoutes").createMarketplaceRouter());app.use("/api/products",require("../../routes/productRoutes"));app.use("/api/auth",require("../../routes/authRoutes"));app.use("/api/payments",require("../../routes/paymentRoutes"));app.use("/api/orders",require("../../routes/orderRoutes"));
+ process.env.RAZORPAY_WEBHOOK_SECRET=crypto.randomBytes(32).toString("hex");
+ const app=express();app.use("/api/payment-webhooks",express.raw({type:"application/json"}),require("../../routes/paymentWebhookRoutes"));app.use(express.json({limit:"1mb"}));app.use("/api/marketplace",require("../../routes/marketplaceRoutes").createMarketplaceRouter());app.use("/api/products",require("../../routes/productRoutes"));app.use("/api/auth",require("../../routes/authRoutes"));app.use("/api/payments",require("../../routes/paymentRoutes"));app.use("/api/orders",require("../../routes/orderRoutes"));
  server=app.listen(0,"127.0.0.1");await new Promise(resolve=>server.once("listening",resolve));base=`http://127.0.0.1:${server.address().port}/api/marketplace`;
  await pass("admin creates supplier; invitation is hashed and no account password is set by admin",async()=>{const r=await request("/admin/suppliers",{actor:admin,method:"POST",body:{email:"alice@example.test",business:fixture.business("Fixture Supplier A"),terms:fixture.terms,notes:"Admin-private sourcing note"}});assert.equal(r.status,200,JSON.stringify(r));aid=r.account.id;const stored=await M.Account.findById(aid).select("+invitation +notes");assert.equal(stored.invitation.hash,D.digest(r.invitationCode));assert.ok(!JSON.stringify(stored.invitation).includes(r.invitationCode));listing={invitationCode:r.invitationCode,termsDigest:r.account.termsDigest};});
  await pass("supplier activation requires exact terms, sets own hashed password and consumes invitation once",async()=>{const bad=await request("/activate",{method:"POST",body:{code:listing.invitationCode,password:"Fixture-Supplier-A-123",name:"Fixture Supplier A",acceptTerms:true,termsDigest:"0".repeat(64)}});assert.equal(bad.status,409);const activated=await request("/activate",{method:"POST",body:{code:listing.invitationCode,password:"Fixture-Supplier-A-123",name:"Fixture Supplier A",acceptTerms:true,termsDigest:listing.termsDigest}});assert.equal(activated.status,200,JSON.stringify(activated));alice=await User.findById(activated.user.id);const secret=await User.findById(alice._id).select("+password");assert.notEqual(secret.password,"Fixture-Supplier-A-123");assert.ok(await secret.comparePassword("Fixture-Supplier-A-123"));const replay=await request("/activate",{method:"POST",body:{code:listing.invitationCode}});assert.equal(replay.status,409);});
@@ -31,12 +32,123 @@ async function run(){
  let a=await M.Account.findById(aid);await S.setStatus(admin,aid,{revision:a.__v,status:"active",reason:"Synthetic supplier identity, terms and fulfilment verified."});
  const invite=await S.createAccount(admin,{email:"bob@example.test",business:fixture.business("Fixture Supplier B"),terms:fixture.terms});bid=invite.account.id;const activated=await S.activate(null,{code:invite.invitationCode,name:"Fixture Supplier B",password:"Fixture-Supplier-B-123",acceptTerms:true,termsDigest:invite.account.termsDigest});bob=await User.findById(activated.user.id);a=await M.Account.findById(bid);await S.setStatus(admin,bid,{revision:a.__v,status:"active",reason:"Synthetic second supplier approved."});
  await pass("supplier A cannot enumerate or edit supplier B and cannot access admin pricing",async()=>{assert.equal((await request("/admin/suppliers",{actor:alice})).status,403);assert.equal((await request("/overview?supplier="+bid,{actor:alice})).status,404);const me=await request("/me",{actor:alice});assert.equal(me.account.id,aid);assert.ok(!JSON.stringify(me).includes("Admin-private"));});
+ await pass("editor keys require authentication, stay private and are isolated per account",async()=>{
+  const url=base.replace("/marketplace","/auth/draft-key");
+  assert.equal((await fetch(url)).status,401);
+  const read=async user=>{
+    const response=await fetch(url,{headers:{Authorization:"Bearer "+token(user)}});
+    assert.equal(response.status,200);assert.match(response.headers.get("cache-control"),/no-store/);
+    return (await response.json()).key;
+  };
+  const [first,second,other]=await Promise.all([read(alice),read(alice),read(bob)]);
+  assert.equal(Buffer.from(first,"base64").length,32);assert.equal(first,second);assert.notEqual(first,other);
+ });
+ await pass("guest address keys belong to a single unexpired grant and cannot start a transaction",async()=>{
+  const origin=base.replace("/marketplace","/payments");
+  const create=async()=> (await (await fetch(origin+"/guest-session",{method:"POST"})).json()).guestToken;
+  const read=token=>fetch(origin+"/guest-draft-key",{headers:token?{"X-GymDrobe-Guest":token}:{}});
+  const [one,two]=await Promise.all([create(),create()]);
+  assert.equal((await read(null)).status,401);
+  const [a,b,c]=await Promise.all([one,one,two].map(async key=>{const r=await read(key);assert.equal(r.status,200);assert.match(r.headers.get("cache-control"),/no-store/);return r.json();}));
+  assert.equal(a.key,b.key);assert.notEqual(a.owner,c.owner);assert.notEqual(a.key,c.key);assert.equal(Buffer.from(a.key,"base64").length,32);
+  await require("../../models/GuestCheckoutSession").updateOne({_id:a.owner},{$set:{expiresAt:new Date(0)}});
+  assert.equal((await read(one)).status,401);
+  assert.equal(await Order.countDocuments(),0);
+ });
+ await pass("restored supplier create returns the same listing and rejects a changed retry",async()=>{
+  const requestId=crypto.randomUUID(),body={requestId,draft:fixture.draft};
+  const first=await S.saveDraft(alice,null,body);
+  const again=await S.saveDraft(alice,null,body);
+  assert.equal(first.listing.id,again.listing.id);
+  await assert.rejects(S.saveDraft(alice,null,{...body,draft:{...fixture.draft,name:"A different draft"}}),{status:409});
+ });
+ await pass("concurrent admin product retries commit one product",async()=>{
+  const url=base.replace("/marketplace","/products"),key=crypto.randomUUID();
+  const body={name:"Recovery shaker",category:"Accessories",brand:"Fixture",price:499,stock:12,isActive:false,codAdvancePaise:9900};
+  const write=data=>fetch(url,{method:"POST",headers:{Authorization:"Bearer "+token(admin),"Content-Type":"application/json","Idempotency-Key":key},body:JSON.stringify(data)});
+  const results=await Promise.all([write(body),write(body)]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[200,201]);
+  const [first,second]=await Promise.all(results.map(r=>r.json()));
+  assert.equal(first.product.id,second.product.id);assert.equal(first.product.creationDigest,undefined);
+  assert.equal((await write({...body,name:"Changed retry"})).status,409);
+  const adminRead=async()=>(await (await fetch(url+"/admin/"+first.product.id,{headers:{Authorization:"Bearer "+token(admin)}})).json()).product;
+  assert.equal((await adminRead()).codAdvancePaise,9900);
+  const updatedAt=first.product.updatedAt;
+  assert.ok(updatedAt);
+  const edit=payload=>fetch(url+"/"+first.product.id,{method:"PUT",headers:{Authorization:"Bearer "+token(admin),"Content-Type":"application/json"},body:JSON.stringify(payload)});
+  assert.equal((await edit({price:525,codAdvancePaise:11900,expectedUpdatedAt:updatedAt})).status,200);
+  assert.equal((await edit({price:1,expectedUpdatedAt:updatedAt})).status,409);
+  assert.equal((await adminRead()).codAdvancePaise,11900);
+  assert.equal((await Product.findById(first.product.id)).price,525);
+  await Product.deleteOne({_id:first.product.id});
+ });
+ await pass("bounded catalogue pages contain every public product once and honor current stock",async()=>{
+  const ids=Array.from({length:64},()=>new mongoose.Types.ObjectId());
+  const docs=ids.map((_id,i)=>({_id,name:"Catalogue fixture "+i,slug:"page-"+i,sku:"PAGE-"+i,price:400+i,stock:6,isActive:true}));
+  docs[0].purchaseCost=25;
+  docs[0].creationDigest="private fixture digest";
+  await Product.collection.insertMany(docs);
+  const Review=require("../../models/Review");
+  const reviews=[{user:alice._id,rating:4,createdAt:new Date(1)},{user:bob._id,rating:5,createdAt:new Date(2)}];
+  await Review.collection.insertMany(reviews.map(row=>({...row,product:ids[0],name:"Fixture",comment:"Fixture review only",verified:true})));
+  try {
+   const url=base.replace("/marketplace","/products");
+   const read=async path=>{
+    const response=await fetch(url+path);
+    assert.equal(response.status,200);
+    assert.equal(response.headers.get("cache-control"),"no-store");
+    return response.json();
+   };
+   const first=await read("?view=page&limit=8");
+   assert.equal(first.products.length,8);
+   const reviewed=first.products[0];
+   assert.deepEqual(reviewed.reviews.map(row=>row.rating),[5,4]);
+   assert.equal(reviewed.rating,4.5);
+   assert.equal(reviewed.reviewCount,2);
+   assert.equal(reviewed.purchaseCost,undefined);
+   assert.equal(reviewed.creationDigest,undefined);
+   assert.deepEqual(first.products[1].reviews,[]);
+   assert.deepEqual((await read("")).products.find(p=>p.id===reviewed.id),reviewed);
+   // Detail GET retains product defaults for legacy rows, with identical review contracts.
+   const detail=(await read("/"+reviewed.id)).product;
+   assert.deepEqual(detail.reviews,reviewed.reviews);
+   assert.equal(detail.rating,reviewed.rating);
+   let page=first,seen=first.products.map(p=>p.id);
+   while(page.nextCursor) {
+    assert.ok(seen.length<=64);
+    page=await read("?view=page&limit=40&after="+page.nextCursor);
+    seen.push(...page.products.map(p=>p.id));
+   }
+   assert.deepEqual(seen,ids.map(String));
+   await Product.collection.updateOne({_id:ids[0]},{$set:{stock:0}});
+   assert.equal((await read("?view=page&limit=8")).products[0].stock,0);
+   const measures=[];
+   for(const pageSize of [null,8]) {
+    const elapsed=[];
+    for(let i=0;i<7;i++){
+     const start=performance.now();
+     await read(pageSize?"?view=page&limit=8":"");
+     elapsed.push(performance.now()-start);
+    }
+    const query=Product.find({isActive:true});
+    if(pageSize)query.sort({_id:1}).limit(pageSize+1);
+    const plan=(await query.explain("executionStats")).executionStats;
+    measures.push({pageSize,medianHttpMs:+elapsed.sort((a,b)=>a-b)[3].toFixed(2),documentsExamined:plan.totalDocsExamined,keysExamined:plan.totalKeysExamined,dbMs:plan.executionTimeMillis});
+   }
+   console.log("CATALOGUE_FIXTURE_MEASUREMENTS",JSON.stringify(measures));
+  } finally {await Review.collection.deleteMany({product:ids[0]});await Product.collection.deleteMany({_id:{$in:ids}});}
+ });
  await pass("supplier draft/submission stays private until explicit admin approval and publication",async()=>{const r=await S.saveDraft(alice,null,{draft:fixture.draft});assert.equal(await Product.countDocuments({isActive:true}),0);const submitted=await S.submit(alice,r.listing.id,{revision:r.listing.revision});const denied=await request(`/admin/listings/${r.listing.id}/review`,{actor:alice,method:"POST",body:{revision:submitted.listing.revision,decision:"published",prices:fixture.prices,reason:"Not allowed"}});assert.equal(denied.status,403);listing=(await S.review(admin,r.listing.id,{revision:submitted.listing.revision,decision:"published",prices:fixture.prices,reason:"Synthetic supplier amount500, customer550, tax0 fixture reviewed."})).listing;product=await Product.findById(listing.productId).select("+marketplaceAccount +marketplaceCommercial +marketplaceListing");assert.equal(product.variantPrices[0].customerUnitAmount,55000);assert.equal(product.marketplaceCommercial.variants[0].supplierUnitAmount,50000);});
  await pass("customer catalogue and model serialization exclude supplier commercial and bank data",async()=>{const r=await fetch(base.replace("/marketplace",`/products/${product._id}`));assert.equal(r.status,200);const text=await r.text();for(const privateKey of ["supplierUnitAmount","marketplaceCommercial","termsDigest","supplierPromotionMaximumPaise","accountNumber"])assert.ok(!text.includes(privateKey),privateKey);assert.ok(!JSON.stringify(product).includes("supplierUnitAmount"));});
  await pass("supplier cannot alter customer selling price, review others or overwrite live content through drafts",async()=>{const r=await request(`/listings/${listing.id}`,{actor:bob});assert.equal(r.status,404);const changed=await S.saveDraft(alice,listing.id,{revision:listing.revision,draft:{...fixture.draft,name:"Proposed identity change",variants:[{...fixture.draft.variants[0],supplierUnitAmount:51000}]}});assert.equal((await Product.findById(product._id)).name,fixture.draft.name);assert.equal((await Product.findById(product._id).select("+marketplaceCommercial")).marketplaceCommercial.variants[0].supplierUnitAmount,50000);listing=changed.listing;});
  await pass("routine stock changes preserve prices and ownership without reapproval",async()=>{const r=await S.updateStock(alice,listing.id,{revision:listing.revision,stockDigest:(await S.hydratedListing(await M.Listing.findById(listing.id))).stockDigest,variants:[{size:"M",color:"Black",stock:8}]});listing=r.listing;const p=await Product.findById(product._id);assert.equal(p.variants.Black.M,8);assert.equal(p.variantPrices[0].customerUnitAmount,55000);});
  await pass("server decodes uploads, keeps drafts private and rejects another supplier's media references",async()=>{
   const sharp=require("sharp"),buffer=await sharp({create:{width:64,height:64,channels:3,background:{r:40,g:70,b:50}}}).jpeg().toBuffer();const uploaded=await Media.upload(alice,{kind:"product",mime:"image/jpeg",base64:buffer.toString("base64")});assert.equal((await request("/media/"+uploaded.media.id)).status,404);assert.equal((await request("/media/"+uploaded.media.id,{actor:bob})).status,404);assert.equal((await Media.get(alice,uploaded.media.id)).mime,"image/webp");await assert.rejects(S.saveDraft(bob,null,{draft:{...fixture.draft,images:[uploaded.media.url]}}),{status:403});await assert.rejects(Media.upload(alice,{kind:"product",mime:"image/png",base64:buffer.toString("base64")}),{status:415});await assert.rejects(Media.upload(alice,{kind:"product",mime:"image/jpeg",base64:Buffer.from("not an image").toString("base64")}),{status:415});await Media.remove(alice,uploaded.media.id);assert.equal(await M.Media.countDocuments({_id:uploaded.media.id}),0);
+ });
+ await pass("photo and proof uploads survive interrupted transfer and lost acknowledgement with one media record",async()=>{
+  const exercise=require("./upload-replay.cjs");
+  await exercise({base,server,user:alice,token,fixture,kind:"product"});
+  await exercise({base,server,user:admin,token,fixture,kind:"payout-proof"});
  });
  await pass("stale stock pages cannot overwrite a sale and a reviewed edit preserves live stock",async()=>{
   const before=await S.hydratedListing(await M.Listing.findById(listing.id));await Product.updateOne({_id:product._id},{$set:{"variants.Black.M":7,stock:7}});await assert.rejects(S.updateStock(alice,listing.id,{revision:listing.revision,stockDigest:before.stockDigest,variants:[{size:"M",color:"Black",stock:8}]}),{code:"MARKETPLACE_STOCK_CHANGED"});listing=(await S.saveDraft(alice,listing.id,{revision:listing.revision,draft:fixture.draft})).listing;const submitted=await S.submit(alice,listing.id,{revision:listing.revision});const approved=await S.review(admin,listing.id,{revision:submitted.listing.revision,decision:"approved",prices:fixture.prices,reason:"Synthetic separate approval keeps existing live content and stock."});assert.equal((await Product.findById(product._id)).name,fixture.draft.name);assert.equal((await Product.findById(product._id)).variants.Black.M,7);const published=await S.review(admin,listing.id,{revision:approved.listing.revision,decision:"published",prices:fixture.prices,reason:"Synthetic republish must preserve actual sales stock."});listing=published.listing;assert.equal((await Product.findById(product._id)).variants.Black.M,7);
@@ -141,6 +253,12 @@ async function run(){
  });
  await pass("password change invalidates old supplier sessions and keeps the new session usable",async()=>{const old=token(alice);const changed=await S.changePassword(alice,{currentPassword:"Fixture-Supplier-A-123",newPassword:"Fixture-Supplier-A-New-123"});const bad=await fetch(base.replace("/marketplace","/auth/me"),{headers:{Authorization:"Bearer "+old}});assert.equal(bad.status,401);const good=await fetch(base.replace("/marketplace","/auth/me"),{headers:{Authorization:"Bearer "+changed.token}});assert.equal(good.status,200);alice=await User.findById(alice._id).select("+authVersion");});
  await pass("financial preview enforces supplier protection and costs are idempotent/admin only",async()=>{await assert.rejects(S.financialPreview(alice,listing.id,{prices:fixture.prices}),/Admin/);const exp={requestKey:crypto.randomUUID(),category:"packaging",amount:1250,date:new Date(Date.now()-1000).toISOString(),reference:"FIXTURE-INVOICE-001",reason:"Synthetic cost, no payment actually made.",paidBy:"platform"};await F.addExpense(admin,exp);assert.equal((await F.addExpense(admin,exp)).replayed,true);const report=await F.reporting(admin);assert.equal(report.report.platformExpensesPaise,1250);assert.equal(report.expenses.length,1);});
+ await pass("guest and account COD capture ₹99 of ₹599 once after interruption, failure and repeated callbacks", async () => {
+  await require("./product-cod.cjs")({base,admin,alice,publish,token,gateway,fixture});
+ });
+ await pass("standard COD confirms once without a gateway, isolates two suppliers and reconciles actual cash", async () => {
+  await require("./standard-cod.cjs")({ base, admin, alice, bob, aid, bid, publish, token, gateway, fixture });
+ });
  await pass("suspension blocks new listings/checkouts while existing resolution records remain accessible",async()=>{const a=await M.Account.findById(aid);await S.setStatus(admin,aid,{revision:a.__v,status:"suspended",reason:"Synthetic suspension retains historical orders and payout records."});await assert.rejects(S.saveDraft(alice,null,{draft:fixture.draft}),{code:"MARKETPLACE_SUPPLIER_INACTIVE"});assert.equal((await S.getPayment(alice)).destination.status,"verified");assert.equal((await F.listPayouts(alice)).payouts[0].status,"paid");assert.equal((await Product.findById(product._id)).isActive,false);});
  await pass("ledger and audit records reject mutation",async()=>{await assert.rejects(M.Ledger.updateOne({},{$set:{amount:1}}),/Append-only/);await assert.rejects(M.Audit.deleteMany({}),/Append-only/);});
  const out=path.resolve("test-results/marketplace-mongo.json");fs.mkdirSync(path.dirname(out),{recursive:true});fs.writeFileSync(out,JSON.stringify({database:"Disposable random loopback database; dropped after test",provider:"No real provider or bank call",results},null,2));
