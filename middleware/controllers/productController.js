@@ -16,6 +16,8 @@ const {
 } = require("../../utils/productVideo");
 
 const Product = require("../../models/Product");
+const { readCatalogueCards } = require("../../utils/catalogueCards");
+const { reviewSummaryLookup, publicReviewSummary } = require("../../utils/publicReviewSummary");
 
 const {
   validRequestTypes,
@@ -1165,11 +1167,7 @@ function serializeProduct(
   return data;
 }
 
-async function findProduct(
-  identifier,
-  activeOnly = false,
-  admin = false
-) {
+function productFilter(identifier, activeOnly) {
   const value = text(
     identifier,
     200
@@ -1212,6 +1210,12 @@ async function findProduct(
     filter.isActive = true;
   }
 
+  return filter;
+}
+
+async function findProduct(identifier, activeOnly = false, admin = false) {
+  const filter = productFilter(identifier, activeOnly);
+  if (!filter) return null;
   const query = Product.findOne(
     filter
   );
@@ -2710,7 +2714,56 @@ const restoreProduct = (req, res) =>
     true
   );
 
+// Full details retain Mongoose's legacy defaults while excluding the embedded
+// reviews and select:false operational fields before any data leaves MongoDB.
+const detailProjection = Object.fromEntries(
+  Object.entries(Product.schema.paths).filter(([, path]) => path.options.select === false).map(([name]) => [name, 0])
+);
+detailProjection.reviews = 0;
+
+async function getProductDetail(req, res, next) {
+  if (req.query.view !== "detail") return next();
+  res.set("Cache-Control", "no-store");
+  const started = performance.now();
+  try {
+    const filter = productFilter(req.params.id, true);
+    if (!filter) throw httpError(404, "Product not found.");
+    // Aggregates do not cast ObjectIds. Use the same alternatives and casts
+    // as findProduct for slugs, legacy numeric IDs and 24-character IDs.
+    const match = Product.findOne(filter).cast(Product);
+    const [row] = await Product.aggregate([
+      { $match: match }, { $limit: 1 }, { $project: detailProjection }, reviewSummaryLookup(),
+    ]);
+    if (!row) throw httpError(404, "Product not found.");
+    const { summary, ...fields } = row;
+    const data = Product.hydrate(fields, detailProjection).toObject();
+    // Older documents stored their badge under isNew; hydration adds a
+    // default false isNewArrival. Prefer the actual stored value, as cards do.
+    const isNewArrival = fields.isNewArrival ?? fields.isNew ?? false;
+    const product = serializeProduct({ ...data, isNewArrival, ...publicReviewSummary(summary) });
+    res.set("Server-Timing", `detail;dur=${(performance.now() - started).toFixed(1)}`);
+    return res.json({success: true, view: "detail", product});
+  } catch (error) {
+    return sendError(res, error, "Unable to load this product.");
+  }
+}
+
+async function getCatalogueCards(req, res, next) {
+  if (req.query.view !== "cards") return next();
+  res.set("Cache-Control", "no-store");
+  try {
+    const started = performance.now();
+    const body = await readCatalogueCards(req.query);
+    res.set("Server-Timing", `cards;dur=${(performance.now() - started).toFixed(1)}`);
+    return res.json(body);
+  } catch (error) {
+    return sendError(res, error, "Unable to load product cards.");
+  }
+}
+
 module.exports = {
+  getProductDetail,
+  getCatalogueCards,
   getProducts,
   getProductById,
   getAdminProducts,
