@@ -419,6 +419,21 @@ router.get(
   }),
 );
 
+// First-party shopping analysis has its own consent bearer, storage and kill switch.
+const insights = require("../utils/shoppingInsights");
+router.use("/shopping-insights", ipLimit, actionLimit, storefrontWrite,
+  (req,res,next) => req.headers.authorization ? protect(req,res,next) : next());
+function insightAction(handler) {
+  return async (req,res) => {
+    try { res.json({ success:true, result:await handler(req) }); }
+    catch (error) { res.status(error.status || 503).json({ success:false, message:error.status ? error.message : "Shopping insights are unavailable." }); }
+  };
+}
+router.put("/shopping-insights/consent", preferenceLimit, insightAction(insights.grant));
+router.delete("/shopping-insights/consent", insightAction(insights.erase));
+router.post("/shopping-insights/events", insightAction(insights.record));
+router.post("/shopping-insights/summary", insightAction(insights.summary));
+
 // Advertising preferences are independent of login.
 router.get(
   "/preferences",
@@ -521,6 +536,8 @@ router.use(
   protect,
   adminOnly,
 );
+
+router.get("/admin/shopping-insights", insightAction(insights.overview));
 
 router.get(
   "/admin/settings",

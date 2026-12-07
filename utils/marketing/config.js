@@ -6,6 +6,7 @@ const API_VERSION = "v26.0";
 
 const EVENT_NAMES = Object.freeze([
   "PageView",
+  "Search",
   "ViewContent",
   "AddToCart",
   "AddToWishlist",

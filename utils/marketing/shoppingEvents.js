@@ -40,6 +40,7 @@ const {
 
 const SHOPPING_EVENTS = Object.freeze([
   "PageView",
+  "Search",
   "ViewContent",
   "AddToCart",
   "AddToWishlist",
@@ -261,7 +262,7 @@ function validateShoppingRequest(body) {
     "AddPaymentInfo";
 
   const page =
-    body.eventName === "PageView";
+    body.eventName === "PageView" || body.eventName === "Search";
 
   fields(body, [
     "eventName",
@@ -335,6 +336,7 @@ function validateShoppingRequest(body) {
   }
 
   if (page) {
+    if (body.eventName === "Search" && body.sourcePath !== "/shop") invalid("Use the public search route.");
     return result;
   }
 
@@ -847,6 +849,8 @@ async function prepareShoppingEvent(
       consent,
     );
   }
+
+  if (input.eventName === "Search") return { ...input, customData: {} };
 
   if (
     input.eventName === "PageView"
