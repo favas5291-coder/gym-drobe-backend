@@ -89,4 +89,4 @@ async function readCatalogueCards(query) {
   return { success: true, view: "cards", ...(page.placement ? { placement: page.placement } : {}), count: products.length, total: totals[0]?.count || 0, products, nextCursor };
 }
 
-module.exports = { readCatalogueCards, cardPage, catalogueCardPipeline };
+module.exports = { cardProjection: projection, readCatalogueCards, cardPage, catalogueCardPipeline };
