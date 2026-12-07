@@ -913,10 +913,7 @@ function createMarketingWorker({
     if (
       !ids.length
     ) {
-      return (
-        row.eventName ===
-        "PageView"
-      );
+      return ["PageView","Search"].includes(row.eventName);
     }
 
     if (
@@ -1470,6 +1467,12 @@ function createMarketingWorker({
           userData: 1,
         },
       },
+    );
+
+    await Order.collection.updateMany(
+      { "marketing.capturedAt": { $lte: new Date(+now - 90 * DAY) } },
+      { $unset: { marketing: 1 } },
+      { maxTimeMS: 2000 },
     );
 
     for (const key of [

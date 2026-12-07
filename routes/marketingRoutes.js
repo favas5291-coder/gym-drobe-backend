@@ -18,6 +18,8 @@ const {
 } = require("../models/MarketingStore");
 
 const Order = require("../models/Order");
+const Product = require("../models/Product");
+const {productAdvertisingIssues} = require("../utils/marketing/rules");
 
 const {
   customerFilter,
@@ -419,6 +421,21 @@ router.get(
   }),
 );
 
+// First-party shopping analysis has its own consent bearer, storage and kill switch.
+const insights = require("../utils/shoppingInsights");
+router.use("/shopping-insights", ipLimit, actionLimit, storefrontWrite,
+  (req,res,next) => req.headers.authorization ? protect(req,res,next) : next());
+function insightAction(handler) {
+  return async (req,res) => {
+    try { res.json({ success:true, result:await handler(req) }); }
+    catch (error) { res.status(error.status || 503).json({ success:false, message:error.status ? error.message : "Shopping insights are unavailable." }); }
+  };
+}
+router.put("/shopping-insights/consent", preferenceLimit, insightAction(insights.grant));
+router.delete("/shopping-insights/consent", insightAction(insights.erase));
+router.post("/shopping-insights/events", insightAction(insights.record));
+router.post("/shopping-insights/summary", insightAction(insights.summary));
+
 // Advertising preferences are independent of login.
 router.get(
   "/preferences",
@@ -521,6 +538,30 @@ router.use(
   protect,
   adminOnly,
 );
+
+router.get("/admin/shopping-insights", insightAction(insights.overview));
+
+router.put("/admin/catalog/products/:id/review", handle(async (req,res) => {
+  const {id} = req.params;
+  if (!/^[a-f0-9]{24}$/i.test(id) || !plain(req.body) ||
+      Object.keys(req.body).some(key => !["status","family","condition","updatedAt"].includes(key)) ||
+      !["approved","excluded"].includes(req.body.status) || typeof req.body.updatedAt !== "string" ||
+      !Number.isFinite(Date.parse(req.body.updatedAt))) {
+    fail(400,"INVALID_REVIEW","Choose a review decision and the product revision you inspected.");
+  }
+  const product = await Product.findById(id).select("+metaMarketing").lean();
+  if (!product) fail(404,"PRODUCT_NOT_FOUND","Product unavailable.");
+  const review = {...product.metaMarketing,status:req.body.status,reviewedBy:req.user._id,reviewedAt:new Date()};
+  if (review.status === "approved") {
+    review.family=req.body.family;
+    review.condition=req.body.condition;
+    const issues=productAdvertisingIssues({...product,metaMarketing:review});
+    if (issues.length) fail(400,"INELIGIBLE_PRODUCT",issues.join(" "));
+  }
+  const saved = await Product.updateOne({_id:id,updatedAt:new Date(req.body.updatedAt)},{$set:{metaMarketing:review}});
+  if (!saved.matchedCount) fail(409,"STALE_PRODUCT","Reload the product and review the current version.");
+  res.json({success:true,status:review.status,reviewedAt:review.reviewedAt});
+}));
 
 router.get(
   "/admin/settings",
