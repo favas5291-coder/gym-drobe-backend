@@ -34,7 +34,6 @@ const {
   fromPaise,
   groupId,
   variantId,
-  sellingPricePaise,
   catalogVariants,
   productEligible,
 } = require("./rules");
@@ -72,6 +71,9 @@ const PRODUCT_FIELDS = [
   "sizes",
   "colors",
   "variants",
+  "variantPrices.size",
+  "variantPrices.color",
+  "variantPrices.customerUnitAmount",
   "image",
   "images",
   "colorImages",
@@ -635,8 +637,9 @@ function productData(
       item.selectedColor !== null
     );
 
+  const offers = catalogVariants(product);
   const variant = complete
-    ? catalogVariants(product).find(
+    ? offers.find(
         (row) =>
           row.size ===
             item.selectedSize &&
@@ -654,16 +657,17 @@ function productData(
     );
   }
 
-  const id = variant
-    ? variant.id
-    : groupId(product);
+  const id = variant ? variant.id : groupId(product);
+  const matchingPrices = offers.filter(row =>
+    row.quantity > 0 && (item.selectedSize == null || row.size === item.selectedSize) &&
+    (item.selectedColor == null || row.color === item.selectedColor))
+    .map(row => row.pricePaise).filter(price => Number.isSafeInteger(price) && price > 0);
+  const price = variant?.pricePaise ?? (matchingPrices.length ? Math.min(...matchingPrices) : null);
 
   return {
     currency: "INR",
 
-    value: fromPaise(
-      sellingPricePaise(product),
-    ),
+    ...(price == null ? {} : { value: fromPaise(price) }),
 
     content_type: variant
       ? "product"

@@ -273,7 +273,7 @@ function productLink(
 
   if (color != null) {
     url.searchParams.set(
-      "color",
+      "colour",
       option(color, 80) || "",
     );
   }
@@ -390,18 +390,29 @@ function catalogVariants(product) {
     );
   }
 
-  const pricePaise =
-    sellingPricePaise(product);
+  const variantPrices = product.variantPrices?.length ? product.variantPrices : null;
+  const legacyPrice = variantPrices ? null : sellingPricePaise(product);
 
   return colorChoices.flatMap(
     (color) =>
-      sizeChoices.map((size) => {
+      sizeChoices.flatMap((size) => {
         const quantity =
           getVariantStock(
             product,
             size,
             color,
           );
+
+        let pricePaise = legacyPrice;
+        if (variantPrices) {
+          const row = variantPrices.find(item =>
+            (item.color || null) === color && (item.size || null) === size);
+          if (!row && !quantity) return [];
+          if (!Number.isSafeInteger(row?.customerUnitAmount) || row.customerUnitAmount <= 0) {
+            throw new Error("An inventory variant is missing its approved customer price.");
+          }
+          pricePaise = row.customerUnitAmount;
+        }
 
         return {
           id: variantId(
