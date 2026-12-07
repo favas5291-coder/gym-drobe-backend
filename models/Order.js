@@ -782,6 +782,8 @@ const orderSchema = new mongoose.Schema(
       index: true,
     },
 
+    marketing: { type: mongoose.Schema.Types.Mixed, select: false },
+
     checkoutToken: {
       type: String,
       required: true,
@@ -1066,6 +1068,7 @@ const orderSchema = new mongoose.Schema(
 // ordinary serialization, customer emails and receipts.
 function hideSourcing(document, result) {
   delete result.guestSession;
+  delete result.marketing;
 
   for (const item of result.items || []) {
     delete item.sourcing;

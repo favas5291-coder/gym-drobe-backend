@@ -1472,6 +1472,12 @@ function createMarketingWorker({
       },
     );
 
+    await Order.collection.updateMany(
+      { "marketing.capturedAt": { $lte: new Date(+now - 90 * DAY) } },
+      { $unset: { marketing: 1 } },
+      { maxTimeMS: 2000 },
+    );
+
     for (const key of [
       "firstTouch",
       "lastTouch",

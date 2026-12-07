@@ -2173,7 +2173,12 @@ async function reconcileExistingPayment(
   return null;
 }
 
-async function createCheckoutOrder(data) {
+async function createCheckoutOrder(req, data) {
+  if (req.headers?.["x-gymdrobe-marketing"]) {
+    const { orderContext } = require("../../utils/marketing/events");
+    const context = await orderContext(req, data.items);
+    if (context) data.marketing = context;
+  }
   if (!data.items?.some(item => item.marketplace)) return Order.create(data);
   return transaction(async session => {
     const [order] = await Order.create([data], { session });
@@ -2403,7 +2408,7 @@ async function createRazorpayOrder(
           await measure(
             "order_save",
             () =>
-              createCheckoutOrder({
+              createCheckoutOrder(req, {
                 orderNumber:
                   `GD-${Date.now()
                     .toString(36)

@@ -42,6 +42,15 @@ const insights = require("../../utils/shoppingInsights");
     assert.equal(money.orders,1);assert.equal(money.purchasers,0);assert.equal(money.checkoutWithoutOrder,0);assert.equal(money.collectedPaise,9900);
     await insights.erase(alt);
     assert.equal((await insights.overview()).accounts,null);assert.equal(await orders.countDocuments(),1);
+    const orderModel = require("../../models/Order");
+    const privateOrder = new orderModel({marketing:{subject:"private-fixture", consentVersion:1}});
+    assert.equal(privateOrder.toJSON().marketing,undefined);
+    assert.equal(privateOrder.toObject().marketing,undefined);
+    const {validateShoppingRequest} = require("../../utils/marketing/shoppingEvents");
+    const search={eventName:"Search",actionId:randomUUID(),sourcePath:"/shop"};
+    assert.deepEqual(validateShoppingRequest(search),search);
+    assert.throws(()=>validateShoppingRequest({...search,term:"raw free text"}));
+    console.log("PASS private order attribution omitted from serialization and optional Search rejects raw terms");
     console.log("PASS exact account exclusions, ₹99 collected on a ₹599 order, deletion preserves essential order");
     console.log("PASS separate consent, deduplicated retries, repeat cap, account isolation, rejected identity and purchase fields, deletion, late grant and withdrawal");
   } finally { await mongoose.connection.dropDatabase(); await mongoose.disconnect(); }

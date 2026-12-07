@@ -569,8 +569,7 @@ async function purgeEarlierVersions(
       },
     );
 
-    // Preserve financial records and their
-    // timestamps; remove old attribution only.
+    // Drop the optional marketing context without changing financial timestamps.
     await Order.collection.updateMany(
       {
         "marketing.subject": subject,
@@ -581,7 +580,7 @@ async function purgeEarlierVersions(
       },
       {
         $unset: {
-          "marketing.attribution": 1,
+          marketing: 1,
         },
       },
       {
