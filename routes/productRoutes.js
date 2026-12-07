@@ -52,6 +52,23 @@ router.post("/source-preview", protect, async (req,res) => {
   }
 });
 
+// The body keeps free-form searches out of request URLs and access logs.
+router.post("/search-suggestions", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const term = req.body?.term;
+  if (typeof term !== "string" || !term.trim() || term.length > 120) {
+    return res.status(400).json({ success: false, message: "Enter a search of 1 to 120 characters." });
+  }
+  try {
+    const start = performance.now();
+    const result = await require("../utils/publicSearch").suggestions(term.trim());
+    res.set("Server-Timing", `search;dur=${(performance.now() - start).toFixed(1)}`);
+    return res.json({ success: true, result });
+  } catch {
+    return res.status(503).json({ success: false, message: "Search is temporarily unavailable." });
+  }
+});
+
 // Public catalogue.
 router.get("/", getCatalogueCards, getProducts);
 
