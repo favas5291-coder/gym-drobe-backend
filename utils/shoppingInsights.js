@@ -4,6 +4,7 @@ const crypto = require("node:crypto");
 const mongoose = require("mongoose");
 const Product = require("../models/Product");
 const Order = require("../models/Order");
+const { sellingPricePaise } = require("./marketing/rules");
 
 const day = 86400000;
 const policy = "shopping-insights-v1";
@@ -26,7 +27,7 @@ const consentSchema = schema({ _id: String, account: mongoose.Schema.Types.Objec
   decidedAt: Date, expiresAt: Date, lastEventAt: Date, revision: Number });
 consentSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 const eventSchema = schema({ subject: String, action: String, session: String, name: String,
-  budgetMin: Number, budgetMax: Number, product: mongoose.Schema.Types.ObjectId, category: String, brand: String, choice: String,
+  viewedPriceBand: String, budgetMin: Number, budgetMax: Number, product: mongoose.Schema.Types.ObjectId, category: String, brand: String, choice: String,
   receivedAt: Date, expiresAt: Date, policy: String, schemaVersion: Number });
 eventSchema.index({ subject: 1, action: 1 }, { unique: true });
 eventSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
@@ -65,6 +66,17 @@ async function erase(req) {
     await Event.deleteMany({ subject: filter._id }, { session });
   });
 }
+// When options span multiple bands the product ID alone cannot establish which
+// price the shopper saw. Omit the inference in that case.
+function viewedPriceBand(product) {
+  const prices = product.variantPrices?.length
+    ? product.variantPrices.map(row => row.customerUnitAmount)
+    : [sellingPricePaise(product)];
+  if (prices.some(price => !Number.isSafeInteger(price) || price <= 0)) return undefined;
+  const bands = new Set(prices.map(price => price < 50000 ? "under-500" :
+    price < 100000 ? "500-to-under-1000" : price < 250000 ? "1000-to-under-2500" : "2500-and-above"));
+  return bands.size === 1 ? [...bands][0] : undefined;
+}
 async function record(req) {
   if (!enabled()) throw fail("Shopping insights are currently unavailable.", 503);
   const body = req.body || {};
@@ -84,9 +96,10 @@ async function record(req) {
     if (!row) throw fail("Shopping analytics permission is required.", 403);
     const filter = { subject: row._id, action: body.action };
     if (await Event.exists(filter).session(session)) return;
-    const product = needsProduct ? await Product.findOne({ _id: body.product, isActive:true }).select("_id category brand").session(session).lean() : null;
+    const product = needsProduct ? await Product.findOne({ _id: body.product, isActive:true }).select(body.name === "product_viewed" ? "_id category brand price discount variantPrices.customerUnitAmount" : "_id category brand").session(session).lean() : null;
     if (needsProduct && !product) throw fail("Unknown catalogue item.");
     await Event.create([{ ...filter, schemaVersion: 1, policy, name: body.name, session: body.session,
+      viewedPriceBand: body.name === "product_viewed" ? viewedPriceBand(product) : undefined,
       choice: body.choice, budgetMin:body.min, budgetMax:body.max, product: product?._id, category: product?.category, brand: product?.brand,
       receivedAt: now, expiresAt: new Date(Math.min(+row.expiresAt, +now + retention * day)) }], { session });
   });
@@ -145,6 +158,7 @@ async function overview(req) {
       products: [...ranked("product",{name:"product_viewed"}), { $lookup: { from:Product.collection.name,
         localField:"_id",foreignField:"_id",pipeline:[{$project:{name:1}}],as:"item"} },
         {$project:{_id:1,count:1,label:{$first:"$item.name"}}}],
+      viewedPriceBands: ranked("viewedPriceBand", {name:"product_viewed",viewedPriceBand:{$type:"string"}}),
       priceFilters: [{$match:{name:"price_filter_selected"}},{$group:{_id:{min:"$budgetMin",max:{$ifNull:["$budgetMax",null]}},count:{$sum:1}}},
         {$sort:{count:-1}},{$limit:20}],
       choices: ranked("choice",{name:{$in:["refinement_applied","need_selected","workout_selected"]}}),
@@ -177,6 +191,7 @@ async function summary(req) {
   return { interests:scores(events), lastMeaningfulActivity:row.lastEventAt || null,
     recentlyViewed:[...new Set(events.filter(e=>e.name==="product_viewed" && e.product).map(e=>String(e.product)))].slice(0,10),
     brands:[...new Set(events.map(e=>e.brand).filter(Boolean))].slice(0,10),
+    viewedPriceBands:[...new Set(events.map(event=>event.viewedPriceBand).filter(Boolean))],
     selectedPriceFilters:events.filter(e=>e.name==="price_filter_selected").slice(0,5).map(e=>({min:e.budgetMin,max:e.budgetMax ?? null})),
     needs:[...new Set(events.filter(e=>e.name==="need_selected").map(e=>e.choice))].slice(0,5) };
 }

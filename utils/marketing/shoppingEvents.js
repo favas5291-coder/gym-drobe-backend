@@ -763,6 +763,9 @@ async function paymentInformation(
     ].includes(
       order.returnRequest?.status,
     ) ||
+    order.payment?.amountsReconciled !== true ||
+    !["paid", "partially-paid"].includes(order.payment?.status) ||
+    !/^pay_[A-Za-z0-9]+$/.test(order.payment?.razorpayPaymentId || order.payment?.transactionId || "") ||
     order.payment?.gateway !==
       "razorpay" ||
     ![
