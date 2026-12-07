@@ -31,6 +31,18 @@ const insights = require("../../utils/shoppingInsights");
     await assert.rejects(insights.record(event),{status:403});
     await assert.rejects(insights.grant(choice),{status:409});
     assert.equal(await mongoose.connection.collection("orders").countDocuments(),0);
+    const account=new mongoose.Types.ObjectId();
+    const alt = {...choice,user:{_id:account},get:()=>accountToken};
+    const accountToken=randomUUID();await insights.grant(alt);
+    await insights.record({...alt,body:{...event.body,name:"checkout_started",choice:undefined}});
+    const orders=mongoose.connection.collection("orders");
+    await orders.insertOne({user:account,status:"confirmed",createdAt:new Date(),pricing:{currency:"INR"},
+      payment:{amountsReconciled:true,grossCollected:99,refundedAmount:0,amountDue:500,totalAmount:599}});
+    const money=(await insights.overview()).accounts;
+    assert.equal(money.orders,1);assert.equal(money.purchasers,0);assert.equal(money.checkoutWithoutOrder,0);assert.equal(money.collectedPaise,9900);
+    await insights.erase(alt);
+    assert.equal((await insights.overview()).accounts,null);assert.equal(await orders.countDocuments(),1);
+    console.log("PASS exact account exclusions, ₹99 collected on a ₹599 order, deletion preserves essential order");
     console.log("PASS separate consent, deduplicated retries, repeat cap, account isolation, rejected identity and purchase fields, deletion, late grant and withdrawal");
   } finally { await mongoose.connection.dropDatabase(); await mongoose.disconnect(); }
 })().catch(err=>{console.error(err);process.exitCode=1});

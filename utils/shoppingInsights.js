@@ -3,6 +3,7 @@
 const crypto = require("node:crypto");
 const mongoose = require("mongoose");
 const Product = require("../models/Product");
+const Order = require("../models/Order");
 
 const day = 86400000;
 const policy = "shopping-insights-v1";
@@ -90,6 +91,43 @@ function ranked(field, condition) {
   return [{ $match:condition }, { $group: { _id:"$"+field, count:{ $sum:1 } } },
     { $sort:{count:-1,_id:1} }, { $limit:20 }];
 }
+// Only signed-in observed accounts can be matched to orders. Group accounts
+// before reading order state so multiple consented devices cannot multiply revenue.
+async function accountSegments(since, now) {
+  const [report] = await Event.aggregate([
+    { $match: { receivedAt:{$gte:since}, expiresAt:{$gt:now} } },
+    { $group: {_id:"$subject",actions:{$addToSet:"$name"}} },
+    { $lookup: {from:Consent.collection.name,localField:"_id",foreignField:"_id",
+      pipeline:[{$match:{account:{$type:"objectId"},policy,expiresAt:{$gt:now}}},
+        {$project:{account:1,decidedAt:1}}],as:"consent"} },
+    { $unwind:"$consent" },
+    { $group:{_id:"$consent.account",decidedAt:{$min:"$consent.decidedAt"},sets:{$push:"$actions"}} },
+    { $set:{actions:{$reduce:{input:"$sets",initialValue:[],in:{$setUnion:["$$value","$$this"]}}}} },
+    { $lookup:{from:Order.collection.name,let:{account:"$_id",start:{$max:[since,"$decidedAt"]}},pipeline:[
+      {$match:{$expr:{$and:[{$eq:["$user","$$account"]},{$gte:["$createdAt","$$start"]}]}}},
+      {$project:{status:1, reconciled:"$payment.amountsReconciled", currency:"$pricing.currency",
+        method:"$payment.method", due:"$payment.amountDue", total:"$pricing.finalTotal", collected:"$payment.grossCollected", refunded:{$ifNull:["$payment.refundedAmount",0]}}},
+      {$group:{_id:null,orders:{$sum:{$cond:[{$in:["$status",["confirmed","processing","shipped","out-for-delivery","delivered"]]},1,0]}},
+        purchases:{$sum:{$cond:[{$and:[{$in:["$status",["confirmed","processing","shipped","out-for-delivery","delivered"]]},
+          {$eq:["$reconciled",true]},{$eq:["$currency","INR"]},{$gt:["$total",0]},{$gte:["$collected","$total"]},{$eq:["$due",0]},{$eq:["$refunded",0]},
+          {$or:[{$eq:["$status","delivered"]},{$in:["$method",["online","razorpay","prepaid"]]}]}]},1,0]}},
+        cancelled:{$sum:{$cond:[{$eq:["$status","cancelled"]},1,0]}},
+        collectedPaise:{$sum:{$cond:[{$and:[{$eq:["$reconciled",true]},{$eq:["$currency","INR"]},{$isNumber:"$collected"}]},
+          {$round:[{$multiply:["$collected",100]},0]},0]}},
+        refundedPaise:{$sum:{$cond:[{$and:[{$eq:["$reconciled",true]},{$eq:["$currency","INR"]},{$isNumber:"$collected"},{$isNumber:"$refunded"}]},
+          {$round:[{$multiply:["$refunded",100]},0]},0]}}}}
+    ],as:"financial"} },
+    {$set:{finance:{$ifNull:[{$first:"$financial"},{orders:0,purchases:0,cancelled:0,collectedPaise:0,refundedPaise:0}]}}},
+    {$group:{_id:null, observedAccounts:{$sum:1}, purchasers:{$sum:{$cond:[{$gt:["$finance.purchases",0]},1,0]}},
+      ...Object.fromEntries([["viewWithoutOrder","product_viewed"],["cartWithoutOrder","cart_added"],
+        ["checkoutWithoutOrder","checkout_started"],["wishlistWithoutOrder","wishlist_added"]].map(([key,name])=>
+        [key,{$sum:{$cond:[{$and:[{$eq:["$finance.orders",0]},{$in:[name,"$actions"]}]},1,0]}}])),
+      orders:{$sum:"$finance.orders"},cancelled:{$sum:"$finance.cancelled"},
+      collectedPaise:{$sum:"$finance.collectedPaise"},refundedPaise:{$sum:"$finance.refundedPaise"}}},
+    {$project:{_id:0}}
+  ]).option({maxTimeMS:2500});
+  return report || null;
+}
 async function overview(req) {
   const period = Number(req?.query?.days || 30);
   if (![7,30,90].includes(period)) throw fail("Choose 7, 30 or 90 days.");
@@ -111,7 +149,7 @@ async function overview(req) {
         {$match:{"sessions.1":{$exists:true}}},{$group:{_id:"$_id.category",count:{$sum:1}}},{$sort:{count:-1}},{$limit:20}],
     } },
   ]).option({ maxTimeMS: 2500 });
-  return { ...rows, visitors: rows.visitors[0]?.count || 0, period, retentionDays:retention };
+  return { ...rows, visitors: rows.visitors[0]?.count || 0, accounts:await accountSegments(since,now), period, retentionDays:retention };
 }
 function scores(events, now = new Date()) {
   const totals = new Map(), seen = new Set();
