@@ -155,7 +155,7 @@ async function overview(req) {
         {$match:{"sessions.1":{$exists:true}}},{$group:{_id:"$_id.category",count:{$sum:1}}},{$sort:{count:-1}},{$limit:20}],
     } },
   ]).option({ maxTimeMS: 2500 });
-  return { ...rows, visitors: rows.visitors[0]?.count || 0, accounts:await accountSegments(since,now), period, retentionDays:retention };
+  return { ...rows, visitors: rows.visitors[0]?.count || 0, grantedSubjects:await Consent.countDocuments({policy,expiresAt:{$gt:now}}).maxTimeMS(1500), accounts:await accountSegments(since,now), period, retentionDays:retention };
 }
 function scores(events, now = new Date()) {
   const totals = new Map(), seen = new Set();
