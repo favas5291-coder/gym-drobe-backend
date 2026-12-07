@@ -913,10 +913,7 @@ function createMarketingWorker({
     if (
       !ids.length
     ) {
-      return (
-        row.eventName ===
-        "PageView"
-      );
+      return ["PageView","Search"].includes(row.eventName);
     }
 
     if (

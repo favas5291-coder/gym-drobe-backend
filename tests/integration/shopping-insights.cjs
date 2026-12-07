@@ -50,6 +50,32 @@ const insights = require("../../utils/shoppingInsights");
     const search={eventName:"Search",actionId:randomUUID(),sourcePath:"/shop"};
     assert.deepEqual(validateShoppingRequest(search),search);
     assert.throws(()=>validateShoppingRequest({...search,term:"raw free text"}));
+    const {Config,Consent:Ads,Event:Outbox} = require("../../models/MarketingStore");
+    const {queuePublicEvent,consentSubject}=require("../../utils/marketing/events");
+    const {createMarketingWorker}=require("../../utils/marketing/worker");
+    process.env.META_CAPI_ACCESS_TOKEN="isolated-fixture-only";
+    await Config.create({_id:"meta",enabled:true,policiesReviewed:true,datasetId:"123456789",pixelEnabled:true,capiEnabled:true,
+      apiVersion:"v26.0",testMode:true,testEventCode:"isolated-fixture",allowedEvents:["Search"]});
+    const bearer="mkt_"+"a".repeat(64), adReq={get:key=>key==="X-GymDrobe-Marketing" ? bearer : undefined};
+    const advertisingSubject=consentSubject(adReq);
+    await Ads.create({_id:advertisingSubject,granted:true,version:1,matching:false,agent:"Isolated test browser",
+      expiresAt:new Date(Date.now()+86400000),preferenceTime:new Date()});
+    const request={...search,consentVersion:1};
+    const first=await queuePublicEvent(adReq,request),second=await queuePublicEvent(adReq,request);
+    assert.ok(first?.eventId);assert.equal(first.eventId,second.eventId);assert.equal(await Outbox.countDocuments(),1);
+    const deliveries=[];
+    const worker=createMarketingWorker({fetchImpl:async (_url,options)=>{
+      const payload=JSON.parse(options.body);deliveries.push(payload);
+      return new Response(JSON.stringify({events_received:1}),{status:200});
+    }});
+    await worker.runOnce();assert.equal(deliveries.length,1);
+    assert.equal(deliveries[0].data[0].event_id,first.eventId);
+    assert.equal(deliveries[0].data[0].event_time,first.eventTime);assert.equal(deliveries[0].test_event_code,"isolated-fixture");
+    assert.equal((await Outbox.findOne({eventId:first.eventId})).state,"accepted");
+    await queuePublicEvent(adReq,{...request,actionId:randomUUID()});
+    await Ads.updateOne({_id:advertisingSubject},{$set:{granted:false},$inc:{version:1}});
+    await worker.runOnce();assert.equal(deliveries.length,1);worker.stop();
+    console.log("PASS isolated worker deduplicates, matches Pixel receipt and original timestamp, sends test code, and suppresses withdrawn exports");
     console.log("PASS private order attribution omitted from serialization and optional Search rejects raw terms");
     console.log("PASS exact account exclusions, ₹99 collected on a ₹599 order, deletion preserves essential order");
     console.log("PASS separate consent, deduplicated retries, repeat cap, account isolation, rejected identity and purchase fields, deletion, late grant and withdrawal");

@@ -9,7 +9,7 @@ const day = 86400000;
 const policy = "shopping-insights-v1";
 const weights = Object.freeze({
   discovery_opened: 0, category_selected: 1, brand_selected: 1, need_selected: 1,
-  workout_selected: 1, refinement_applied: 2, refinement_removed: 0, search_submitted: 1,
+  workout_selected: 1, refinement_applied: 2, refinement_removed: 0, search_submitted: 1, search_no_results:0, price_filter_selected:1,
   product_viewed: 3, wishlist_added: 4, cart_added: 6, checkout_started: 7,
 });
 const choices = {
@@ -26,7 +26,7 @@ const consentSchema = schema({ _id: String, account: mongoose.Schema.Types.Objec
   decidedAt: Date, expiresAt: Date, lastEventAt: Date, revision: Number });
 consentSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 const eventSchema = schema({ subject: String, action: String, session: String, name: String,
-  product: mongoose.Schema.Types.ObjectId, category: String, brand: String, choice: String,
+  budgetMin: Number, budgetMax: Number, product: mongoose.Schema.Types.ObjectId, category: String, brand: String, choice: String,
   receivedAt: Date, expiresAt: Date, policy: String, schemaVersion: Number });
 eventSchema.index({ subject: 1, action: 1 }, { unique: true });
 eventSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
@@ -69,7 +69,11 @@ async function record(req) {
   if (!enabled()) throw fail("Shopping insights are currently unavailable.", 503);
   const body = req.body || {};
   if (!Object.hasOwn(weights, body.name) || !uuid.test(body.action) || !uuid.test(body.session) ||
-      Object.keys(body).some(k => !["action","name","session","product","choice"].includes(k))) throw fail("Invalid shopping event.");
+      Object.keys(body).some(k => !["action","name","session","product","choice",...(body.name === "price_filter_selected" ? ["min","max"] : [])].includes(k))) throw fail("Invalid shopping event.");
+  if (body.name === "price_filter_selected") {
+    const valid = amount => Number.isSafeInteger(amount) && amount >= 0 && amount <= 10000000;
+    if (!valid(body.min) || (body.max !== undefined && (!valid(body.max) || body.max < body.min))) throw fail("Invalid selected price interval.");
+  }
   if (choices[body.name] ? !choices[body.name].includes(body.choice) : body.choice !== undefined) throw fail("Invalid shopping choice.");
   const needsProduct = ["product_viewed","wishlist_added","cart_added","brand_selected","category_selected"].includes(body.name);
   if (needsProduct !== (body.product !== undefined) || (needsProduct && !mongoose.isObjectIdOrHexString(body.product))) throw fail("Invalid catalogue reference.");
@@ -83,7 +87,7 @@ async function record(req) {
     const product = needsProduct ? await Product.findOne({ _id: body.product, isActive:true }).select("_id category brand").session(session).lean() : null;
     if (needsProduct && !product) throw fail("Unknown catalogue item.");
     await Event.create([{ ...filter, schemaVersion: 1, policy, name: body.name, session: body.session,
-      choice: body.choice, product: product?._id, category: product?.category, brand: product?.brand,
+      choice: body.choice, budgetMin:body.min, budgetMax:body.max, product: product?._id, category: product?.category, brand: product?.brand,
       receivedAt: now, expiresAt: new Date(Math.min(+row.expiresAt, +now + retention * day)) }], { session });
   });
 }
@@ -141,6 +145,8 @@ async function overview(req) {
       products: [...ranked("product",{name:"product_viewed"}), { $lookup: { from:Product.collection.name,
         localField:"_id",foreignField:"_id",pipeline:[{$project:{name:1}}],as:"item"} },
         {$project:{_id:1,count:1,label:{$first:"$item.name"}}}],
+      priceFilters: [{$match:{name:"price_filter_selected"}},{$group:{_id:{min:"$budgetMin",max:{$ifNull:["$budgetMax",null]}},count:{$sum:1}}},
+        {$sort:{count:-1}},{$limit:20}],
       choices: ranked("choice",{name:{$in:["refinement_applied","need_selected","workout_selected"]}}),
       funnel: [{ $match:{name:{$in:["product_viewed","cart_added","checkout_started"]}} },
         {$group:{_id:{subject:"$subject",name:"$name"}}},{$group:{_id:"$_id.name",count:{$sum:1}}}],
@@ -168,6 +174,10 @@ async function summary(req) {
   const row = await Consent.findOne(active(req)).lean();
   if (!row) throw fail("Shopping analytics permission is required.",403);
   const events = await Event.find({ subject:row._id, expiresAt:{$gt:new Date()} }).sort({receivedAt:-1}).limit(500).lean();
-  return { interests:scores(events), lastMeaningfulActivity: row.lastEventAt || null };
+  return { interests:scores(events), lastMeaningfulActivity:row.lastEventAt || null,
+    recentlyViewed:[...new Set(events.filter(e=>e.name==="product_viewed" && e.product).map(e=>String(e.product)))].slice(0,10),
+    brands:[...new Set(events.map(e=>e.brand).filter(Boolean))].slice(0,10),
+    selectedPriceFilters:events.filter(e=>e.name==="price_filter_selected").slice(0,5).map(e=>({min:e.budgetMin,max:e.budgetMax ?? null})),
+    needs:[...new Set(events.filter(e=>e.name==="need_selected").map(e=>e.choice))].slice(0,5) };
 }
 module.exports = { policy, enabled, grant, record, erase, summary, overview, scores };
