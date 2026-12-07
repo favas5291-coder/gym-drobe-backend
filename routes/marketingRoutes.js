@@ -18,6 +18,8 @@ const {
 } = require("../models/MarketingStore");
 
 const Order = require("../models/Order");
+const Product = require("../models/Product");
+const {productAdvertisingIssues} = require("../utils/marketing/rules");
 
 const {
   customerFilter,
@@ -538,6 +540,28 @@ router.use(
 );
 
 router.get("/admin/shopping-insights", insightAction(insights.overview));
+
+router.put("/admin/catalog/products/:id/review", handle(async (req,res) => {
+  const {id} = req.params;
+  if (!/^[a-f0-9]{24}$/i.test(id) || !plain(req.body) ||
+      Object.keys(req.body).some(key => !["status","family","condition","updatedAt"].includes(key)) ||
+      !["approved","excluded"].includes(req.body.status) || typeof req.body.updatedAt !== "string" ||
+      !Number.isFinite(Date.parse(req.body.updatedAt))) {
+    fail(400,"INVALID_REVIEW","Choose a review decision and the product revision you inspected.");
+  }
+  const product = await Product.findById(id).select("+metaMarketing").lean();
+  if (!product) fail(404,"PRODUCT_NOT_FOUND","Product unavailable.");
+  const review = {...product.metaMarketing,status:req.body.status,reviewedBy:req.user._id,reviewedAt:new Date()};
+  if (review.status === "approved") {
+    review.family=req.body.family;
+    review.condition=req.body.condition;
+    const issues=productAdvertisingIssues({...product,metaMarketing:review});
+    if (issues.length) fail(400,"INELIGIBLE_PRODUCT",issues.join(" "));
+  }
+  const saved = await Product.updateOne({_id:id,updatedAt:new Date(req.body.updatedAt)},{$set:{metaMarketing:review}});
+  if (!saved.matchedCount) fail(409,"STALE_PRODUCT","Reload the product and review the current version.");
+  res.json({success:true,status:review.status,reviewedAt:review.reviewedAt});
+}));
 
 router.get(
   "/admin/settings",

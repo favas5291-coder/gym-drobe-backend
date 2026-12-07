@@ -70,6 +70,35 @@ const insights = require("../../utils/shoppingInsights");
     const advertisingSubject=consentSubject(adReq);
     await Ads.create({_id:advertisingSubject,granted:true,version:1,matching:false,agent:"Isolated test browser",
       expiresAt:new Date(Date.now()+86400000),preferenceTime:new Date()});
+    const {prepareShoppingEvent} = require("../../utils/marketing/shoppingEvents");
+    const paymentContext = {datasetId:"123456789",epoch:1,testMode:true};
+    await products.updateOne({_id:item},{$set:{name:"Gym duffel",description:"Training bag",stock:3,
+      image:"https://www.gymdrobe.com/fixture.jpg",variantPrices:[],
+      metaMarketing:{status:"approved",family:"accessories",condition:"new",reviewedBy:account,reviewedAt:new Date()}}});
+    const orderId = new mongoose.Types.ObjectId();
+    await orders.insertOne({_id:orderId,orderNumber:"TEST-VERIFIED-STEP",checkoutToken:randomUUID(),user:account,status:"confirmed",items:[{product:item,quantity:1}],
+      pricing:{currency:"INR",totalAfterCoupon:599,shipping:0,finalTotal:599},metadata:{demo:true},
+      payment:{method:"cod-partial",gateway:"razorpay",totalAmount:599,razorpayOrderId:"order_Fixture",status:"pending"},
+      marketing:{...paymentContext,subject:advertisingSubject,consentVersion:1}});
+    const step = {eventName:"AddPaymentInfo",orderId:String(orderId),actionId:randomUUID(),sourcePath:"/checkout"};
+    const consent = {_id:advertisingSubject,version:1};
+    const preparePayment = user => prepareShoppingEvent({user:{_id:user}},step,paymentContext,consent);
+    assert.equal(await preparePayment(account),null);
+    await orders.updateOne({_id:orderId},{$set:{"payment.status":"partially-paid","payment.amountsReconciled":true,
+      "payment.razorpayPaymentId":"pay_Fixture","payment.grossCollected":99,"payment.amountDue":500}});
+    assert.equal(await preparePayment(new mongoose.Types.ObjectId()),null);
+    const checked = await orderModel.findById(orderId)
+      .select("_id items payment metadata +marketing").lean();
+    assert.equal(checked.marketing?.subject,advertisingSubject);
+    assert.equal(checked.payment.amountsReconciled,true);
+    const rules = require("../../utils/marketing/rules");
+    assert.equal(rules.objectId(checked.items[0].product),String(item));
+    const reviewed = await mongoose.model("Product").findById(item).select("+metaMarketing").lean();
+    assert.deepEqual(rules.productAdvertisingIssues(reviewed),[]);
+    const paymentStep = await preparePayment(account);
+    assert.ok(paymentStep);assert.equal(paymentStep.customData.value,599);
+    assert.equal(paymentStep.actionId,(await preparePayment(account)).actionId);
+    console.log("PASS payment information requires verified payment, same owner and consent, with one stable order action ID");
     const request={...search,consentVersion:1};
     const first=await queuePublicEvent(adReq,request),second=await queuePublicEvent(adReq,request);
     assert.ok(first?.eventId);assert.equal(first.eventId,second.eventId);assert.equal(await Outbox.countDocuments(),1);

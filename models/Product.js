@@ -640,6 +640,9 @@ const productSchema = new mongoose.Schema(
       maxlength: 100,
     },
 
+    // Advertising review contains the reviewer identity and is private to the
+    // feed, consented-event worker and admin review routes.
+    metaMarketing: { type: mongoose.Schema.Types.Mixed, select: false },
     // Private fields require explicit admin selection.
     supplier: {
       type: mongoose.Schema.Types.ObjectId,
@@ -1359,6 +1362,7 @@ function transformProduct(
 
   // Protect private fields in normal product output,
   // including newly created documents.
+  delete result.metaMarketing;
   delete result.supplier;
   delete result.purchaseCost;
   delete result.fulfillment;
