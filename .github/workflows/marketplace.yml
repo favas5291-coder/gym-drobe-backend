@@ -2,6 +2,11 @@ name: Supplier marketplace acceptance
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      verify_brand_source:
+        description: Check GymDrobe’s official website without saving artwork
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -20,6 +25,17 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm audit --audit-level=moderate
+      - name: Verify official logo discovery from a public runner
+        if: github.event_name == 'workflow_dispatch' && inputs.verify_brand_source
+        run: |
+          node - <<'JS'
+          const { discover } = require("./utils/brandLogoSources");
+          (async () => {
+            const choices = await discover("https://www.gymdrobe.com/");
+            if (!choices.length) throw Error("The official site did not provide usable artwork.");
+            for (const {source, mime, base64} of choices) console.log(source, mime, Buffer.from(base64, "base64").length, "bytes");
+          })().catch(error => {console.error(error.message); process.exitCode = 1;});
+          JS
       - name: Start isolated loopback replica set
         run: |
           docker run --detach --name gymdrobe-marketplace-fixture -p 127.0.0.1:27018:27017 mongo:8.0 --replSet rs0 --bind_ip_all
@@ -36,6 +52,7 @@ jobs:
           node tests/integration/marketplace-mongo.cjs
           node tests/integration/catalogue-cards.cjs
           node tests/integration/public-search.cjs
+          node tests/integration/brand-logos-mongo.cjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
