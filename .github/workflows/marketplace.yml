@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       verify_brand_source:
-        description: Check the existing Coitonic catalogue brand’s official website without saving artwork
+        description: Check GymDrobe’s official website without saving artwork
         type: boolean
         default: false
 permissions:
@@ -31,7 +31,7 @@ jobs:
           node - <<'JS'
           const { discover } = require("./utils/brandLogoSources");
           (async () => {
-            const choices = await discover("https://coitonic.com/");
+            const choices = await discover("https://www.gymdrobe.com/");
             if (!choices.length) throw Error("The official site did not provide usable artwork.");
             for (const {source, mime, base64} of choices) console.log(source, mime, Buffer.from(base64, "base64").length, "bytes");
           })().catch(error => {console.error(error.message); process.exitCode = 1;});
