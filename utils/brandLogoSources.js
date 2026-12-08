@@ -42,7 +42,10 @@ async function discover(value, read = readPublic) {
   const candidates = await Promise.all(sources.map(async source => {
     try {
       const image = await read(source, true);
-      const bytes = await sharp(image.buffer, { limitInputPixels: 16000000 }).rotate()
+      const pipeline = sharp(image.buffer, { limitInputPixels: 12000000 });
+      const metadata = await pipeline.metadata();
+      if (image.type !== { jpeg:"image/jpeg", png:"image/png", webp:"image/webp" }[metadata.format] || (metadata.pages || 1) > 1) return null;
+      const bytes = await pipeline.rotate()
         .resize({ width: 320, height: 120, fit: "inside", withoutEnlargement: true }).webp().toBuffer();
       return { source: image.url, mime: "image/webp", base64: bytes.toString("base64") };
     } catch { return null; }

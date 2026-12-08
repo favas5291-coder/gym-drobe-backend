@@ -8,7 +8,6 @@ const User = require("../../models/User");
 const Brand = require("../../models/Brand");
 const Product = require("../../models/Product");
 const { Media, Quota, Audit } = require("../../models/Marketplace");
-const logos = require("../../utils/brandLogos");
 const router = require("../../routes/brandRoutes");
 const uri = process.env.GYMDROBE_TEST_MONGO_URI || "";
 if (!/^mongodb:\/\/(127\.0\.0\.1|localhost):\d+\/gymdrobe_fixture_[a-z\d_]+\?/.test(uri) || !uri.includes("replicaSet=")) {
@@ -47,19 +46,25 @@ async function main() {
     })));
     const { discover } = require("../../utils/brandLogoSources");
     const candidates = await discover("https://example.test/", async (url,asset) => asset ?
-      { url, buffer:image } : { url, buffer:Buffer.from('<script type="application/ld+json">{"@type":"Organization","logo":"/mark.png"}</script><header><img alt="logo" src="/wide.png"></header>') });
+      { url, buffer:image, type:"image/png" } : { url, buffer:Buffer.from('<script type="application/ld+json">{"@type":"Organization","logo":"/mark.png"}</script><header><img alt="logo" src="/wide.png"></header>') });
     assert.equal(candidates.length, 2);
     assert.deepEqual(await discover("https://example.test/",async url=>({url,buffer:Buffer.from("<title>Home</title>")})),[]);
     assert.equal((await call("/admin/discover",{ website:"https://127.0.0.1/" }, true)).status,422);
     assert.equal((await call("/admin", null)).status,401);
+    const customer = await User.create({ name:"Shopper", email:"shopper@example.test", password:"Brand-Fixture-Only-123", role:"customer" });
+    const customerToken = jwt.sign({ userId:String(customer._id), authVersion:0 },process.env.JWT_SECRET);
+    const forbidden = await fetch(base+"/brands/admin/discover",{method:"POST",headers:{"Content-Type":"application/json", Authorization:"Bearer "+customerToken},body:JSON.stringify({website:"https://example.test"})});
+    assert.equal(forbidden.status,403);
     assert.equal((await call("/admin/adidas/save",{ revision:0 })).status,401);
     const selected = (await list()).find(row => row.key === "adidas");
     assert.equal(selected.count,2);
     assert.equal(selected.ambiguous,true);
+    assert.equal((await call("/admin/ad%20idas/save",{website:"https://example.test/",revision:0},true)).status,200);
+    assert.equal((await list()).find(row=>row.key==="ad idas").website,"https://example.test/");
     const body = {revision:0, website:"https://example.test/", artwork:{mime,base64}};
     const saved = await Promise.all([call("/admin/adidas/save",body,true),call("/admin/adidas/save",body,true)]);
     assert.ok(saved.some(r=>r.ok));
-    assert.equal(await Brand.countDocuments(),1);
+    assert.equal(await Brand.countDocuments({_id:"adidas"}),1);
     const reopened = (await list()).find(row => row.key === "adidas");
     assert.equal(reopened.website,body.website);
     const publicRows = (await (await call("")).json()).brands;
