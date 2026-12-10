@@ -195,10 +195,7 @@ async function sendEmail({ to, subject, text, reminderId }) {
     }
 
     // Do not log Google's response, tokens, or email content.
-    throw emailError(
-      "EMAIL_SEND_FAILED",
-      "The email service could not send the message."
-    );
+    throw Object.assign(emailError("EMAIL_SEND_FAILED", "The email service could not send the message."), {definite:response.status>=400 && response.status<500 && response.status!==408});
   }
 
   const data = await response.json().catch(() => null);

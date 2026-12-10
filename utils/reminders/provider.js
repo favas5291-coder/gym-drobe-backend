@@ -15,7 +15,10 @@ async function meta(path, options = {}) {
       "Content-Type": "application/json",
     },
   });
-  if (!res.ok) throw Error("WhatsApp provider rejected the request");
+  if (!res.ok)
+    throw Object.assign(Error("WhatsApp provider rejected the request"), {
+      definite: res.status >= 400 && res.status < 500 && res.status !== 408,
+    });
   return res.json();
 }
 const template = (kind) =>
@@ -45,6 +48,20 @@ async function status(channel) {
       throw Error(
         "WhatsApp phone ID does not match the intended business number",
       );
+    const phones = await meta(
+      encodeURIComponent(env.REMINDER_WA_BUSINESS_ID) +
+        "/phone_numbers?fields=id,display_phone_number&limit=100",
+    );
+    if (
+      !phones.data?.some(
+        (p) =>
+          p.id === env.REMINDER_WA_PHONE_ID &&
+          num(p.display_phone_number) === num(intended),
+      )
+    )
+      throw Error(
+        "Phone ID membership in the template business account is unconfirmed",
+      );
     for (const kind of ["product", "cart", "verification"]) {
       const name = template(kind);
       if (!name) throw Error("WhatsApp template missing");
@@ -61,6 +78,19 @@ async function status(channel) {
           t.language === env.REMINDER_WA_LANGUAGE,
       );
       if (!t) throw Error("WhatsApp template approval or language unconfirmed");
+      const body = t.components?.find((c) => c.type === "BODY")?.text || "";
+      const positions = [
+        ...new Set(Array.from(body.matchAll(/\{\{(.*?)\}\}/g), (m) => m[1])),
+      ]
+        .sort()
+        .join(",");
+      if (positions !== (kind === "product" ? "1,2" : "1"))
+        throw Error("Approved template parameters do not match the reminder");
+      if (
+        kind !== "verification" &&
+        !t.components.some((c) => /\bSTOP\b/i.test(c.text || ""))
+      )
+        throw Error("Shopping template needs a STOP instruction");
     }
     return { ready: true, sender: intended };
   } catch (e) {
@@ -152,4 +182,28 @@ function signature(body, sig) {
       .digest(),
   );
 }
-module.exports = { status, send, signature, intended };
+function fingerprint(channel) {
+  const settings =
+    channel === "email"
+      ? [env.EMAIL_FROM, env.GMAIL_CLIENT_ID]
+      : [
+          intended,
+          env.REMINDER_WA_PHONE_ID,
+          env.REMINDER_WA_BUSINESS_ID,
+          env.REMINDER_WA_LANGUAGE,
+          ...["cart", "product", "verification"].map(template),
+        ];
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify(settings))
+    .digest("hex");
+}
+function tested(config, channel) {
+  return Boolean(
+    channel === "email"
+      ? config.testedEmail && config.emailConfiguration === fingerprint(channel)
+      : config.testedWhatsApp &&
+          config.waConfiguration === fingerprint(channel),
+  );
+}
+module.exports = { status, send, signature, intended, fingerprint, tested };

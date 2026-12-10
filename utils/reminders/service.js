@@ -121,9 +121,7 @@ async function challenge(owner, b, now = new Date(), p = provider) {
   if (
     config.paused ||
     (!allowedTest(to) &&
-      (config.dryRun ||
-        !liveGate() ||
-        !config[b.channel === "email" ? "testedEmail" : "testedWhatsApp"]))
+      (config.dryRun || !liveGate() || !provider.tested(config, b.channel)))
   )
     throw bad("Shopping reminders are not accepting new contacts yet.", 503);
   if (!(await p.status(b.channel)).ready)
@@ -178,6 +176,23 @@ async function verify(owner, b, now = new Date()) {
         .deletedCount
     )
       throw bad("Code already used.");
+    if (c.scope === "future")
+      await M.Future.updateOne(
+        { _id: owner },
+        {
+          $set: {
+            channel: c.channel,
+            contact: c.contact,
+            contactKey: c.contactKey,
+            scope: "future",
+            wording: c.wording,
+            consentedAt: now,
+            verifiedAt: now,
+            expires: expiry(now, 365),
+          },
+        },
+        { session: s, upsert: true },
+      );
     await M.Preference.findOneAndUpdate(
       { _id: owner },
       {
@@ -200,7 +215,7 @@ async function verify(owner, b, now = new Date()) {
           status: "scheduled",
           removed: [],
           events: [],
-          expires: expiry(now, c.scope === "future" ? 365 : 30),
+          expires: expiry(now, 30),
         },
         $inc: { version: 1 },
       },
@@ -221,15 +236,47 @@ async function activity(owner, b, now = new Date()) {
     !["view", "cart", "checkout"].includes(b.kind)
   )
     throw bad("Invalid activity.");
-  if (!(await M.Preference.exists({ _id: owner, enabled: true }))) return;
+
   const config = await cfg();
   await tx(async (s) => {
-    const r = await M.Preference.findOne({
-      _id: owner,
-      enabled: true,
-      expires: { $gt: now },
-    }).session(s);
-    if (!r || r.events.includes(b.event)) return;
+    let r = await M.Preference.findById(owner).session(s);
+    if (r?.events?.includes(b.event)) return;
+    if (!r?.enabled || r.expires <= now) {
+      const future = await M.Future.findOne({
+        _id: owner,
+        expires: { $gt: now },
+      })
+        .session(s)
+        .lean();
+      if (!future) return;
+      if (!r) r = new M.Preference({ _id: owner });
+      for (const field of [
+        "channel",
+        "contact",
+        "contactKey",
+        "scope",
+        "wording",
+        "verifiedAt",
+        "consentedAt",
+        "expires",
+      ])
+        r[field] = future[field];
+      Object.assign(r, {
+        enabled: true,
+        view: null,
+        cart: [],
+        product: "",
+        removed: [],
+        scopedCart: [],
+        status: "ready",
+      });
+    }
+    const delivery = await M.Cap.updateOne(
+      { _id: "activity:" + owner + ":" + b.event },
+      { $setOnInsert: { expires: expiry(now, 30) } },
+      { upsert: true, session: s },
+    );
+    if (!delivery.upsertedCount) return;
     const view = b.kind === "view" ? line(b.view) : null,
       cart = b.kind !== "view" ? lines(b.cart) : null;
     if (cart) {
@@ -257,6 +304,9 @@ async function activity(owner, b, now = new Date()) {
     if (!active) r.started = now;
     r.events = [...r.events.slice(-127), b.event];
     r.lastAction = now;
+    r.expires = new Date(
+      Math.min(+expiry(now, 30), +expiry(r.consentedAt, 365)),
+    );
     r.due = new Date(+now + config.delay * 60000);
     r.status = "scheduled";
     r.version++;
@@ -336,8 +386,17 @@ async function link(r, kind, items, now, s) {
   );
   return SITE + "/shopping-reminder#" + token;
 }
-async function stop(filter, reason, now = new Date()) {
+async function stop(filter, reason, now = new Date(), deliveryId) {
   await tx(async (s) => {
+    if (deliveryId) {
+      const replay = await M.Cap.updateOne(
+        { _id: "stop:" + hash(deliveryId) },
+        { $setOnInsert: { expires: expiry(now, 30) } },
+        { upsert: true, session: s },
+      );
+      if (!replay.upsertedCount) return;
+    }
+    await M.Future.deleteMany(filter, { session: s });
     await M.Challenge.deleteMany(
       filter.contactKey
         ? { contactKey: filter.contactKey }
@@ -374,7 +433,7 @@ async function dispatch(now = new Date(), p = provider) {
   const ready =
     !real ||
     ((await p.status(due.channel)).ready &&
-      config[due.channel === "email" ? "testedEmail" : "testedWhatsApp"]);
+      provider.tested(config, due.channel));
   let outgoing;
   try {
     await tx(async (s) => {
@@ -514,14 +573,15 @@ async function dispatch(now = new Date(), p = provider) {
         { _id: outgoing.id, status: "sending" },
         { $set: { status: "sent", providerId, reason: "Provider accepted" } },
       );
-    } catch {
+    } catch (error) {
       await M.Receipt.updateOne(
         { _id: outgoing.id, status: "sending" },
         {
           $set: {
-            status: "unknown",
-            reason:
-              "Provider acceptance unknown; check provider before retrying",
+            status: error.definite ? "failed" : "unknown",
+            reason: error.definite
+              ? "Provider rejected message"
+              : "Provider acceptance unknown; check provider before retrying",
           },
         },
       );
@@ -572,6 +632,40 @@ async function redeem(token, confirm, now = new Date()) {
     ),
   };
 }
+async function orderPlaced(order, now = new Date()) {
+  if (!order || ["cancelled", "payment-pending"].includes(order.status)) return;
+  const owner = order.user
+    ? "u:" + order.user
+    : order.guestSession
+      ? "g:" + order.guestSession
+      : null;
+  if (!owner) return;
+  const ids = new Set(order.items.map((x) => String(x.product)));
+  await tx(async (session) => {
+    const r = await M.Preference.findOne({
+      _id: owner,
+      status: { $in: ["scheduled", "sending"] },
+    }).session(session);
+    if (!r || (order.payment?.verifiedAt || order.createdAt) < r.started)
+      return;
+    const targets =
+      r.scope === "product"
+        ? [r.product]
+        : r.scope === "cart"
+          ? r.scopedCart
+          : [r.view?.id, ...r.cart.map((x) => x.id)];
+    if (!targets.some((id) => ids.has(id))) return;
+    r.status = "cancelled";
+    r.version++;
+    r.due = null;
+    if (r.scope !== "future") r.enabled = false;
+    await r.save({ session });
+    await audit(
+      receipt(owner, r.channel, "cancelled", "Order placed", now),
+      session,
+    );
+  });
+}
 async function reconcile(now = new Date()) {
   // Query a stable Gmail Message-ID following ambiguity. WhatsApp reports through signed callbacks.
   const row = await M.Receipt.findOneAndUpdate(
@@ -602,6 +696,7 @@ module.exports = {
   M,
   bad,
   reconcile,
+  orderPlaced,
   enabled,
   provider,
   contact,

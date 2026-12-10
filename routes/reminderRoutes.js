@@ -37,13 +37,39 @@ function reminderLimit(req, res, next) {
 }
 const router = express.Router();
 router.get(
+  "/availability",
+  wrap(async () => {
+    const config = await S.M.Config.findById("store").lean();
+    return {
+      delay: config?.delay || 60,
+      liveEnabled:
+        !!config &&
+        !config.paused &&
+        !config.dryRun &&
+        S.enabled() &&
+        S.liveGate() &&
+        ["email", "whatsapp"].some((c) => S.provider.tested(config, c)),
+    };
+  }),
+);
+router.get(
   "/preference",
   customerAccess,
   wrap(async (req) => {
     const r = await S.M.Preference.findById(owner(req)).select(
       "enabled channel scope",
     );
-    return { enabled: !!r?.enabled, channel: r?.channel, scope: r?.scope };
+    if (r?.enabled)
+      return { enabled: true, channel: r.channel, scope: r.scope };
+    const future = await S.M.Future.findOne({
+      _id: owner(req),
+      expires: { $gt: new Date() },
+    }).select("channel");
+    return {
+      enabled: !!future,
+      channel: future?.channel,
+      scope: future ? "future" : undefined,
+    };
   }),
 );
 router.post(
@@ -125,7 +151,7 @@ router.patch(
       if (
         !S.enabled() ||
         !S.liveGate() ||
-        (!config.testedEmail && !config.testedWhatsApp)
+        !["email", "whatsapp"].some((c) => S.provider.tested(config, c))
       )
         throw S.bad(
           "Confirm a test delivery and opt-out, and enable the deployment gate first.",
@@ -134,7 +160,10 @@ router.patch(
         ["email", "testedEmail"],
         ["whatsapp", "testedWhatsApp"],
       ])
-        if (config[k] && !(await S.provider.status(c)).ready)
+        if (
+          config[k] &&
+          (!S.provider.tested(config, c) || !(await S.provider.status(c)).ready)
+        )
           throw S.bad("Reverify the sender and templates first.");
     }
     await S.M.Config.updateOne(
@@ -172,6 +201,7 @@ router.post(
       { contactKey: S.digest(channel + ":" + to) },
     );
     rec._id = id;
+    rec.configuration = S.provider.fingerprint(channel);
     await S.M.Receipt.create(rec);
     try {
       const providerId = await S.provider.send({
@@ -213,6 +243,7 @@ router.post(
     });
     if (
       !r ||
+      r.configuration !== S.provider.fingerprint(r.channel) ||
       req.body.received !== true ||
       !(await S.M.Receipt.exists({
         contactKey: r.contactKey,
@@ -227,6 +258,8 @@ router.post(
       { _id: "store" },
       {
         $set: {
+          [r.channel === "email" ? "emailConfiguration" : "waConfiguration"]:
+            r.configuration,
           [r.channel === "email" ? "testedEmail" : "testedWhatsApp"]:
             new Date(),
         },
@@ -264,7 +297,13 @@ function webhook(app) {
             for (const msg of v.messages || [])
               if (/^stop$/i.test(msg.text?.body?.trim() || "")) {
                 const contactKey = S.digest("whatsapp:+" + msg.from);
-                await S.stop({ contactKey }, "Customer opted out");
+                if (typeof msg.id !== "string" || !msg.id) continue;
+                await S.stop(
+                  { contactKey },
+                  "Customer opted out",
+                  new Date(),
+                  msg.id,
+                );
                 if (S.allowedTest("+" + msg.from))
                   await S.M.Receipt.updateOne(
                     { _id: "stop:" + msg.id },

@@ -48,10 +48,21 @@ test("WhatsApp sender and template language must match live provider records", a
                 name: new URL(url).searchParams.get("name"),
                 language: "en",
                 status: state,
+                components: [
+                  {
+                    type: "BODY",
+                    text:
+                      new URL(url).searchParams.get("name") === "view"
+                        ? "{{1}} {{2}} STOP"
+                        : "{{1}} STOP",
+                  },
+                ],
               },
             ],
           }
-        : { display_phone_number: phone },
+        : String(url).includes("/phone_numbers")
+          ? { data: [{ id: "phone", display_phone_number: phone }] }
+          : { display_phone_number: phone },
   }));
   assert.equal((await S.provider.status("whatsapp")).ready, false);
   phone = "+91 85908 46237";

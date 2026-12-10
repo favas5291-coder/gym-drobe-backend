@@ -14,6 +14,21 @@ const row = {
   quantity: Number,
 };
 module.exports = {
+  Future: model(
+    "Future",
+    {
+      _id: String,
+      channel: String,
+      contact: String,
+      contactKey: String,
+      scope: String,
+      wording: String,
+      verifiedAt: Date,
+      consentedAt: Date,
+      expires: Date,
+    },
+    [[{ contactKey: 1 }, {}], ttl],
+  ),
   Preference: model(
     "Preference",
     {
@@ -69,6 +84,7 @@ module.exports = {
       kind: String,
       status: String,
       reason: String,
+      configuration: String,
       providerId: String,
       nextCheck: Date,
       expires: Date,
@@ -97,6 +113,8 @@ module.exports = {
     delay: { type: Number, default: 60 },
     paused: { type: Boolean, default: false },
     dryRun: { type: Boolean, default: true },
+    emailConfiguration: String,
+    waConfiguration: String,
     testedEmail: Date,
     testedWhatsApp: Date,
   }),
