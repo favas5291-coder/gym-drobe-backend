@@ -46,6 +46,7 @@ module.exports = {
       cart: [row],
       view: row,
       removed: [String],
+      removedVariants: [String],
       due: Date,
       lastAction: Date,
       started: Date,

@@ -67,6 +67,7 @@ function line(v) {
     quantity: q,
   };
 }
+const variantKey = (x) => JSON.stringify([x.id, x.size || "", x.colour || ""]);
 function lines(v) {
   if (!Array.isArray(v) || v.length > 100) throw bad("Invalid cart.");
   return v.map(line);
@@ -214,6 +215,7 @@ async function verify(owner, b, now = new Date()) {
           started: now,
           status: "scheduled",
           removed: [],
+          removedVariants: [],
           events: [],
           expires: expiry(now, 30),
         },
@@ -267,6 +269,7 @@ async function activity(owner, b, now = new Date()) {
         cart: [],
         product: "",
         removed: [],
+        removedVariants: [],
         scopedCart: [],
         status: "ready",
       });
@@ -280,7 +283,13 @@ async function activity(owner, b, now = new Date()) {
     const view = b.kind === "view" ? line(b.view) : null,
       cart = b.kind !== "view" ? lines(b.cart) : null;
     if (cart) {
-      const cartIds = new Set(cart.map((x) => x.id));
+      const cartIds = new Set(cart.map((x) => x.id)),
+        kept = new Set(cart.map(variantKey));
+      r.removedVariants = [
+        ...new Set([...r.removedVariants, ...r.cart.map(variantKey)]),
+      ]
+        .filter((x) => !kept.has(x))
+        .slice(-200);
       r.removed = [
         ...new Set([
           ...r.removed,
@@ -477,6 +486,7 @@ async function dispatch(now = new Date(), p = provider) {
       const fits = (x) =>
         !ids.has(x.id) &&
         !r.removed.includes(x.id) &&
+        !r.removedVariants.includes(variantKey(x)) &&
         (r.scope !== "product" || x.id === r.product) &&
         (r.scope !== "cart" || r.scopedCart.includes(x.id));
       let kind = "cart",
