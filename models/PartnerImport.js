@@ -1,0 +1,168 @@
+const mongoose = require("mongoose");
+const { Schema } = mongoose;
+const id = Schema.Types.ObjectId;
+const mixed = Schema.Types.Mixed;
+const options = { timestamps: true, optimisticConcurrency: true };
+const connection = new Schema(
+  {
+    origin: { type: String, required: true },
+    supplier: { type: id, ref: "Supplier", required: true },
+    reservationUrl: String,
+    configuredBy: id,
+    name: String,
+    feed: String,
+    platform: String,
+    brand: String,
+    currency: String,
+    markup: { type: Number, default: 10 },
+    rounding: { type: String, enum: ["paise", "rupee"], default: "paise" },
+    mrpRequired: { type: Boolean, default: true },
+    logoCandidate: mixed,
+    logoCheckedAt: Date,
+    dispatchConfirmed: Boolean,
+    categoryMap: { type: Map, of: String },
+    autoPublish: Boolean,
+    syncStock: { type: Boolean, default: true },
+    syncPrice: { type: Boolean, default: true },
+    importNew: { type: Boolean, default: true },
+    paused: Boolean,
+    interval: { type: Number, default: 5 },
+    credential: { type: String, select: false },
+    webhookKey: { type: String, select: false },
+    pendingSync: Boolean,
+    feedEtag: String,
+    lastPartial: Date,
+    lastSuccess: Date,
+    nextRun: Date,
+    lastError: String,
+    failures: { type: Number, default: 0 },
+    configurationRevision: { type: Number, default: 0 },
+  },
+  options,
+);
+connection.index({ origin: 1, supplier: 1 }, { unique: true });
+connection.index({ paused: 1, nextRun: 1 });
+const job = new Schema(
+  {
+    connection: { type: id, required: true },
+    active: Boolean,
+    status: String,
+    mode: String,
+    visited: { type: [String], select: false },
+    cursor: String,
+    staged: mixed,
+    offset: { type: Number, default: 0 },
+    page: { type: Number, default: 0 },
+    sourceEtag: String,
+    discovered: { type: Number, default: 0 },
+    imported: { type: Number, default: 0 },
+    updated: { type: Number, default: 0 },
+    published: { type: Number, default: 0 },
+    skipped: { type: Number, default: 0 },
+    failed: { type: Number, default: 0 },
+    lease: String,
+    leaseUntil: Date,
+    due: Date,
+    issues: [String],
+    createdBy: id,
+  },
+  options,
+);
+job.index(
+  { connection: 1 },
+  { unique: true, partialFilterExpression: { active: true } },
+);
+job.index({ active: 1, status: 1, due: 1, leaseUntil: 1 });
+const listing = new Schema(
+  {
+    connection: { type: id, required: true },
+    externalId: { type: String, required: true },
+    canonical: String,
+    product: { type: id, ref: "Product" },
+    source: mixed,
+    unitProfitPaise: Number,
+    applied: mixed,
+    overrides: mixed,
+    identityKeys: [String],
+    lastSeen: id,
+    lastVerified: Date,
+    problem: String,
+    discontinued: Boolean,
+  },
+  options,
+);
+listing.index({ connection: 1, externalId: 1 }, { unique: true });
+listing.index(
+  { connection: 1, canonical: 1 },
+  { unique: true, partialFilterExpression: { canonical: { $type: "string" } } },
+);
+listing.index(
+  { connection: 1, identityKeys: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { "identityKeys.0": { $exists: true } },
+  },
+);
+listing.index({ product: 1 }, { unique: true, sparse: true });
+const audit = new Schema(
+  {
+    connection: id,
+    job: id,
+    listing: id,
+    actor: id,
+    type: String,
+    message: String,
+    before: mixed,
+    after: mixed,
+  },
+  options,
+);
+audit.index({ connection: 1, createdAt: -1 });
+const reservation = new Schema(
+  {
+    order: { type: id, required: true },
+    connection: id,
+    endpoint: String,
+    items: [mixed],
+    state: {
+      type: String,
+      enum: ["requested", "held", "committing", "committed", "released"],
+      default: "requested",
+    },
+    expires: Date,
+    nextCheck: Date,
+    lastError: String,
+  },
+  options,
+);
+reservation.index({ order: 1, connection: 1 }, { unique: true });
+reservation.index({ nextCheck: 1 });
+const failure = new Schema(
+  {
+    connection: id,
+    identity: String,
+    message: String,
+    digest: String,
+    open: Boolean,
+    job: id,
+  },
+  options,
+);
+failure.index({ connection: 1, identity: 1 }, { unique: true });
+failure.index({ connection: 1, open: 1 });
+const receipt = new Schema({
+  connection: { type: id, required: true },
+  digest: { type: String, required: true },
+  expires: { type: Date, required: true },
+});
+receipt.index({ connection: 1, digest: 1 }, { unique: true });
+receipt.index({ expires: 1 }, { expireAfterSeconds: 0 });
+module.exports = {
+  Receipt: mongoose.model("PartnerWebhookReceipt", receipt),
+  Failure: mongoose.model("PartnerImportFailure", failure),
+  Reservation: mongoose.model("PartnerReservation", reservation),
+  Connection: mongoose.model("PartnerSource", connection),
+  Job: mongoose.model("PartnerImportJob", job),
+  Listing: mongoose.model("PartnerListing", listing),
+  Audit: mongoose.model("PartnerImportEvent", audit),
+};

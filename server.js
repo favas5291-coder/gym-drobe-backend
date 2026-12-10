@@ -106,6 +106,9 @@ app.use(
   paymentWebhookRoutes,
 );
 
+if (process.env.PARTNER_IMPORT_ENABLED === "true") {
+  app.post("/api/partner-events/:id", ...require("./routes/partnerRoutes").webhook());
+}
 app.use(
   express.json({
     limit: "1mb",
@@ -120,6 +123,9 @@ app.get("/api/health", (req, res) => {
 });
 
 app.use("/api/products", productRoutes);
+if (process.env.PARTNER_IMPORT_ENABLED === "true") {
+  app.use("/api/admin/partner-imports", require("./routes/partnerRoutes").router());
+}
 app.use("/api/brands", require("./routes/brandRoutes")());
 app.use("/api/auth", authRoutes);
 app.use("/api/addresses", addressRoutes);
@@ -318,6 +324,7 @@ async function boot() {
 
   await initializeIndexes([
     Brand,
+    ...(process.env.PARTNER_IMPORT_ENABLED === "true" ? Object.values(require("./models/PartnerImport")) : []),
     SupportTicket,
     Supplier,
     KitTemplate,

@@ -26,6 +26,7 @@ const COLOR_LABELS = [
 // Never pass customer-submitted sourcing information here.
 function snapshotProductSourcing(product) {
   return {
+    ...(product?.partnerListing ? { partnerListing: product.partnerListing } : {}),
     meeshoProductLink: safeMeeshoLink(
       product?.meeshoProductLink
     ),

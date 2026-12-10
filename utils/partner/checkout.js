@@ -1,0 +1,100 @@
+const { Listing, Connection, Failure } = require("../../models/PartnerImport");
+const { read } = require("./access");
+const { normalized } = require("./product");
+const { getDiscountedPrice } = require("../orderPricing");
+const { readySupplier } = require("./worker");
+function unavailable() {
+  return Object.assign(
+    Error(
+      "Supplier stock, price or dispatch could not be confirmed. Refresh your bag before paying.",
+    ),
+    { status: 409, code: "SUPPLIER_RECHECK_REQUIRED", gymdrobe: true },
+  );
+}
+async function verifyPartnerItems(items, products, reader = read) {
+  const byProduct = new Map(
+    products.filter((p) => p.partnerListing).map((p) => [String(p._id), p]),
+  );
+  if (!byProduct.size) return;
+  try {
+    for (const product of byProduct.values()) {
+      const listing = await Listing.findById(product.partnerListing).lean();
+      if (
+        !listing?.source?.inventoryUrl ||
+        listing.discontinued ||
+        listing.overrides?.unpublish
+      )
+        throw unavailable();
+      if (
+        await Failure.exists({
+          connection: listing.connection,
+          identity: listing.externalId,
+          open: true,
+        })
+      )
+        throw unavailable();
+      const source = await Connection.findById(listing.connection)
+        .select("+credential")
+        .lean();
+      if (!source || source.paused || !(await readySupplier(source.supplier)))
+        throw unavailable();
+      const current = await require("./adapters").liveProduct(
+        source,
+        listing,
+        reader,
+      );
+      if (
+        String(current.id) !== listing.externalId ||
+        current.fulfillmentReady !== true ||
+        current.discontinued
+      )
+        throw unavailable();
+      const live = normalized(current, source, listing.overrides).fields;
+      if (
+        source.mrpRequired &&
+        live.variantPrices.some((v) => v.mrpUnitAmount == null)
+      )
+        throw unavailable();
+      const requirements = new Map();
+      for (const item of items.filter(
+        (i) => String(i.product) === String(product._id),
+      )) {
+        const size = item.selectedSize || "",
+          color = item.selectedColor || "";
+        const key = JSON.stringify([size, color]);
+        requirements.set(key, (requirements.get(key) || 0) + item.quantity);
+        const offer = live.variantPrices.find(
+          (v) => v.size === size && v.color === color,
+        );
+        const quantity = live.colors.length
+          ? live.variants[color]?.[size || "default"]
+          : live.sizes.length
+            ? live.variants[size]
+            : live.stock;
+        if (
+          !offer ||
+          !(quantity >= requirements.get(key)) ||
+          offer.customerUnitAmount !==
+            Math.round(getDiscountedPrice(product, size, color) * 100) ||
+          (item.price != null &&
+            offer.customerUnitAmount !== Math.round(Number(item.price) * 100))
+        )
+          throw unavailable();
+      }
+    }
+  } catch {
+    throw unavailable();
+  }
+}
+async function unreservedProducts(products, reserved) {
+  if (!reserved.length) return products;
+  const listings = await Listing.find({
+    _id: { $in: products.map((p) => p.partnerListing) },
+    connection: { $in: reserved },
+  })
+    .select("_id")
+    .lean();
+  const keys = new Set(listings.map((l) => String(l._id)));
+  return products.filter((p) => !keys.has(String(p.partnerListing)));
+}
+module.exports = { verifyPartnerItems, unreservedProducts };

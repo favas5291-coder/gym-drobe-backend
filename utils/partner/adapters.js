@@ -1,0 +1,425 @@
+"use strict";
+const { SaxesParser } = require("saxes");
+const { parse } = require("papaparse");
+const { secureUrl, read } = require("./access");
+const JSON_TYPES = ["application/json", "application/feed+json"];
+const XML_TYPES = [
+  "application/xml",
+  "text/xml",
+  "application/rss+xml",
+  "application/atom+xml",
+];
+const HTML_TYPES = ["text/html", "application/xhtml+xml"];
+
+function xmlTree(text) {
+  const parser = new SaxesParser(),
+    root = { children: [] },
+    stack = [root];
+  let count = 0;
+  parser.on("doctype", () => {
+    throw Error("External declarations are not accepted.");
+  });
+  parser.on("opentag", (tag) => {
+    if (++count > 100000 || stack.length > 32)
+      throw Error("XML page exceeds limits.");
+    const node = {
+      name: tag.name.split(":").pop(),
+      text: "",
+      children: [],
+      attributes: tag.attributes,
+    };
+    stack.at(-1).children.push(node);
+    stack.push(node);
+  });
+  parser.on("text", (value) => {
+    stack.at(-1).text += value;
+  });
+  parser.on("cdata", (value) => {
+    stack.at(-1).text += value;
+  });
+  parser.on("closetag", () => stack.pop());
+  parser.write(text).close();
+  return root.children[0];
+}
+function typedFeedFields(row) {
+  const value = { ...row };
+  for (const key of ["fulfillmentReady", "discontinued", "availability"]) {
+    if (row[key] === "true" || row[key] === "false")
+      value[key] = row[key] === "true";
+  }
+  return value;
+}
+function decodeRows(buffer, type) {
+  const text = buffer.toString("utf8");
+  if (JSON_TYPES.includes(type)) {
+    const body = JSON.parse(text);
+    if (!Array.isArray(body.products))
+      throw Error("Feed needs a products array.");
+    return { rows: body.products, next: body.next || null };
+  }
+  if (["text/csv", "application/csv"].includes(type)) {
+    const parsed = parse(text, {
+      delimiter: ",",
+      header: false,
+      skipEmptyLines: "greedy",
+    });
+    if (parsed.errors.length)
+      throw Error("Invalid CSV. Check quotes and delimiters.");
+    const [headers, ...records] = parsed.data;
+    if (
+      !headers?.length ||
+      headers.length > 200 ||
+      headers.some(
+        (key) =>
+          !/^[A-Za-z][A-Za-z0-9_]{0,80}$/.test(key) ||
+          ["constructor", "prototype"].includes(key),
+      ) ||
+      new Set(headers).size !== headers.length
+    )
+      throw Error("Invalid or duplicate CSV fields.");
+    const rows = records.map((values) => {
+      if (values.length !== headers.length)
+        throw Error("CSV field count does not match the header.");
+      return Object.fromEntries(
+        headers.map((key, index) => [key, values[index]]),
+      );
+    });
+    return {
+      rows: rows.map((r) => ({
+        ...typedFeedFields(r),
+        variants: r.variants ? JSON.parse(r.variants) : undefined,
+        images: r.images ? JSON.parse(r.images) : undefined,
+      })),
+      next: null,
+    };
+  }
+  const tree = xmlTree(text);
+  const parent =
+    tree.name === "rss"
+      ? tree.children.find((c) => c.name === "channel")
+      : tree;
+  if (!parent || !["channel", "products", "feed"].includes(parent.name))
+    throw Error("Unrecognized XML feed.");
+  const rows = parent.children
+    .filter((n) => ["product", "item", "entry"].includes(n.name))
+    .map((n) => {
+      const obj = Object.fromEntries(
+        n.children.map((c) => [c.name, c.text.trim()]),
+      );
+      const price = String(obj.sale_price || obj.price || "").match(
+        /^(\d+(?:\.\d{1,2})?)(?:\s+([A-Z]{3}))?$/,
+      );
+      return {
+        ...typedFeedFields(obj),
+        name: obj.title || obj.name,
+        url: obj.link || obj.url,
+        sourcePrice: price?.[1] ?? obj.sourcePrice,
+        regularPrice: obj.price,
+        currency: price?.[2] || obj.currency,
+        images: n.children
+          .filter((c) =>
+            ["image", "image_link", "additional_image_link"].includes(c.name),
+          )
+          .map((c) => c.text.trim()),
+        variants: obj.variants ? JSON.parse(obj.variants) : undefined,
+      };
+    });
+  return {
+    rows,
+    next: parent.children.find((n) => n.name === "next")?.text.trim() || null,
+  };
+}
+function shopify(p, source) {
+  const names = (p.options || []).map((o) => String(o.name).toLowerCase());
+  const option = (v, regex) => {
+    const i = names.findIndex((n) => regex.test(n));
+    return i < 0 ? "" : v["option" + (i + 1)] || "";
+  };
+  return {
+    id: p.id,
+    name: p.title,
+    description: p.body_html,
+    brand: p.vendor,
+    category: p.product_type,
+    inventoryUrl: "/products/" + encodeURIComponent(p.handle) + ".json",
+    fulfillmentReady: source.dispatchConfirmed === true,
+    url: new URL("/products/" + encodeURIComponent(p.handle), source.origin)
+      .href,
+    images: p.images?.map((i) => i.src),
+    currency: source.currency,
+    variants: p.variants?.map((v) => ({
+      id: v.id,
+      sku: v.sku,
+      size: option(v, /^size$/),
+      color: option(v, /^colou?r$/),
+      sourcePrice: v.price,
+      regularPrice: v.regular_price ?? v.compare_at_price,
+      stock: v.inventory_quantity,
+      availability: v.available,
+    })),
+  };
+}
+function woo(p, source) {
+  return {
+    id: p.id,
+    name: p.name,
+    url: p.permalink,
+    description: p.description,
+    category: p.categories?.[0]?.name,
+    brand: p.brands?.[0]?.name,
+    images: p.images?.map((i) => i.src),
+    sourcePrice: p.price,
+    regularPrice: p.regular_price,
+    currency: source.currency,
+    sku: p.sku,
+    stock: p.stock_quantity,
+    availability: p.stock_status === "instock",
+    unsupported: !["simple", "variable"].includes(p.type),
+    inventoryUrl: "/wp-json/wc/v3/products/" + encodeURIComponent(p.id),
+    fulfillmentReady:
+      source.dispatchConfirmed === true && p.status === "publish",
+  };
+}
+function magento(p, source) {
+  const attrs = Object.fromEntries(
+    (p.custom_attributes || []).map((a) => [a.attribute_code, a.value]),
+  );
+  return {
+    id: p.id,
+    sku: p.sku,
+    name: p.name,
+    description: attrs.description,
+    category: attrs.category,
+    brand: attrs.brand,
+    currency: source.currency,
+    sourcePrice: p.price,
+    stock: p.extension_attributes?.stock_item?.qty,
+    availability: p.status === 1,
+    url:
+      attrs.url_key &&
+      new URL("/" + attrs.url_key + ".html", source.origin).href,
+    images: p.media_gallery_entries
+      ?.filter((i) => !i.disabled)
+      .map(
+        (i) =>
+          new URL(
+            "/media/catalog/product/" + i.file.replace(/^\/+/, ""),
+            source.origin,
+          ).href,
+      ),
+    inventoryUrl: "/rest/V1/products/" + encodeURIComponent(p.sku),
+    fulfillmentReady: source.dispatchConfirmed === true && p.status === 1,
+    unsupported: p.type_id !== "simple" || attrs.special_price != null,
+  };
+}
+
+async function wooDetails(p, source, reader) {
+  const product = woo(p, source);
+  if (p.type !== "variable") return product;
+  const variants = [];
+  for (let pageNumber = 1; pageNumber <= 50; pageNumber++) {
+    const endpoint =
+      product.inventoryUrl + "/variations?per_page=50&page=" + pageNumber;
+    const res = await reader(source, endpoint, JSON_TYPES);
+    const batch = JSON.parse(res.buffer.toString());
+    if (!Array.isArray(batch))
+      throw Error("Partner variant page was unavailable.");
+    for (const v of batch) {
+      const pick = (regex) =>
+        v.attributes?.find((a) => regex.test(a.name))?.option;
+      if (v.attributes?.some((a) => !/^size$|^colou?r$/i.test(a.name)))
+        product.unsupported = true;
+      variants.push({
+        id: v.id,
+        sku: v.sku,
+        size: pick(/^size$/i),
+        color: pick(/^colou?r$/i),
+        sourcePrice: v.price,
+        regularPrice: v.regular_price ?? v.compare_at_price,
+        stock: v.stock_quantity,
+        availability: v.stock_status === "instock" && v.status === "publish",
+      });
+    }
+    if (batch.length < 50) {
+      product.variants = variants;
+      return product;
+    }
+  }
+  throw Error("Partner variation list exceeds the 2,500-option product limit.");
+}
+async function liveProduct(source, listing, reader = read) {
+  if (source.platform === "shopify-admin")
+    return require("./shopifyAdmin").live(source, listing.externalId, reader);
+  const res = await reader(source, listing.source.inventoryUrl, JSON_TYPES);
+  const data = JSON.parse(res.buffer.toString());
+  if (source.platform === "woocommerce")
+    return wooDetails(data, source, reader);
+  if (source.platform === "magento") return magento(data, source);
+  if (source.platform === "shopify" && !source.inventoryTemplate) {
+    const product = shopify(data.product || data, source);
+    product.fulfillmentReady = source.dispatchConfirmed === true;
+    return product;
+  }
+  return data;
+}
+
+function apiPage(source, n) {
+  if (source.platform === "shopify") return "/products.json?limit=50&page=" + n;
+  if (source.platform === "woocommerce")
+    return "/wp-json/wc/v3/products?status=publish&per_page=50&page=" + n;
+  return (
+    "/rest/V1/products?searchCriteria[pageSize]=50&searchCriteria[currentPage]=" +
+    n
+  );
+}
+async function detect(source, reader = read) {
+  if (source.feed)
+    return { platform: "feed", feed: secureUrl(source.feed, source.origin) };
+  const { buffer } = await reader(source, source.origin, HTML_TYPES, {
+    anonymous: true,
+  });
+  const html = buffer.toString();
+  for (const [tag] of html.matchAll(/<link\b[^>]{1,2048}>/gi)) {
+    if (!/rel=["'](?:product-feed|gymdrobe-catalogue)["']/i.test(tag)) continue;
+    const href = tag.match(/\bhref=["']([^"']+)["']/i)?.[1];
+    if (href) return { platform: "feed", feed: secureUrl(href, source.origin) };
+  }
+  if (/cdn\.shopify\.com|Shopify\.shop\b/i.test(html))
+    return { platform: source.credential ? "shopify-admin" : "shopify" };
+  if (/woocommerce|wp-content\/plugins\/woocommerce/i.test(html))
+    return { platform: "woocommerce" };
+  if (/Magento_|mage\/cookies/i.test(html)) return { platform: "magento" };
+  return { platform: "sitemap" };
+}
+function structured(html, url) {
+  const nodes = [];
+  for (const m of html.matchAll(
+    /<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script\s*>/gi,
+  )) {
+    try {
+      for (const n of [].concat(JSON.parse(m[1])))
+        nodes.push(...[].concat(n?.["@graph"] || n));
+    } catch {}
+  }
+  return nodes
+    .filter((n) => [].concat(n?.["@type"]).includes("Product"))
+    .map((p) => {
+      const offer = Array.isArray(p.offers) ? p.offers[0] : p.offers;
+      return {
+        id: p.productID || p.sku || url,
+        sku: p.sku,
+        url,
+        name: p.name,
+        category: p.category,
+        brand: p.brand?.name || p.brand,
+        description: p.description,
+        images: []
+          .concat(p.image || [])
+          .map((i) => (typeof i === "string" ? i : i.url)),
+        sourcePrice: offer?.price,
+        currency: offer?.priceCurrency,
+        stock: offer?.inventoryLevel?.value,
+        unsupported: Array.isArray(p.offers) && p.offers.length !== 1,
+      };
+    });
+}
+async function page(source, cursor, reader = read, etag) {
+  if (source.platform === "shopify-admin")
+    return require("./shopifyAdmin").page(source, cursor, reader);
+  if (source.platform === "sitemap") {
+    const state = cursor
+      ? JSON.parse(cursor)
+      : { maps: ["/sitemap.xml"], pages: [], seen: [] };
+    if (!state.pages.length) {
+      const url = secureUrl(state.maps.shift(), source.origin);
+      if (state.seen.includes(url) || state.seen.length >= 500)
+        throw Error(
+          "Sitemap cycle or sitemap limit. Supply a paginated partner feed.",
+        );
+      state.seen.push(url);
+      const result = await require("./crawl").fetchPage(
+          source,
+          url,
+          XML_TYPES,
+          reader,
+        ),
+        tree = xmlTree(result.buffer.toString());
+      if (!["sitemapindex", "urlset"].includes(tree.name))
+        throw Error("No supported sitemap. Supply an official feed.");
+      const urls = tree.children
+        .map((n) => n.children.find((c) => c.name === "loc")?.text.trim())
+        .filter(Boolean)
+        .map((u) => secureUrl(u, source.origin));
+      if (urls.length > 10000)
+        throw Error("Sitemap page too large. Supply a paginated partner feed.");
+      state[tree.name === "sitemapindex" ? "maps" : "pages"].push(...urls);
+    }
+    const rows = [];
+    if (state.pages.length) {
+      const url = state.pages.shift(),
+        result = await require("./crawl").fetchPage(
+          source,
+          url,
+          HTML_TYPES,
+          reader,
+        );
+      rows.push(...structured(result.buffer.toString(), url));
+    }
+    return {
+      rows,
+      next:
+        state.maps.length || state.pages.length ? JSON.stringify(state) : null,
+    };
+  }
+  if (source.platform === "feed") {
+    const url = secureUrl(cursor || source.feed, source.origin);
+    const result = await reader(
+      source,
+      url,
+      [...JSON_TYPES, ...XML_TYPES, "text/csv", "application/csv"],
+      { etag },
+    );
+    if (result.notModified) return { rows: [], next: null, etag: result.etag };
+    const data = decodeRows(result.buffer, result.type);
+    if (data.rows.length > 2000)
+      throw Error("Split large feeds into pages of 2,000 products or fewer.");
+    return {
+      rows: data.rows,
+      next: data.next ? secureUrl(data.next, source.origin) : null,
+      etag: data.next ? null : result.etag,
+    };
+  }
+  const n = Number(cursor || 1);
+  const result = await reader(source, apiPage(source, n), JSON_TYPES);
+  const body = JSON.parse(result.buffer.toString());
+  const items =
+    source.platform === "shopify"
+      ? body.products
+      : source.platform === "magento"
+        ? body.items
+        : body;
+  if (!Array.isArray(items))
+    throw Error(
+      "Unexpected partner response. Check catalogue read access or configure an authorized feed.",
+    );
+  const convert = { shopify, woocommerce: woo, magento }[source.platform];
+  if (!convert) throw Error("Unsupported partner platform.");
+  const rows = [];
+  for (const item of items)
+    rows.push(
+      source.platform === "woocommerce"
+        ? await wooDetails(item, source, reader)
+        : convert(item, source),
+    );
+  return { rows, next: items.length >= 50 ? String(n + 1) : null };
+}
+module.exports = {
+  liveProduct,
+  page,
+  detect,
+  decodeRows,
+  structured,
+  shopify,
+  woo,
+  magento,
+};

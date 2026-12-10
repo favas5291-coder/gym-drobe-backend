@@ -686,7 +686,7 @@ async function findProduct(id) {
   ) {
     const product =
       await Product.findById(id)
-        .select("+meeshoProductLink +marketplaceAccount +marketplaceCommercial +marketplaceListing");
+        .select("+partnerListing +meeshoProductLink +marketplaceAccount +marketplaceCommercial +marketplaceListing");
 
     if (product) {
       return product;
@@ -700,7 +700,7 @@ async function findProduct(id) {
     const product =
       await Product.findOne({
         legacyId: Number(id),
-      }).select("+meeshoProductLink +marketplaceAccount +marketplaceCommercial +marketplaceListing");
+      }).select("+partnerListing +meeshoProductLink +marketplaceAccount +marketplaceCommercial +marketplaceListing");
 
     if (product) {
       return product;
@@ -709,7 +709,7 @@ async function findProduct(id) {
 
   return Product.findOne({
     slug: id.toLowerCase(),
-  }).select("+meeshoProductLink +marketplaceAccount +marketplaceCommercial +marketplaceListing");
+  }).select("+partnerListing +meeshoProductLink +marketplaceAccount +marketplaceCommercial +marketplaceListing");
 }
 
 async function snapshot(body) {
@@ -1108,6 +1108,8 @@ async function snapshot(body) {
       color,
     );
   }
+
+  await require("../../utils/partner/checkout").verifyPartnerItems([...rows.values()], [...products.values()]);
 
   const method =
     body.deliveryMethod ??
@@ -2610,6 +2612,8 @@ async function createRazorpayOrder(
       }
     }
 
+    await require("../../utils/partner/reservations").reserve(order._id, current.items);
+
     stage =
       "razorpay-order-create-or-recover";
 
@@ -3128,7 +3132,7 @@ async function finalizeCapturedPayment(
   const initial =
     await Order.findById(
       orderId,
-    );
+    ).select("+items.sourcing");
 
   checkPayment(
     initial,
@@ -3152,6 +3156,24 @@ async function finalizeCapturedPayment(
   let result;
 
   try {
+    // External reads happen before the Mongo transaction. Existing paid or
+    // refunding orders retain their idempotent callback and refund paths.
+    const partnerItems = initial.items.filter(item => item.sourcing?.partnerListing);
+    if (partnerItems.length && !paidOrder(initial) && !refunding(initial)) {
+      const imported = await Product.find({ _id: { $in: partnerItems.map(item => item.product) } })
+        .select("+partnerListing").lean();
+      const resolved = new Map(imported.map(product => [String(product._id), String(product.partnerListing)]));
+      try {
+        if (partnerItems.some(item => resolved.get(String(item.product)) !== String(item.sourcing.partnerListing))) {
+          throw Error("Partner listing changed.");
+        }
+        const reserved = await require("../../utils/partner/reservations").confirm(orderId);
+        const needsLive = await require("../../utils/partner/checkout").unreservedProducts(imported,reserved);
+        await require("../../utils/partner/checkout").verifyPartnerItems(partnerItems, needsLive);
+      } catch {
+        throw problem(409, "Supplier availability changed after payment.", "PAID_STOCK_UNAVAILABLE");
+      }
+    }
     result =
       await transaction(
         async (session) => {

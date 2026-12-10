@@ -649,6 +649,7 @@ const productSchema = new mongoose.Schema(
       index: true,
     },
 
+    partnerListing: { type: mongoose.Schema.Types.ObjectId, ref: "PartnerListing", select: false },
     marketplaceAccount: { type: mongoose.Schema.Types.ObjectId, ref: "MarketplaceAccount", select: false, index: true },
     marketplaceListing: { type: mongoose.Schema.Types.ObjectId, ref: "MarketplaceListing", select: false },
     marketplaceCommercial: { type: mongoose.Schema.Types.Mixed, select: false },
@@ -1364,6 +1365,7 @@ function transformProduct(
   delete result.fulfillment;
   delete result.meeshoProductLink;
   delete result.marketplaceAccount;
+  delete result.partnerListing;
   delete result.marketplaceListing;
   delete result.marketplaceCommercial;
 
