@@ -86,6 +86,8 @@ const {
 const app = express();
 
 app.use(cors());
+const reminders = require("./routes/reminderRoutes");
+reminders.webhook(app);
 
 // API responses may contain customer data or current payment/stock state.
 // Apply before parsers/routes so authentication, validation and error replies
@@ -119,6 +121,7 @@ app.get("/api/health", (req, res) => {
   });
 });
 
+app.use("/api/reminders",reminders.router);
 app.use("/api/products", productRoutes);
 app.use("/api/brands", require("./routes/brandRoutes")());
 app.use("/api/auth", authRoutes);
@@ -194,6 +197,16 @@ let startup = null;
 let stopping = null;
 let shuttingDown = false;
 let marketingRetry = null;
+let reminderTimer;
+function startReminderTimer() {
+ const reminders=require("./utils/reminders/service");
+ if(!reminders.enabled())return;
+ async function run(){
+  try{for(let n=0;n<25&&!shuttingDown;n++)if(!await reminders.dispatch())break;await reminders.reconcile();}catch{console.error("Shopping reminder check deferred");}
+  if(!shuttingDown){reminderTimer=setTimeout(run,15000);reminderTimer.unref();}
+ }
+ reminderTimer=setTimeout(run,1000);reminderTimer.unref();
+}
 
 async function initializeMarketing(attempt = 1) {
   if (shuttingDown) return;
@@ -317,6 +330,7 @@ async function boot() {
   }
 
   await initializeIndexes([
+    ...Object.values(require("./models/ShoppingReminder")),
     Brand,
     SupportTicket,
     Supplier,
@@ -388,6 +402,7 @@ async function boot() {
   // Serve shopping first.
   // Start marketing after its indexes are ready.
   void initializeMarketing();
+  startReminderTimer();
 
   return server;
 }
@@ -423,6 +438,7 @@ function shutdown() {
     marketingRetry = null;
   }
 
+  clearTimeout(reminderTimer);
   stopMarketingWorker();
 
   stopping = (async () => {
