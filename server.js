@@ -197,27 +197,7 @@ let startup = null;
 let stopping = null;
 let shuttingDown = false;
 let marketingRetry = null;
-let reminderTimer;
-let reminderOrders;
-function startReminderTimer() {
-  const reminders = require("./utils/reminders/service");
-  if (!reminders.enabled()) return;
-  async function run() {
-    if (!reminderOrders) {
-      // Observe only committed orders. The dispatcher also queries orders before handoff.
-      const stream=require("./models/Order").watch([{$match:{operationType:{$in:["insert","update","replace"]}}}],{fullDocument:"updateLookup"});
-      reminderOrders=stream;
-      stream.on("change", event=>{reminders.orderPlaced(event.fullDocument).catch(()=>{});});
-      stream.on("error",()=>{if(reminderOrders===stream)reminderOrders=null;stream.close().catch(()=>{});});
-    }
-    try {
-      for(let n=0;n<25&&!shuttingDown;n++)if(!await reminders.dispatch())break;
-      await reminders.reconcile();
-    } catch {console.error("Shopping reminder check deferred");}
-    if(!shuttingDown){reminderTimer=setTimeout(run,15000);reminderTimer.unref();}
-  }
-  reminderTimer=setTimeout(run,1000);reminderTimer.unref();
-}
+let stopReminderWorker;
 
 async function initializeMarketing(attempt = 1) {
   if (shuttingDown) return;
@@ -413,7 +393,7 @@ async function boot() {
   // Serve shopping first.
   // Start marketing after its indexes are ready.
   void initializeMarketing();
-  startReminderTimer();
+  stopReminderWorker = require("./utils/reminders/worker").startReminderWorker();
   // No outbound messages: report only provider readiness after the listener is up.
   void Promise.all(["email","whatsapp"].map(async channel=>{
     const result=await require("./utils/reminders/provider").status(channel);
@@ -454,8 +434,7 @@ function shutdown() {
     marketingRetry = null;
   }
 
-  clearTimeout(reminderTimer);
-  void reminderOrders?.close().catch(()=>{});
+  const remindersStopped=stopReminderWorker?.();
   stopMarketingWorker();
 
   stopping = (async () => {
@@ -471,6 +450,7 @@ function shutdown() {
     try {
       // Finish pending startup before disconnecting MongoDB.
       // boot() checks shuttingDown before opening the listener.
+      await remindersStopped;
       await startup?.catch(
         () => {},
       );
