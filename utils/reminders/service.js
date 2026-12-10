@@ -73,12 +73,15 @@ function lines(v) {
   return v.map(line);
 }
 const tx = (fn) => mongoose.connection.transaction(fn);
-const cfg = () =>
-  M.Config.findOneAndUpdate(
+async function cfg() {
+  const saved = await M.Config.findById("store");
+  if (saved) return saved;
+  return M.Config.findOneAndUpdate(
     { _id: "store" },
     { $setOnInsert: { _id: "store" } },
     { upsert: true, returnDocument: "after" },
   );
+}
 const receipt = (owner, channel, status, reason, now, extra = {}) => ({
   _id: crypto.randomUUID(),
   owner,
