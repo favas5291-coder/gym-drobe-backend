@@ -194,7 +194,9 @@ function magento(p, source) {
     currency: source.currency,
     sourcePrice: p.price,
     stock: p.extension_attributes?.stock_item?.qty,
-    availability: p.status === 1,
+    availability:
+      p.status === 1 &&
+      [true, 1, "1"].includes(p.extension_attributes?.stock_item?.is_in_stock),
     url:
       attrs.url_key &&
       new URL("/" + attrs.url_key + ".html", source.origin).href,

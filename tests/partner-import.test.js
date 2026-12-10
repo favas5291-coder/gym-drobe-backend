@@ -290,3 +290,16 @@ test("WooCommerce variable products preserve each sellable quantity; Magento com
     2,
   );
 });
+
+test("Magento blocks a disabled stock item even when a quantity remains on record", () => {
+  const { magento } = require("../utils/partner/adapters");
+  const item = {
+    type_id: "simple",
+    status: 1,
+    price: 999,
+    extension_attributes: { stock_item: { qty: 3, is_in_stock: false } },
+  };
+  assert.equal(magento(item, base).availability, false);
+  item.extension_attributes.stock_item.is_in_stock = true;
+  assert.equal(magento(item, base).availability, true);
+});
