@@ -74,18 +74,25 @@ function reconcileStock(fields, previous, actual) {
   fields.stock = total;
 }
 async function applyItem(raw, source, job, session) {
-  const id = String(raw?.id ?? raw?.sku ?? raw?.url ?? "").trim();
+  const { canonicalUrl, manualMatches } = require("./identity");
+  const canonical = raw.url ? canonicalUrl(raw.url, source.origin) : undefined;
+  const id = String(raw?.id ?? canonical ?? raw?.sku ?? "").trim();
   if (!id || id.length > 2048) throw Error("Missing stable source identity.");
   if (
     job.mode === "retry" &&
+    !(await Listing.exists({
+      connection: source._id,
+      externalId: id,
+      problem: { $gt: "" },
+    }).session(session)) &&
     !(await Failure.exists({
       connection: source._id,
       identity: id,
       open: true,
     }).session(session))
   )
-    return "skipped";
-  const canonical = raw.url ? secureUrl(raw.url, source.origin) : undefined;
+    return "duplicate";
+
   const identityKeys = [
     raw.sku,
     ...(Array.isArray(raw.variants) ? raw.variants.map((v) => v?.sku) : []),
@@ -129,11 +136,14 @@ async function applyItem(raw, source, job, session) {
       "SKU reused by a different source product. Review identity before merging.",
     );
   if (row.lastSeen?.equals(job._id)) {
-    if (!same(row.source, raw))
+    if (
+      row.canonical !== canonical ||
+      !same({ ...row.source, url: canonical }, { ...raw, url: canonical })
+    )
       throw Error(
         "Conflicting entries identify the same product on this traversal.",
       );
-    return "skipped";
+    return "duplicate";
   }
   row.externalId = id;
   row.identityKeys = [...new Set(identityKeys)];
@@ -156,7 +166,35 @@ async function applyItem(raw, source, job, session) {
     });
     return "updated";
   }
-  const { fields } = normalized(raw, source, row.overrides);
+  if (!product && canonical) {
+    const candidates = await manualMatches(Product, canonical, session);
+    if (candidates.length) {
+      const match = candidates[0];
+      const certain =
+        candidates.length === 1 &&
+        !match.partnerListing &&
+        String(match.brand).toLowerCase() ===
+          String(raw.brand || source.brand).toLowerCase() &&
+        (!match.supplier || match.supplier.equals(source.supplier));
+      row.problem =
+        certain && match.isActive
+          ? ""
+          : "Review the existing editor listing before linking this product.";
+      row.source = raw;
+      await row.save({ session });
+      return row.problem ? "review" : "skipped";
+    }
+  }
+  let fields;
+  try {
+    ({ fields } = normalized(raw, source, row.overrides));
+  } catch (error) {
+    if (product) throw error;
+    row.source = raw;
+    row.problem = plain(error.message, 200);
+    await row.save({ session });
+    return "review";
+  }
   const first = !product;
   if (first) {
     const suffix = row._id.toString();
@@ -224,9 +262,25 @@ async function applyItem(raw, source, job, session) {
     .select("+marketplaceAccount")
     .session(session)
     .lean();
-  if (
-    supplier?.marketplaceAccount &&
-    (!eligible ||
+  let reason = "";
+  if (!mrpVerified) reason = "A verified MRP is missing.";
+  else if (!raw.inventoryUrl)
+    reason = "Connect an authoritative inventory feed.";
+  else if (!raw.fulfillmentReady)
+    reason = "Supplier dispatch readiness is unconfirmed.";
+  else if (!eligible)
+    reason = "Verify the supplier and enable direct dispatch.";
+  else if (supplier?.marketplaceAccount) {
+    if (!raw.commercialDetails)
+      reason =
+        "Supply approved commercial details for the marketplace supplier.";
+    else if (
+      (raw.variants || [raw]).some(
+        (v) => (v.supplierCost ?? raw.supplierCost) == null,
+      )
+    )
+      reason = "Supply the agreed supplier cost for every variant.";
+    else if (
       !(await require("./commercial").applyCommercial({
         supplier,
         product,
@@ -234,9 +288,12 @@ async function applyItem(raw, source, job, session) {
         raw,
         source,
         session,
-      })))
-  )
-    product.isActive = false;
+      }))
+    )
+      reason =
+        "Check the supplier account, accepted terms, authorized brand and category.";
+  }
+  if (reason) product.isActive = false;
   if (first || product.isModified()) await product.save({ session });
   const after = fieldsOf(product, [...Object.keys(fields), "isActive"]);
   row.product = product._id;
@@ -245,7 +302,12 @@ async function applyItem(raw, source, job, session) {
     raw,
     row.overrides,
   );
-  row.problem = "";
+  row.problem = product.isActive
+    ? ""
+    : reason ||
+      (row.overrides?.unpublish
+        ? "Unpublished by administrator."
+        : "Automatic publication is off or the listing was manually unpublished.");
   row.source = raw;
   row.discontinued = false;
   row.lastVerified = new Date();
@@ -318,6 +380,7 @@ async function applyItem(raw, source, job, session) {
         "Check MRP policy, live inventory and verified supplier dispatch before publication.",
     });
   if (product.isActive && !before.isActive) job.published++;
+  if (!product.isActive) return "review";
   return first ? "imported" : changed ? "updated" : "skipped";
 }
 function fence(job) {
@@ -348,16 +411,13 @@ async function processJob(job, reader) {
     if (!source.logoCheckedAt) {
       let candidate;
       try {
-        const probe = reader
-          ? (url, image) =>
-              reader(
-                source,
-                url,
-                image
-                  ? ["image/png", "image/jpeg", "image/webp"]
-                  : ["text/html"],
-              )
-          : undefined;
+        const probe = (url, image) =>
+          require("./crawl").fetchPage(
+            source,
+            url,
+            image ? ["image/png", "image/jpeg", "image/webp"] : ["text/html"],
+            reader,
+          );
         [candidate] = await require("../brandLogoSources").discover(
           source.origin,
           probe,
@@ -401,11 +461,12 @@ async function processJob(job, reader) {
     const saved = await Job.updateOne(fence(job), {
       ...(nextDigest ? { $push: { visited: nextDigest } } : {}),
       $set: {
+        ...(Number.isSafeInteger(data.total) ? { expected: data.total } : {}),
+        scanError: "",
         staged: data,
         offset: 0,
         sourceEtag: !job.page && !data.next ? data.etag : null,
       },
-      $inc: { discovered: data.rows.length },
     });
     if (!saved.modifiedCount) return;
     job.staged = data;
@@ -425,17 +486,25 @@ async function processJob(job, reader) {
           .session(session);
         if (!locked || locked.offset !== i) throw Error("Lease expired.");
         const outcome = await applyItem(raw, source, locked, session);
-        if (outcome !== "skipped" || job.mode === "retry")
+        if (outcome !== "duplicate" && outcome !== "review")
           await Failure.updateOne(
             {
               connection: source._id,
-              identity: String(raw.id ?? raw.sku ?? raw.url),
+              identity: String(
+                raw.id ??
+                  (raw.url
+                    ? require("./identity").canonicalUrl(raw.url, source.origin)
+                    : raw.sku),
+              ),
               open: true,
             },
             { $set: { open: false } },
             { session },
           );
-        locked[outcome]++;
+        if (outcome !== "duplicate") {
+          locked[outcome]++;
+          locked.discovered++;
+        }
         locked.offset++;
         locked.leaseUntil = new Date(Date.now() + 60000);
         await locked.save({ session });
@@ -452,18 +521,47 @@ async function processJob(job, reader) {
           plain(raw?.id || raw?.name || "Product", 80) +
           ": " +
           plain(error.message, 200);
+        let identity = String(
+          raw?.id ?? raw?.sku ?? raw?.url ?? "page-" + job.page + "-" + i,
+        ).slice(0, 2048);
+        if (!raw?.id && raw?.url) {
+          try {
+            identity = require("./identity").canonicalUrl(
+              raw.url,
+              source.origin,
+            );
+          } catch {
+            /* The invalid URL is itself the failure key. */
+          }
+        }
+        const repeated = await Failure.exists({
+          connection: source._id,
+          identity,
+          job: job._id,
+        }).session(session);
+        const seen =
+          !repeated &&
+          (await Listing.exists({
+            connection: source._id,
+            externalId: identity,
+            lastSeen: job._id,
+          }).session(session));
         const update = await Job.updateOne(
           { ...fence(job), offset: i },
           {
-            $inc: { offset: 1, failed: 1 },
-            $push: { issues: { $each: [message], $slice: -20 } },
+            $inc: {
+              offset: 1,
+              failed: repeated ? 0 : 1,
+              discovered: repeated || seen ? 0 : 1,
+            },
+            ...(repeated
+              ? {}
+              : { $push: { issues: { $each: [message], $slice: -20 } } }),
           },
           { session },
         );
         if (!update.modifiedCount) throw Error("Lease expired.");
-        const identity = String(
-          raw?.id ?? raw?.sku ?? raw?.url ?? "page-" + job.page + "-" + i,
-        ).slice(0, 2048);
+        if (repeated) return;
         const digest = crypto
           .createHash("sha256")
           .update(message)
@@ -505,12 +603,36 @@ async function processJob(job, reader) {
     });
     return;
   }
+  const mismatch =
+    current.mode !== "retry" &&
+    current.expected != null &&
+    current.discovered !== current.expected;
+  const partial =
+    mismatch ||
+    (current.mode !== "retry" &&
+      !current.discovered &&
+      !current.sourceEtag &&
+      current.expected !== 0);
   await mongoose.connection.transaction(async (session) => {
     const done = await Job.updateOne(
       fence(job),
       {
         $set: {
-          status: current.failed ? "needs-review" : "completed",
+          status: partial
+            ? "partial"
+            : current.failed || current.review
+              ? "needs-review"
+              : "completed",
+          ...(partial
+            ? {
+                issues: [
+                  ...current.issues,
+                  mismatch
+                    ? "Unique product count differs from the supplied catalogue total."
+                    : "No structured products found. Connect an authorized catalogue feed.",
+                ],
+              }
+            : {}),
           active: false,
           staged: null,
           lease: null,
@@ -527,13 +649,17 @@ async function processJob(job, reader) {
         $set: {
           pendingSync: false,
           feedEtag:
-            current.failed || latest.pendingSync
+            partial || current.failed || latest.pendingSync
               ? null
               : current.sourceEtag || null,
-          ...(current.failed
+          ...(partial || current.failed
             ? { lastPartial: new Date() }
             : { lastSuccess: new Date() }),
-          lastError: current.failed ? "Products require review." : "",
+          lastError: partial
+            ? "Partial catalogue scan. Check import history."
+            : current.failed
+              ? "Products require review."
+              : "",
           failures: 0,
           nextRun: latest.paused
             ? null
@@ -565,7 +691,7 @@ async function tick(reader) {
     {
       active: true,
       $or: [
-        { status: "queued", due: { $lte: now } },
+        { status: { $in: ["queued", "partial"] }, due: { $lte: now } },
         { status: "running", leaseUntil: { $lt: now } },
       ],
     },
@@ -587,12 +713,17 @@ async function tick(reader) {
       if (!held) return;
       const source = await Connection.findById(job.connection).session(session);
       source.failures++;
-      source.lastError = plain(e.message, 200);
+      source.lastError =
+        e.httpStatus === 401 || e.httpStatus === 403
+          ? "The brand denied catalogue access. Connect its authorized feed or read-only API credentials."
+          : plain(e.message, 200);
+      source.lastPartial = new Date();
       const delay = Math.max(
         e.retryAfterMs || 0,
         Math.min(3600000, 30000 * 2 ** Math.min(source.failures - 1, 7)),
       );
-      held.status = "queued";
+      held.status = held.page || held.offset ? "partial" : "queued";
+      held.scanError = source.lastError;
       held.due = new Date(Date.now() + delay);
       held.lease = null;
       held.leaseUntil = null;

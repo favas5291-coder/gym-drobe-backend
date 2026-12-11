@@ -33,6 +33,7 @@ async function readPublic(input, image = false, policy = {}) {
       response.destroy();
       if(policy.payload)throw Error("Supplier reservation redirects are not supported.");
       url = new URL(response.headers.location, url);
+      if (policy.beforeRedirect) await policy.beforeRedirect(url.href);
       continue;
     }
     if (response.statusCode===304 && policy.etag) {
@@ -49,7 +50,7 @@ async function readPublic(input, image = false, policy = {}) {
     }
     const chunks=[];let bytes=0;
     for await(const part of response){bytes+=part.length;if(bytes>maxBytes){response.destroy();throw Error("Source exceeds the download limit.");}chunks.push(part);}
-    return {buffer:Buffer.concat(chunks),type,url:url.href,etag:response.headers.etag};
+    return {buffer:Buffer.concat(chunks),type,url:url.href,etag:response.headers.etag,link:response.headers.link,total:response.headers["x-wp-total"]};
   }
   throw Error("Too many redirects.");
 }

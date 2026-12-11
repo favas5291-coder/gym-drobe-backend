@@ -659,6 +659,7 @@ const productSchema = new mongoose.Schema(
     // Keep the legacy field name for existing records.
     // This supports generic brand/supplier product links.
     meeshoProductLink: {
+      index: true,
       type: String,
       default: "",
       select: false,

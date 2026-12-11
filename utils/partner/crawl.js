@@ -26,10 +26,16 @@ async function rules(source, reader = read) {
 async function fetchPage(source, address, types, reader = read) {
   const url = secureUrl(address, source.origin);
   const entry = await rules(source, reader);
-  if (entry.policy.isAllowed(url, agent) === false)
-    throw Error(
-      "Partner robots policy excludes this page. Configure an authorized feed.",
-    );
+  function check(destination) {
+    if (
+      entry.policy.isAllowed(secureUrl(destination, source.origin), agent) ===
+      false
+    )
+      throw Error(
+        "Partner robots policy excludes this page. Configure an authorized feed.",
+      );
+  }
+  check(url);
   const delay = Math.max(1000, (entry.policy.getCrawlDelay(agent) || 0) * 1000);
   if (delay > 30000)
     throw Error(
@@ -39,6 +45,6 @@ async function fetchPage(source, address, types, reader = read) {
   entry.next = start + delay;
   if (start > Date.now())
     await new Promise((resolve) => setTimeout(resolve, start - Date.now()));
-  return reader(source, url, types, { anonymous: true });
+  return reader(source, url, types, { anonymous: true, beforeRedirect: check });
 }
 module.exports = { rules, fetchPage };

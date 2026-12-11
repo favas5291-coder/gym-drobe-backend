@@ -44,7 +44,12 @@ async function verifyPartnerItems(items, products, reader = read) {
         reader,
       );
       if (
-        String(current.id) !== listing.externalId ||
+        String(
+          current.id ??
+            (current.url
+              ? require("./identity").canonicalUrl(current.url, source.origin)
+              : current.sku),
+        ) !== listing.externalId ||
         current.fulfillmentReady !== true ||
         current.discontinued
       )

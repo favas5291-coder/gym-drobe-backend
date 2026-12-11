@@ -22,9 +22,27 @@ function stock(row) {
     Number(row.stock) > 1000000
   )
     throw Error(
-      "Partner must supply a verified stock quantity for each offer.",
+      row.availability === true
+        ? "In stock, quantity unknown. Supply a verified stock quantity."
+        : "Availability and stock quantity unknown. Connect an inventory feed.",
     );
   return Number(row.stock);
+}
+function mediaUrl(value, source) {
+  if (typeof value !== "string" || !value.trim())
+    throw Error("Partner media URL is missing.");
+  const url = new URL(secureUrl(new URL(value, source.origin)));
+  const allowed = new Set([
+    new URL(source.origin).hostname,
+    ...(process.env.PARTNER_MEDIA_HOSTS || "")
+      .split(",")
+      .map((h) => h.trim().toLowerCase()),
+  ]);
+  if (["shopify", "shopify-admin"].includes(source.platform))
+    allowed.add("cdn.shopify.com");
+  if (!allowed.has(url.hostname))
+    throw Error("Approve the partner media host: " + url.hostname);
+  return url.href;
 }
 function normalized(raw, source, overrides = {}) {
   if (!raw || raw.unsupported)
@@ -34,13 +52,19 @@ function normalized(raw, source, overrides = {}) {
     category = plain(
       source.categoryMap?.get?.(raw.category) ||
         source.categoryMap?.[raw.category] ||
-        raw.category,
+        raw.category ||
+        source.defaultCategory,
       100,
     );
-  if (!name || !brand || !category || !raw.url)
-    throw Error("Supply a name, brand, category and canonical product URL.");
+  if (!name) throw Error("The source product name is missing.");
+  if (!brand) throw Error("Set the brand name on this connection.");
+  if (!category)
+    throw Error(
+      "The source category is missing. Set a default GymDrobe category or supply a category in the feed.",
+    );
+  if (!raw.url) throw Error("The canonical source product URL is missing.");
   const canonical = secureUrl(raw.url, source.origin),
-    images = (raw.images || []).map((u) => secureUrl(u));
+    images = (raw.images || []).map((u) => mediaUrl(u, source));
   if (!images.length) throw Error("Product photographs are missing.");
   if (!Array.isArray(raw.variants) && raw.variants != null)
     throw Error("Invalid offer list.");
@@ -114,7 +138,7 @@ function normalized(raw, source, overrides = {}) {
     material: plain(raw.material, 500),
     images,
     image: images[0],
-    videoUrl: raw.videoUrl ? secureUrl(raw.videoUrl) : "",
+    videoUrl: raw.videoUrl ? mediaUrl(raw.videoUrl, source) : "",
     highlights: (raw.features || []).map((s) => plain(s, 500)),
     careInstructions: (raw.careInstructions || []).map((s) => plain(s, 500)),
     specifications: Object.fromEntries(
@@ -140,7 +164,7 @@ function normalized(raw, source, overrides = {}) {
   if (raw.colorImages)
     fields.colorImages = raw.colorImages.map((row) => ({
       color: plain(row.color, 80),
-      images: row.images.map((url) => secureUrl(url)),
+      images: row.images.map((url) => mediaUrl(url, source)),
     }));
   return { canonical, fields };
 }

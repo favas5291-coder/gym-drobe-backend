@@ -70,6 +70,7 @@ async function read(source, url, types, options = {}) {
         }
       : {}),
     etag: options.etag,
+    beforeRedirect: options.beforeRedirect,
   });
 }
 module.exports = { secureUrl, read, encrypt, decrypt };

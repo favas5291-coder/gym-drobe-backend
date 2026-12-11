@@ -55,7 +55,13 @@ function decodeRows(buffer, type) {
     const body = JSON.parse(text);
     if (!Array.isArray(body.products))
       throw Error("Feed needs a products array.");
-    return { rows: body.products, next: body.next || null };
+    return {
+      rows: body.products,
+      next: body.next || null,
+      ...(Number.isSafeInteger(body.total) && body.total >= 0
+        ? { total: body.total }
+        : {}),
+    };
   }
   if (["text/csv", "application/csv"].includes(type)) {
     const parsed = parse(text, {
@@ -159,6 +165,11 @@ function shopify(p, source) {
     })),
   };
 }
+function wooAvailability(status) {
+  if (status === "outofstock") return false;
+  if (status === "instock") return true;
+  return undefined;
+}
 function woo(p, source) {
   return {
     id: p.id,
@@ -173,7 +184,7 @@ function woo(p, source) {
     currency: source.currency,
     sku: p.sku,
     stock: p.stock_quantity,
-    availability: p.stock_status === "instock",
+    availability: wooAvailability(p.stock_status),
     unsupported: !["simple", "variable"].includes(p.type),
     inventoryUrl: "/wp-json/wc/v3/products/" + encodeURIComponent(p.id),
     fulfillmentReady:
@@ -195,8 +206,14 @@ function magento(p, source) {
     sourcePrice: p.price,
     stock: p.extension_attributes?.stock_item?.qty,
     availability:
-      p.status === 1 &&
-      [true, 1, "1"].includes(p.extension_attributes?.stock_item?.is_in_stock),
+      p.status === 2 ||
+      [false, 0, "0"].includes(p.extension_attributes?.stock_item?.is_in_stock)
+        ? false
+        : [true, 1, "1"].includes(
+              p.extension_attributes?.stock_item?.is_in_stock,
+            )
+          ? true
+          : undefined,
     url:
       attrs.url_key &&
       new URL("/" + attrs.url_key + ".html", source.origin).href,
@@ -239,7 +256,10 @@ async function wooDetails(p, source, reader) {
         sourcePrice: v.price,
         regularPrice: v.regular_price ?? v.compare_at_price,
         stock: v.stock_quantity,
-        availability: v.stock_status === "instock" && v.status === "publish",
+        availability:
+          v.status && v.status !== "publish"
+            ? false
+            : wooAvailability(v.stock_status),
       });
     }
     if (batch.length < 50) {
@@ -277,9 +297,12 @@ function apiPage(source, n) {
 async function detect(source, reader = read) {
   if (source.feed)
     return { platform: "feed", feed: secureUrl(source.feed, source.origin) };
-  const { buffer } = await reader(source, source.origin, HTML_TYPES, {
-    anonymous: true,
-  });
+  const { buffer } = await require("./crawl").fetchPage(
+    source,
+    source.origin,
+    HTML_TYPES,
+    reader,
+  );
   const html = buffer.toString();
   for (const [tag] of html.matchAll(/<link\b[^>]{1,2048}>/gi)) {
     if (!/rel=["'](?:product-feed|gymdrobe-catalogue)["']/i.test(tag)) continue;
@@ -321,6 +344,11 @@ function structured(html, url) {
         sourcePrice: offer?.price,
         currency: offer?.priceCurrency,
         stock: offer?.inventoryLevel?.value,
+        availability: /(?:^|\/)OutOfStock$/i.test(offer?.availability)
+          ? false
+          : /(?:^|\/)InStock$/i.test(offer?.availability)
+            ? true
+            : undefined,
         unsupported: Array.isArray(p.offers) && p.offers.length !== 1,
       };
     });
@@ -332,6 +360,13 @@ async function page(source, cursor, reader = read, etag) {
     const state = cursor
       ? JSON.parse(cursor)
       : { maps: ["/sitemap.xml"], pages: [], seen: [] };
+    if (state.pending)
+      return require("./collectionPages").collectionPage(
+        source,
+        state,
+        reader,
+        structured,
+      );
     if (!state.pages.length) {
       const url = secureUrl(state.maps.shift(), source.origin);
       if (state.seen.includes(url) || state.seen.length >= 500)
@@ -339,13 +374,24 @@ async function page(source, cursor, reader = read, etag) {
           "Sitemap cycle or sitemap limit. Supply a paginated partner feed.",
         );
       state.seen.push(url);
-      const result = await require("./crawl").fetchPage(
+      let result;
+      try {
+        result = await require("./crawl").fetchPage(
           source,
           url,
           XML_TYPES,
           reader,
-        ),
-        tree = xmlTree(result.buffer.toString());
+        );
+      } catch (error) {
+        if (cursor || error.httpStatus !== 404) throw error;
+        return require("./collectionPages").collectionPage(
+          source,
+          { pending: [source.origin + "/"], seen: [] },
+          reader,
+          structured,
+        );
+      }
+      const tree = xmlTree(result.buffer.toString());
       if (!["sitemapindex", "urlset"].includes(tree.name))
         throw Error("No supported sitemap. Supply an official feed.");
       const urls = tree.children
@@ -386,13 +432,21 @@ async function page(source, cursor, reader = read, etag) {
     if (data.rows.length > 2000)
       throw Error("Split large feeds into pages of 2,000 products or fewer.");
     return {
+      total: data.total,
       rows: data.rows,
       next: data.next ? secureUrl(data.next, source.origin) : null,
       etag: data.next ? null : result.etag,
     };
   }
-  const n = Number(cursor || 1);
-  const result = await reader(source, apiPage(source, n), JSON_TYPES);
+  const linkedCursor = cursor && /^https:\/\//i.test(cursor);
+  const n = linkedCursor ? null : Number(cursor || 1);
+  const address = linkedCursor
+    ? secureUrl(cursor, source.origin)
+    : apiPage(source, n);
+  const result =
+    source.platform === "shopify"
+      ? await require("./crawl").fetchPage(source, address, JSON_TYPES, reader)
+      : await reader(source, address, JSON_TYPES);
   const body = JSON.parse(result.buffer.toString());
   const items =
     source.platform === "shopify"
@@ -413,7 +467,21 @@ async function page(source, cursor, reader = read, etag) {
         ? await wooDetails(item, source, reader)
         : convert(item, source),
     );
-  return { rows, next: items.length >= 50 ? String(n + 1) : null };
+  const nextLink = result.link?.match(/<([^>]+)>\s*;\s*rel="next"/i)?.[1];
+  const total =
+    body.total_count ??
+    (result.total && /^\d+$/.test(result.total)
+      ? Number(result.total)
+      : undefined);
+  return {
+    rows,
+    ...(Number.isSafeInteger(total) ? { total } : {}),
+    next: nextLink
+      ? secureUrl(nextLink, source.origin)
+      : !linkedCursor && items.length >= 50
+        ? String(n + 1)
+        : null,
+  };
 }
 module.exports = {
   liveProduct,

@@ -303,3 +303,34 @@ test("Magento blocks a disabled stock item even when a quantity remains on recor
   item.extension_attributes.stock_item.is_in_stock = true;
   assert.equal(magento(item, base).availability, true);
 });
+
+test("collection pagination keeps same-origin product and next links", () => {
+  const { catalogueLinks } = require("../utils/partner/collectionPages");
+  assert.deepEqual(
+    catalogueLinks(
+      '<a href="/products/tee">Tee</a><a rel="next" href="?page=2">Next</a><a href="https://elsewhere.com/products/tee">Other</a>',
+      base.origin + "/collections/training",
+      base.origin,
+    ),
+    [
+      base.origin + "/products/tee",
+      base.origin + "/collections/training?page=2",
+    ],
+  );
+});
+
+test("media domain approval applies to galleries, colour images and video", () => {
+  for (const extra of [
+    { images: ["https://unapproved.example/bag"] },
+    {
+      colorImages: [
+        { color: "Red", images: ["https://unapproved.example/red"] },
+      ],
+    },
+    { videoUrl: "https://unapproved.example/video" },
+  ])
+    assert.throws(
+      () => normalized({ ...bag, ...extra }, base),
+      /Approve the partner media host/,
+    );
+});

@@ -66,6 +66,7 @@ const publicConfig = (s) => ({
   mrpRequired: s.mrpRequired,
   dispatchConfirmed: s.dispatchConfirmed,
   categoryMap: s.categoryMap,
+  defaultCategory: s.defaultCategory,
   markup: s.markup,
   interval: s.interval,
   rounding: s.rounding,
@@ -107,6 +108,8 @@ function settings(body) {
     }
     out.markup = Number(body.markup);
   }
+  if (body.defaultCategory !== undefined)
+    out.defaultCategory = plain(body.defaultCategory, 100);
   if (body.categoryMap !== undefined) {
     if (
       !body.categoryMap ||
@@ -168,6 +171,15 @@ function router() {
     handle(async (req) => {
       const input = req.body,
         origin = new URL(secureUrl(input.website)).origin;
+      if (!input.supplier) {
+        const choices = await Connection.find({ origin }).limit(2);
+        if (choices.length !== 1) return { setupRequired: true };
+        const source = choices[0];
+        if (source.paused)
+          throw bad("Resume this connection before importing.");
+        const job = await enqueue(source._id, "import", req.user._id);
+        return { source: publicConfig(source), job: job._id };
+      }
       if (!(await Supplier.exists({ _id: input.supplier })))
         throw bad("Choose an existing supplier.");
       const values = settings(input),
@@ -420,6 +432,22 @@ function router() {
     }),
   );
   r.get(
+    "/:id/failures",
+    handle(async (req) => {
+      const source = await sourceFor(req.params.id);
+      const rows = await Failure.find({
+        connection: source._id,
+        open: true,
+        ...(req.query.after ? { _id: { $gt: req.query.after } } : {}),
+      })
+        .sort({ _id: 1 })
+        .limit(50)
+        .select("identity message")
+        .lean();
+      return { rows };
+    }),
+  );
+  r.get(
     "/:id/products",
     handle(async (req) => {
       const s = await sourceFor(req.params.id);
@@ -430,7 +458,7 @@ function router() {
         .sort({ _id: 1 })
         .limit(50)
         .select(
-          "source.name source.sourcePrice source.supplierCost unitProfitPaise overrides applied.fields.price product canonical lastVerified discontinued",
+          "problem source.name source.sourcePrice source.supplierCost unitProfitPaise overrides applied.fields.price product canonical lastVerified discontinued",
         )
         .lean();
       return {

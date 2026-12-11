@@ -188,6 +188,29 @@ const item = (id, stock = 3, price = 1000) => ({
     await assert.rejects(verifyPartnerItems(cart, [p], reader));
     offline = false;
     await finish(job);
+    // Recognize existing editor records using a canonical private sourcing link.
+    const manualRow = item("editor");
+    const manual = await Product.create({
+      name: "Existing editor product",
+      slug: "existing-editor",
+      sku: "EDITOR-1",
+      price: 777,
+      stock: 7,
+      brand: manualRow.brand,
+      category: manualRow.category,
+      supplier,
+      isActive: true,
+      meeshoProductLink: c.origin + manualRow.url + "?utm_source=old",
+    });
+    rows.push(manualRow);
+    const manualRun = await finish(await enqueue(c._id, "import"));
+    assert.equal(manualRun.imported, 0);
+    assert.equal((await Product.findById(manual._id)).price, 777);
+    assert.equal(await Product.countDocuments({ name: manualRow.name }), 0);
+    rows.pop();
+    console.log(
+      "PASS editor URL tracking parameters, stable identity and manual price preservation.",
+    );
     rows[0].discontinued = true;
     await finish(await enqueue(c._id));
     assert.equal((await product()).isActive, false);
