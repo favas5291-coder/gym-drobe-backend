@@ -7,6 +7,7 @@ const {
 
 const {
   getCheckoutQuote,
+  createStandardCodOrder,
   createRazorpayOrder,
   verifyRazorpayPayment,
 } = require("../middleware/controllers/paymentController");
@@ -22,6 +23,7 @@ const {
   checkoutRateLimit,
   createGuestSession,
   checkGuestSession,
+  guestDraftKey,
 } = require("../middleware/customerAccess");
 
 const router = express.Router();
@@ -70,6 +72,8 @@ router.get(
   checkGuestSession,
 );
 
+router.get("/guest-draft-key", guestDraftKey);
+
 // POST /api/payments/checkout/quote
 // Login is optional; prices come from backend records.
 // Does not create an order, reserve stock or start payment.
@@ -77,6 +81,8 @@ router.post(
   "/checkout/quote",
   getCheckoutQuote,
 );
+
+router.post("/cod/order", customerAccess, createStandardCodOrder);
 
 // POST /api/payments/razorpay/order
 // Full online payment or COD with a 10% advance.

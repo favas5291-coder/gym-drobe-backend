@@ -587,6 +587,7 @@ const variantSkuSchema =
 
 const productSchema = new mongoose.Schema(
   {
+    creationDigest: { type: String, select: false },
     legacyId: {
       type: Number,
       default: null,
@@ -721,6 +722,13 @@ const productSchema = new mongoose.Schema(
       default: "Unisex",
       trim: true,
       maxlength: 50,
+    },
+
+    codAdvancePaise: {
+      type: Number,
+      min: 100,
+      max: 10000000000,
+      validate: value => value == null || Number.isSafeInteger(value),
     },
 
     price: {

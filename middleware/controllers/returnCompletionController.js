@@ -1,3 +1,4 @@
+const { codAdvancePaise } = require("../../utils/codAdvance");
 const {
   calculateItemRefundPaise,
 } = require("../../utils/orderRefundAllocation");
@@ -166,7 +167,7 @@ function paymentCheck(order) {
     method === "cod-partial" &&
     (
       cents(payment.advanceAmount) !==
-        Math.round(merchandise / 10) ||
+        codAdvancePaise(merchandise, order.items) ||
       cents(payment.advanceAmount) <= 0 ||
       payment.balanceStatus !== "collected" ||
       !payment.balanceCollectedAt

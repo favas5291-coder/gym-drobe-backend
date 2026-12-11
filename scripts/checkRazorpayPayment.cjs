@@ -1,4 +1,5 @@
 "use strict";
+const { codAdvancePaise, hasProductAdvance } = require("../utils/codAdvance");
 
 const path = require("node:path");
 
@@ -167,11 +168,9 @@ async function inspectPayment(args, services) {
   if (
     method === "cod-partial" &&
     (
-      saved.advancePercentage !== 10 ||
+      saved.advancePercentage !== (hasProductAdvance(order.items) ? 0 : 10) ||
       expected !==
-        Math.round(
-          paise(order.pricing.totalAfterCoupon) / 10,
-        )
+        codAdvancePaise(paise(order.pricing.totalAfterCoupon), order.items)
     )
   ) {
     stop("SAVED_COD_ADVANCE_INVALID");

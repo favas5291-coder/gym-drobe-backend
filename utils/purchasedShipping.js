@@ -1,4 +1,5 @@
 "use strict";
+const { codAdvancePaise } = require("./codAdvance");
 const {refundLines} = require("./orderRefundAllocation");
 function invalid(message) {return Object.assign(new Error(message), {status: 409, code: "SHIPPING_SNAPSHOT_INVALID", gymdrobe: true});}
 function amount(value) {
@@ -22,7 +23,7 @@ function validatePurchasedShipping(order) {
   const reviewed = new Date(snapshot.reviewedAt).getTime(), expiry = new Date(snapshot.validUntil).getTime();
   const method = order.payment?.method || order.paymentMethod;
   const shipping = amount(order.pricing.shipping), merchandise = amount(order.pricing.totalAfterCoupon);
-  const total = amount(order.pricing.finalTotal), advance = method === "cod-partial" ? Math.round(merchandise / 10) : total;
+  const total = amount(order.pricing.finalTotal), advance = method === "cod-partial" ? codAdvancePaise(merchandise, order.items) : total;
   if (snapshot.version !== 1 || !/^[1-9]\d{5}$/.test(snapshot.destinationPincode || "") || snapshot.destinationPincode !== order.shippingAddress?.pincode || snapshot.paymentMethod !== method || !["razorpay", "cod-partial"].includes(method) || !Number.isFinite(reviewed) || !Number.isFinite(expiry) || reviewed > Date.now() || expiry <= reviewed || snapshot.shippingPaise !== shipping || snapshot.merchandisePaise !== merchandise || snapshot.totalPaise !== total || total !== merchandise + shipping || snapshot.payNowPaise !== advance || snapshot.amountDuePaise !== total - advance || !Array.isArray(snapshot.shipments) || !snapshot.shipments.length || snapshot.shipments.length > 1000 || snapshot.packageCount !== snapshot.shipments.length) throw invalid("Purchased package totals, destination or review dates do not match the order.");
   const allocated = new Map(), keys = new Set();
   let fees = 0, dues = 0;

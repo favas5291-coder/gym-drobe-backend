@@ -332,6 +332,8 @@ const orderItemSchema = new mongoose.Schema(
     },
 
     quantity: integer(1, true),
+    codAdvancePaise: { type: Number, min: 100, max: 10000000000, immutable: true,
+      validate: value => value == null || Number.isSafeInteger(value) },
 
     kit: {
       type: itemKitSchema,
@@ -1038,6 +1040,8 @@ const orderSchema = new mongoose.Schema(
       type: refundSchema,
       default: () => ({}),
     },
+
+    codRequestDigest: { type: String, immutable: true, select: false },
 
     metadata: {
       version: {

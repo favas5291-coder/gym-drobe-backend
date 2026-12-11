@@ -1,4 +1,5 @@
 "use strict";
+const { codAdvancePaise, hasProductAdvance } = require("./codAdvance");
 
 const {
   getOriginalPrice,
@@ -427,6 +428,7 @@ function calculateKitQuote({
       selectedColor: row.selectedColor,
       quantity: row.quantity,
       unitPrice,
+      codAdvancePaise: product.codAdvancePaise,
       originalUnitPrice: getOriginalPrice(product, row.selectedSize, row.selectedColor),
       availableStock: available,
       lineSubtotalPaise,
@@ -610,11 +612,9 @@ function calculateKitQuote({
     );
   }
 
-  // Existing COD rule:
-  // 10% of merchandise after all discounts.
   // Shipping remains in the delivery balance.
   const payNowPaise = paymentMethod === "cod-partial"
-    ? Math.round(totalAfterCouponPaise / 10)
+    ? codAdvancePaise(totalAfterCouponPaise, items, remainingWeights.map((weight, i) => weight - couponAllocations[i]))
     : totalPaise;
 
   if (payNowPaise < 100) {
@@ -685,8 +685,8 @@ function calculateKitQuote({
       method: paymentMethod,
       amountToPayNow: payNowPaise / 100,
       amountDue: (totalPaise - payNowPaise) / 100,
-      advancePercentage:
-        paymentMethod === "cod-partial" ? 10 : 0,
+      ...(paymentMethod === "cod-partial" && hasProductAdvance(items) ? { advanceBasis: "product" } : {}),
+      advancePercentage: paymentMethod === "cod-partial" && !hasProductAdvance(items) ? 10 : 0,
     },
 
     coupon: resolved?.code || null,

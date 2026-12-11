@@ -1,4 +1,5 @@
 "use strict";
+const { codAdvancePaise, hasProductAdvance } = require("../utils/codAdvance");
 
 const path = require("node:path");
 
@@ -167,12 +168,8 @@ async function confirmPayment(args, services) {
         (
           cod &&
           (
-            payment.advancePercentage !== 10 ||
-            expected !== Math.round(
-              paise(
-                order.pricing.totalAfterCoupon,
-              ) / 10,
-            )
+            payment.advancePercentage !== (hasProductAdvance(order.items) ? 0 : 10) ||
+            expected !== codAdvancePaise(paise(order.pricing.totalAfterCoupon), order.items)
           )
         )
       ) {
@@ -363,7 +360,7 @@ async function confirmPayment(args, services) {
         grossCollected: expected / 100,
         refundedAmount: 0,
         amountsReconciled: true,
-        advancePercentage: cod ? 10 : 0,
+        advancePercentage: cod ? payment.advancePercentage : 0,
         advanceAmount: cod ? expected / 100 : 0,
         advancePaidAt: cod ? now : null,
 
@@ -399,7 +396,7 @@ async function confirmPayment(args, services) {
         timestamp: now,
 
         description: cod
-          ? `10% COD advance verified with Razorpay. Remaining ₹${payment.amountDue} is due on delivery.`
+          ? `COD advance verified with Razorpay. Remaining ₹${payment.amountDue} is due on delivery.`
           : "Online payment verified with Razorpay. Order confirmed by GymDrobe.",
       });
 

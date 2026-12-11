@@ -1,4 +1,5 @@
 "use strict";
+const { codAdvancePaise, hasProductAdvance } = require("./codAdvance");
 
 const ShippingSettings = require("../models/ShippingSettings");
 
@@ -75,7 +76,7 @@ function priceCheckoutShipping({
 }) {
   if (
     !["standard", "express"].includes(deliveryMethod) ||
-    !["razorpay", "cod-partial"].includes(paymentMethod) ||
+    !["razorpay", "cod-partial", "cod"].includes(paymentMethod) ||
     !Array.isArray(items) ||
     !items.length ||
     !Array.isArray(products) ||
@@ -227,10 +228,18 @@ function priceCheckoutShipping({
   const total =
     merchandise + shipping;
 
+  const terms = items.map(item => ({
+    price: item.price,
+    quantity: item.quantity,
+    codAdvancePaise: catalog.get(String(item.product || item.id).toLowerCase()).codAdvancePaise,
+  }));
+  if (paymentMethod === "cod" && hasProductAdvance(terms)) {
+    fail(409, "COD_ADVANCE_REQUIRED", "A selected product requires a COD advance.");
+  }
   const now =
     paymentMethod === "cod-partial"
-      ? Math.round(merchandise / 10)
-      : total;
+      ? codAdvancePaise(merchandise, terms)
+      : paymentMethod === "cod" ? 0 : total;
 
   if (
     !Number.isSafeInteger(total) ||
@@ -243,7 +252,7 @@ function priceCheckoutShipping({
     );
   }
 
-  if (now < 100) {
+  if (paymentMethod !== "cod" && now < 100) {
     fail(
       400,
       "PAYMENT_AMOUNT_TOO_LOW",
@@ -263,10 +272,8 @@ function priceCheckoutShipping({
       amountToPayNow: now / 100,
       amountDue: (total - now) / 100,
 
-      advancePercentage:
-        paymentMethod === "cod-partial"
-          ? 10
-          : 0,
+      ...(paymentMethod === "cod-partial" && hasProductAdvance(terms) ? { advanceBasis: "product" } : {}),
+      advancePercentage: paymentMethod === "cod-partial" && !hasProductAdvance(terms) ? 10 : 0,
     },
 
     freeShipping: {
