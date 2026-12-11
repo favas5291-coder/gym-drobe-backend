@@ -86,6 +86,8 @@ const {
 const app = express();
 
 app.use(cors());
+const reminders = require("./routes/reminderRoutes");
+reminders.webhook(app);
 
 // API responses may contain customer data or current payment/stock state.
 // Apply before parsers/routes so authentication, validation and error replies
@@ -122,6 +124,7 @@ app.get("/api/health", (req, res) => {
   });
 });
 
+app.use("/api/reminders",reminders.router);
 app.use("/api/products", productRoutes);
 if (process.env.PARTNER_IMPORT_ENABLED === "true") {
   app.use("/api/admin/partner-imports", require("./routes/partnerRoutes").router());
@@ -200,6 +203,7 @@ let startup = null;
 let stopping = null;
 let shuttingDown = false;
 let marketingRetry = null;
+let stopReminderWorker;
 
 async function initializeMarketing(attempt = 1) {
   if (shuttingDown) return;
@@ -323,6 +327,7 @@ async function boot() {
   }
 
   await initializeIndexes([
+    ...Object.values(require("./models/ShoppingReminder")),
     Brand,
     ...(process.env.PARTNER_IMPORT_ENABLED === "true" ? Object.values(require("./models/PartnerImport")) : []),
     SupportTicket,
@@ -395,6 +400,12 @@ async function boot() {
   // Serve shopping first.
   // Start marketing after its indexes are ready.
   void initializeMarketing();
+  stopReminderWorker = require("./utils/reminders/worker").startReminderWorker();
+  // No outbound messages: report only provider readiness after the listener is up.
+  void Promise.all(["email","whatsapp"].map(async channel=>{
+    const result=await require("./utils/reminders/provider").status(channel);
+    console.info("Shopping reminder sender verification",channel,result.ready?"verified":result.reason);
+  })).catch(()=>{});
 
   return server;
 }
@@ -430,6 +441,7 @@ function shutdown() {
     marketingRetry = null;
   }
 
+  const remindersStopped=stopReminderWorker?.();
   stopMarketingWorker();
 
   stopping = (async () => {
@@ -445,6 +457,7 @@ function shutdown() {
     try {
       // Finish pending startup before disconnecting MongoDB.
       // boot() checks shuttingDown before opening the listener.
+      await remindersStopped;
       await startup?.catch(
         () => {},
       );

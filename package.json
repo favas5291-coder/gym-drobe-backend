@@ -11,7 +11,8 @@
     "check": "node scripts/check-backend-files.cjs && npm test",
     "staging:check": "node scripts/checkStaging.cjs",
     "test:sourcing": "node --test tests/meesho-sourcing.test.js",
-    "partner:worker": "node scripts/partnerWorker.js"
+    "partner:worker": "node scripts/partnerWorker.js",
+    "reminders:worker": "node scripts/shoppingReminderWorker.js"
   },
   "keywords": [],
   "author": "",

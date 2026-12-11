@@ -112,7 +112,7 @@ async function getAccessToken(config) {
   return refreshPromise;
 }
 
-async function sendEmail({ to, subject, text }) {
+async function sendEmail({ to, subject, text, reminderId }) {
   const config = getConfig();
   const recipient = typeof to === "string" ? to.trim() : "";
 
@@ -165,7 +165,7 @@ async function sendEmail({ to, subject, text }) {
     `To: ${recipient}`,
     `Subject: =?UTF-8?B?${encodedSubject}?=`,
     `Date: ${new Date().toUTCString()}`,
-    `Message-ID: <${randomUUID()}@${senderDomain}>`,
+    `Message-ID: <${(/^[a-f0-9-]{36}$/.test(reminderId||"")?"reminder-"+reminderId:randomUUID())}@${senderDomain}>`,
     "MIME-Version: 1.0",
     'Content-Type: text/plain; charset="UTF-8"',
     "Content-Transfer-Encoding: base64",
@@ -195,10 +195,7 @@ async function sendEmail({ to, subject, text }) {
     }
 
     // Do not log Google's response, tokens, or email content.
-    throw emailError(
-      "EMAIL_SEND_FAILED",
-      "The email service could not send the message."
-    );
+    throw Object.assign(emailError("EMAIL_SEND_FAILED", "The email service could not send the message."), {definite:response.status>=400 && response.status<500 && response.status!==408});
   }
 
   const data = await response.json().catch(() => null);
@@ -213,4 +210,19 @@ async function sendEmail({ to, subject, text }) {
   return { id: data.id };
 }
 
-module.exports = { sendEmail };
+async function verifyReminderSender(){
+  const config=getConfig(), token=await getAccessToken(config);
+  const response=await googleRequest("https://gmail.googleapis.com/gmail/v1/users/me/settings/sendAs/"+encodeURIComponent(config.from),{headers:{Authorization:"Bearer "+token}});
+  if(!response.ok)throw Error("Gmail sender verification unavailable");
+  const sender=await response.json();
+  if(sender.sendAsEmail?.toLowerCase()!==config.from.toLowerCase() || (!sender.isPrimary && sender.verificationStatus!=="accepted")) throw Error("Verify the configured Gmail sender");
+}
+async function findReminderMessage(id){
+ if(!/^[a-f0-9-]{36}$/.test(id))return null;
+ const config=getConfig(), token=await getAccessToken(config);
+ const query="rfc822msgid:reminder-"+id+"@"+config.from.split("@")[1];
+ const res=await googleRequest("https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=1&q="+encodeURIComponent(query),{headers:{Authorization:"Bearer "+token}});
+ if(!res.ok)throw Error("Gmail reconciliation unavailable");
+ return (await res.json()).messages?.[0]?.id||null;
+}
+module.exports = { sendEmail,verifyReminderSender,findReminderMessage };
