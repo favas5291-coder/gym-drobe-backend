@@ -16,7 +16,7 @@ function startPartnerWorker() {
       if (!migrated) {
         try {
           await migrate();
-          const { Connection } = require("../../models/PartnerImport");
+          const { Connection, Listing } = require("../../models/PartnerImport");
           const next = await Connection.findOne({
             syncStock: true,
             paused: { $ne: true },
@@ -29,6 +29,15 @@ function startPartnerWorker() {
             "Inventory scheduler ready",
             JSON.stringify({
               ...(await require("./inventory").summary()),
+              pricingReview: await Listing.countDocuments({
+                $or: [
+                  { problem: { $gt: "" } },
+                  { verificationError: { $gt: "" } },
+                ],
+              }),
+              linkedProducts: await Listing.countDocuments({
+                product: { $type: "objectId" },
+              }),
               next: next?.nextRun || null,
               emailConfigured: Boolean(process.env.INVENTORY_REPORT_EMAIL),
             }),

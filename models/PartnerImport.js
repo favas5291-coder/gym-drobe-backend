@@ -14,6 +14,13 @@ const connection = new Schema(
     platform: String,
     brand: String,
     currency: String,
+    // Missing mode identifies an existing percentage connection.
+    priceMode: {
+      type: String,
+      enum: ["smart99", "exact99", "fixed", "percentage", "manual"],
+    },
+    fixedAmount: Number,
+    previousPricing: mixed,
     pricingBasis: {
       type: String,
       enum: ["retail", "supplierCost"],
@@ -93,6 +100,7 @@ const listing = new Schema(
     product: { type: id, ref: "Product" },
     source: mixed,
     unitProfitPaise: Number,
+    pricingDetails: [mixed],
     applied: mixed,
     overrides: mixed,
     identityKeys: [String],

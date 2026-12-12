@@ -60,14 +60,16 @@ const publicConfig = (s) => ({
   supplier: s.supplier,
   platform: s.platform,
   stale:
-    Boolean(s.lastError) || !s.lastSuccess ||
+    Boolean(s.lastError) ||
+    !s.lastSuccess ||
     Date.now() - new Date(s.lastSuccess).getTime() >
       Math.max(s.interval || 5, 5) * 120000,
   mrpRequired: s.mrpRequired,
   dispatchConfirmed: s.dispatchConfirmed,
   categoryMap: s.categoryMap,
   defaultCategory: s.defaultCategory,
-  pricingBasis: s.pricingBasis,
+  ...require("./pricingRoutes").rules(s),
+  canRestorePricing: !!s.previousPricing,
   lastStockSync: s.lastStockSync,
   lastPriceSync: s.lastPriceSync,
   markup: s.markup,
@@ -99,6 +101,27 @@ function settings(body) {
       if (typeof body[k] !== "boolean")
         throw bad("Choose a valid " + k + " setting.");
       out[k] = body[k];
+    }
+  }
+  if (body.priceMode !== undefined) {
+    if (
+      !["smart99", "exact99", "fixed", "percentage", "manual"].includes(
+        body.priceMode,
+      )
+    )
+      throw bad("Invalid pricing method.");
+    out.priceMode = body.priceMode;
+  }
+  if (body.fixedAmount !== undefined) {
+    try {
+      out.fixedAmount =
+        require("../utils/partner/pricing").hundredths(
+          body.fixedAmount,
+          "fixed markup",
+          10000000000,
+        ) / 100;
+    } catch (e) {
+      throw bad(e.message);
     }
   }
   if (body.pricingBasis !== undefined) {
@@ -166,7 +189,8 @@ const jobSelect = "-staged -lease -cursor";
 function router() {
   const r = express.Router();
   r.use(protect, adminOnly, limit);
-  require("./inventoryRoutes")(r,handle,bad);
+  require("./inventoryRoutes")(r, handle, bad);
+  require("./pricingRoutes")(r, handle, bad);
   r.get(
     "/",
     handle(async () => ({
@@ -203,6 +227,7 @@ function router() {
         { origin, supplier: input.supplier },
         {
           $setOnInsert: {
+            priceMode: "smart99",
             ...values,
             reservationUrl: input.reservationUrl
               ? secureUrl(input.reservationUrl, origin)
@@ -301,6 +326,15 @@ function router() {
     handle(async (req) => {
       const s = await sourceFor(req.params.id),
         values = settings(req.body);
+      for (const [k, v] of Object.entries(
+        require("./pricingRoutes").rules(s),
+      )) {
+        if (values[k] !== undefined && values[k] !== v)
+          throw Object.assign(
+            Error("Preview and confirm pricing changes in Pricing Automation."),
+            { status: 409 },
+          );
+      }
       if (req.body.reservationUrl !== undefined)
         values.reservationUrl = req.body.reservationUrl
           ? secureUrl(req.body.reservationUrl, s.origin)
@@ -383,7 +417,9 @@ function router() {
                 $set: {
                   nextRun:
                     s.interval && !s.paused
-                      ? require("../utils/partner/inventory").nextRun(s.interval)
+                      ? require("../utils/partner/inventory").nextRun(
+                          s.interval,
+                        )
                       : null,
                 },
               },

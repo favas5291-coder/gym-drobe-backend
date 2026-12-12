@@ -651,6 +651,14 @@ function normalizeOptionLabels(value) {
   return result;
 }
 
+async function recordEditorPrice(req,product,before){
+  if(process.env.PARTNER_IMPORT_ENABLED!=="true"||!mongoose.connection.readyState)return;
+  if(before && before.price===product.price && before.discount===product.discount)return;
+  await require("../../models/PartnerImport").Audit.create({
+    type:"manual-price",actor:req.user._id,message:product.name,before,
+    after:{product:product._id,price:product.price,discount:product.discount,sourcePrice:req.body.sourceSellingPrice,mrp:req.body.sourceMrp}
+  }).catch(()=>console.error("Price audit could not be recorded."));
+}
 function normalizePayload(body) {
   object(body, "Product data");
 
@@ -763,6 +771,14 @@ function normalizePayload(body) {
     );
   }
 
+  if (own(body,"sourceSellingPrice")) {
+    try {
+      const q=require("../../utils/partner/pricing").quote({sourcePrice:body.sourceSellingPrice,priceMode:"smart99",currency:"INR",mrp:body.sourceMrp});
+      if(result.discount)throw Error("Enter the current discounted source price without an extra discount.");
+      result.price=q.sellingPaise/100;
+      result.discount=0;
+    } catch(e){throw httpError(400,e.message);}
+  }
   if (own(body, "stock")) {
     result.stock = number(
       body.stock,
@@ -2342,6 +2358,7 @@ async function createProduct(
     );
 
     await product.save();
+    await recordEditorPrice(req,product,null);
 
     return res.status(201).json({
       success: true,
@@ -2394,6 +2411,7 @@ async function updateProduct(
     const payload =
       normalizePayload(req.body);
 
+    const previousPrice={price:product.price,discount:product.discount};
     const confirmStock =
       confirmation(req.body);
 
@@ -2440,6 +2458,7 @@ async function updateProduct(
     }
 
     await product.save();
+    await recordEditorPrice(req,product,previousPrice);
 
     return res.json({
       success: true,
