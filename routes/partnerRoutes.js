@@ -227,6 +227,7 @@ function router() {
         { origin, supplier: input.supplier },
         {
           $setOnInsert: {
+            autoOffers: true, offerCollection:true, minBadge:1,
             priceMode: "smart99",
             ...values,
             reservationUrl: input.reservationUrl

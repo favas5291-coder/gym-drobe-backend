@@ -322,6 +322,7 @@ const orderItemSchema = new mongoose.Schema(
       default: "",
     },
 
+    brandListPaise: {type:Number,min:1,validate:Number.isSafeInteger},
     originalPrice: money(true),
     price: money(true),
 

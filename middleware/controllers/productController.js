@@ -775,6 +775,10 @@ function normalizePayload(body) {
     try {
       const q=require("../../utils/partner/pricing").quote({sourcePrice:body.sourceSellingPrice,priceMode:"smart99",currency:"INR",mrp:body.sourceMrp});
       if(result.discount)throw Error("Enter the current discounted source price without an extra discount.");
+      const raw={sourcePrice:body.sourceSellingPrice,regularPrice:body.sourceRegularPrice,mrp:body.sourceMrp,saleEnd:body.sourceSaleEnd};
+      result.listComparison=require("../../utils/partner/offers").comparison(raw,raw,{autoOffers:true},q.sellingPaise);
+      result.offerStarted=result.listComparison?Date.now():null;
+      result.offerUntil=result.listComparison?Date.now()+86400000:0;
       result.price=q.sellingPaise/100;
       result.discount=0;
     } catch(e){throw httpError(400,e.message);}
@@ -2411,6 +2415,11 @@ async function updateProduct(
     const payload =
       normalizePayload(req.body);
 
+    if(product.listComparison && !own(req.body,"sourceSellingPrice") &&
+       (["price","discount"].some(k=>own(payload,k)&&payload[k]!==product[k]))) {
+      payload.listComparison=null;
+      payload.offerUntil=0;
+    }
     const previousPrice={price:product.price,discount:product.discount};
     const confirmStock =
       confirmation(req.body);

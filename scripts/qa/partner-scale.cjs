@@ -32,6 +32,7 @@ const { performance } = require("node:perf_hooks");
     });
     const source = await M.Connection.create({
       priceMode: "smart99",
+      autoOffers:true,
       supplier,
       autoPublish: true,
       platform: "feed",
@@ -56,6 +57,7 @@ const { performance } = require("node:perf_hooks");
             mrp: 2000,
             currency: "INR",
             sourcePrice: 999,
+            regularPrice:1499,
             stock: 5,
             inventoryUrl: "/inventory/" + id,
             fulfillmentReady: true,
@@ -95,6 +97,7 @@ const { performance } = require("node:perf_hooks");
     assert.equal(done.failed, 0, done.issues.join(", "));
     assert.equal(done.published, amount);
     assert.equal(await Product.countDocuments({price:1099}),amount);
+    assert.equal(await Product.countDocuments({"variantPrices.comparison.percent":26}),amount);
     const elapsed = performance.now() - start;
     reads.sort((a, b) => a - b);
     console.log(

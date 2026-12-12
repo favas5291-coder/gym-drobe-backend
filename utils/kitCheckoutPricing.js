@@ -186,8 +186,9 @@ function snapshotItem(
       color,
     ),
 
-    originalPrice: getOriginalPrice(product),
-    price: getDiscountedPrice(product),
+    ...require("./partner/offers").snapshot(product,size,color),
+    originalPrice: getOriginalPrice(product,size,color),
+    price: getDiscountedPrice(product,size,color),
     discount: Number(product.discount || 0),
 
     quantity,

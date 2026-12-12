@@ -518,7 +518,7 @@ function safeOrder(order) {
         name: item.name,
         brand: item.brand,
         image: item.image,
-        originalPrice: item.originalPrice,
+        brandListPaise: item.brandListPaise, originalPrice: item.originalPrice,
         price: item.price,
         discount: item.discount,
         quantity: item.quantity,
@@ -1046,6 +1046,7 @@ async function snapshot(body) {
             color,
           ),
 
+        ...require("../../utils/partner/offers").snapshot(product,size,color),
         originalPrice:
           getOriginalPrice(
             product,
@@ -3169,7 +3170,7 @@ async function finalizeCapturedPayment(
         }
         const reserved = await require("../../utils/partner/reservations").confirm(orderId);
         const needsLive = await require("../../utils/partner/checkout").unreservedProducts(imported,reserved);
-        await require("../../utils/partner/checkout").verifyPartnerItems(partnerItems, needsLive);
+        await require("../../utils/partner/checkout").verifyPartnerItems(partnerItems, needsLive, undefined, true);
       } catch {
         throw problem(409, "Supplier availability changed after payment.", "PAID_STOCK_UNAVAILABLE");
       }
