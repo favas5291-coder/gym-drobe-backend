@@ -149,3 +149,19 @@ test("fresh Shopify verification matches product, currency, IDs, availability, m
     await assert.rejects(verify(bad));
   await assert.rejects(verify({}, 9));
 });
+
+test("subdaily scans include processing time, slow scans back off, IST and manual preserved", () => {
+  const { afterScan, nextRun } = require("../utils/partner/inventory");
+  const start = new Date("2026-12-12T12:00:00Z"),
+    now = +start + 150000;
+  assert.equal(+afterScan(5, start, now), +start + 300000);
+  assert.equal(+afterScan(5, start, now + 300000), now + 330000);
+  assert.equal(afterScan(0, start, now), null);
+  assert.deepEqual(afterScan(1440, start, now), nextRun(1440, now));
+});
+test("explicit INR MRP is independent of a Shopify comparison", () => {
+  const p = fields({ ...data, mrp: 1900 });
+  assert.equal(p.variantPrices[0].mrpUnitAmount, 190000);
+  assert.equal(p.variantPrices[0].comparison, undefined);
+  assert.throws(() => fields({ ...data, mrp: 1700 }), /MRP/);
+});

@@ -242,3 +242,9 @@ module.exports = {
   summary,
   digest,
 };
+
+// Anchor subdaily jobs to scan start. Avoid catch-up loops on slow feeds.
+module.exports.afterScan = function (minutes, started, now = Date.now()) {
+  if (!minutes || minutes === 1440 || !started) return nextRun(minutes, now);
+  return new Date(Math.max(now + 30000, +new Date(started) + minutes * 60000));
+};

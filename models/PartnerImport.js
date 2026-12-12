@@ -109,6 +109,8 @@ const listing = new Schema(
     overrides: mixed,
     identityKeys: [String],
     lastSeen: id,
+    publicationHold: Boolean,
+    prepared: mixed,
     lastVerified: Date,
     inventory: mixed,
     verificationError: String,

@@ -2,7 +2,7 @@
 const mongoose = require("mongoose");
 const { createHash } = require("node:crypto");
 const { Connection, Listing, Job, Audit } = require("../models/PartnerImport");
-const Product = require("../models/Product");
+
 const Supplier = require("../models/Supplier");
 const { normalized, plain } = require("../utils/partner/product");
 const { rules } = require("./pricingRoutes");
@@ -14,12 +14,14 @@ async function plan(req, bad, session = null) {
   if (!source) throw bad("Select an existing connection.");
   const settings = {
     repairEnabled: true,
+    ...(body.inr === true ? { currency: "INR" } : {}),
     statusSales: body.statusSales === true,
     dispatchConfirmed: body.dispatchConfirmed === true,
-    syncStock: true,
-    syncPrice: true,
-    autoPublish: true,
-    importNew: true,
+
+    autoPublish: body.autoPublish !== false,
+    importNew: body.importNew !== false,
+    syncStock: body.syncStock !== false,
+    syncPrice: body.syncPrice !== false,
     ...(body.smart99 === true
       ? {
           priceMode: "smart99",
@@ -81,7 +83,7 @@ async function plan(req, bad, session = null) {
     .lean()
     .cursor({ batchSize: 100 });
   for await (const row of cursor) {
-    const raw = row.source || {},
+    const raw = row.prepared?.raw || row.source || {},
       issues = [];
     const key = "p_" + row.externalId;
     supplied.delete(key);
@@ -104,6 +106,11 @@ async function plan(req, bad, session = null) {
     );
     const result = {
       key,
+      listingId: String(row._id),
+      brand: plain(raw.brand || source.brand || source.name),
+      published: row.product?.isActive === true,
+      productId: row.product?._id,
+      held: !!row.publicationHold,
       variants,
       name: plain(raw.name || row.externalId),
       url: row.canonical,
@@ -113,6 +120,14 @@ async function plan(req, bad, session = null) {
     };
     const product = row.product;
     if (product) result.current = product.price;
+    if (row.verificationError) result.warning = plain(row.verificationError);
+
+    if (source.platform === "shopify" && !target.currency)
+      issues.push("Confirm INR pricing");
+    if (raw.discontinued && !row.discontinued)
+      issues.push("Publication protected");
+    if (!row.product && !row.problem && row.lastSeen)
+      issues.push("Review existing listing");
     if (
       row.discontinued ||
       row.overrides?.unpublish ||
@@ -132,16 +147,38 @@ async function plan(req, bad, session = null) {
         : raw.fulfillmentReady)
     )
       issues.push("Confirm supplier dispatch");
+    if (
+      supplier?.marketplaceAccount &&
+      (raw.variants || [raw]).some(
+        (v) => (v.supplierCost ?? raw.supplierCost) == null,
+      )
+    )
+      issues.push("Supply approved supplier costs");
     if (supplier?.marketplaceAccount && !raw.commercialDetails)
       issues.push("Supply marketplace agreement and costs");
     try {
-      const { fields } = normalized(raw, target, row.overrides);
+      const { fields } = normalized(
+        body.inr && !raw.currency ? { ...raw, currency: "INR" } : raw,
+        target,
+        row.overrides,
+      );
       result.category = fields.category;
       result.gender = fields.gender;
       result.image = fields.image;
       result.price = fields.price;
       fields.variantPrices.forEach((v, i) => {
         variants[i].price = v.customerUnitAmount / 100;
+        variants[i].mrp =
+          v.mrpUnitAmount == null ? null : v.mrpUnitAmount / 100;
+        variants[i].discount = v.comparison?.percent;
+        const option = raw.variants?.[i] || raw;
+        variants[i].availability =
+          option.availability === false
+            ? false
+            : option.stock != null
+              ? Number(option.stock) > 0
+              : option.availability;
+        variants[i].quantity = option.stock ?? null;
         variants[i].option = [v.color, v.size].filter(Boolean).join(" ");
       });
 
@@ -166,7 +203,8 @@ async function plan(req, bad, session = null) {
       issues.push("Supply verified MRP");
     for (const issue of issues) reasons[issue] = (reasons[issue] || 0) + 1;
     rows.push(result);
-    hash.update(JSON.stringify([row._id, row.__v, product, result]));
+    // Routine background scans change __v even if commercial terms are identical.
+    hash.update(JSON.stringify([row._id, product, result, row.overrides, raw]));
   }
   if (supplied.size) throw bad("Unrecognized MRP key: " + [...supplied][0]);
   return {
@@ -175,6 +213,8 @@ async function plan(req, bad, session = null) {
     preview: {
       rows,
       reasons,
+      published: rows.filter((r) => r.published).length,
+      candidates: rows.filter((r) => !r.published && !r.issues.length).length,
       supplier: supplier?.name,
       ready,
       token: hash.digest("hex"),
@@ -184,6 +224,22 @@ async function plan(req, bad, session = null) {
 }
 module.exports = (r, handle, bad) => {
   r.post(
+    "/repair/prepare",
+    handle(async (req) => {
+      const source = await Connection.findById(req.body.source);
+      if (!source || source.paused)
+        throw bad("Choose a connected, running brand.");
+      const job = await require("../utils/partner/worker").enqueue(
+        source._id,
+        "prepare",
+        req.user._id,
+      );
+      if (job.mode !== "prepare")
+        throw bad("A scan is running. Wait for it to finish.");
+      return { job: job._id };
+    }),
+  );
+  r.post(
     "/repair/preview",
     handle(async (req) => (await plan(req, bad)).preview),
   );
@@ -191,6 +247,7 @@ module.exports = (r, handle, bad) => {
     "/repair/apply",
     handle(async (req) => {
       if (req.body.confirm !== true) throw bad("Confirm the preview first.");
+      let jobId;
       await mongoose.connection.transaction(async (session) => {
         const { source, settings, preview } = await plan(req, bad, session);
         if (
@@ -204,6 +261,70 @@ module.exports = (r, handle, bad) => {
           );
         if (preview.token !== req.body.token)
           throw bad("The catalogue or settings changed. Preview again.");
+        if (req.body.publish === true) {
+          const eligible = preview.rows.filter(
+            (row) => !row.published && !row.issues.length,
+          );
+          const picked = req.body.selected;
+          if (
+            picked !== undefined &&
+            (!Array.isArray(picked) ||
+              !picked.every((k) => typeof k === "string"))
+          )
+            throw bad("Choose products from the preview.");
+          const keys = new Set(picked ?? eligible.map((row) => row.key));
+          const chosen = eligible.filter((row) => keys.has(row.key));
+          if (!chosen.length || chosen.length !== keys.size)
+            throw bad(
+              "No matching eligible products. Review the remaining issues.",
+            );
+          if (
+            picked &&
+            preview.published &&
+            ((req.body.smart99 &&
+              (source.priceMode !== "smart99" ||
+                source.pricingBasis !== "retail")) ||
+              req.body.mrps?.trim())
+          )
+            throw bad(
+              "Approve brand-wide price changes separately before selecting individual products.",
+            );
+          const filter = {
+            connection: source._id,
+            _id: {
+              $in: preview.rows
+                .filter((r) => !r.published)
+                .map((r) => r.listingId),
+            },
+          };
+          await Listing.updateMany(
+            filter,
+            { $set: { publicationHold: true } },
+            { session },
+          );
+          await Listing.updateMany(
+            {
+              connection: source._id,
+              _id: { $in: chosen.map((r) => r.listingId) },
+            },
+            { $set: { publicationHold: false } },
+            { session },
+          );
+          const [job] = await Job.create(
+            [
+              {
+                connection: source._id,
+                mode: "publish",
+                status: "queued",
+                active: true,
+                due: new Date(),
+                createdBy: req.user._id,
+              },
+            ],
+            { session },
+          );
+          jobId = job._id;
+        }
         const update = await Connection.updateOne(
           {
             _id: source._id,
@@ -214,7 +335,7 @@ module.exports = (r, handle, bad) => {
               ...settings,
               previousPricing: rules(source),
               feedEtag: null,
-              nextRun: new Date(),
+              nextRun: jobId ? null : new Date(),
             },
             $inc: { configurationRevision: 1 },
           },
@@ -236,7 +357,7 @@ module.exports = (r, handle, bad) => {
           { session },
         );
       });
-      return { scheduled: true };
+      return { scheduled: true, job: jobId };
     }),
   );
 };

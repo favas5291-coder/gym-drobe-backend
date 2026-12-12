@@ -43,6 +43,66 @@ function startPartnerWorker() {
             }),
           );
           migrated = true;
+          // Aggregate non-sensitive gates only. Never log supplier IDs, pricing amounts or contact details.
+          const { Audit } = require("../../models/PartnerImport");
+          const gates = await Connection.find()
+            .select(
+              "supplier platform repairEnabled dispatchConfirmed statusSales mrpRequired currency priceMode autoPublish",
+            )
+            .lean();
+          const blockers = await Listing.aggregate([
+            {
+              $group: {
+                _id: {
+                  $switch: {
+                    branches: [
+                      ["quantity unknown", "quantity"],
+                      ["category", "category"],
+                      ["MRP", "mrp"],
+                      ["ambiguous", "options"],
+                      ["dispatch", "dispatch"],
+                      ["supplier", "supplier"],
+                      ["listing", "duplicate"],
+                    ].map(([regex, then]) => ({
+                      case: {
+                        $regexMatch: {
+                          input: { $ifNull: ["$problem", ""] },
+                          regex,
+                          options: "i",
+                        },
+                      },
+                      then,
+                    })),
+                    default: "other",
+                  },
+                },
+                n: { $sum: 1 },
+              },
+            },
+          ]);
+          const flags = await Promise.all(
+            gates.map(async (c) => ({
+              platform: c.platform,
+              repair: !!c.repairEnabled,
+              dispatch: !!c.dispatchConfirmed,
+              oneUnit: !!c.statusSales,
+              requiresMRP: !!c.mrpRequired,
+              inr: c.currency === "INR",
+              pricing: c.priceMode || "percentage",
+              auto: !!c.autoPublish,
+              supplierReady: !!(await require("./worker").readySupplier(
+                c.supplier,
+              )),
+            })),
+          );
+          console.info(
+            "Publication checks",
+            JSON.stringify({
+              flags,
+              blockers,
+              approvals: await Audit.countDocuments({ type: "repair" }),
+            }),
+          );
         } catch {
           console.error("Inventory migration pending.");
         }
