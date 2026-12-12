@@ -165,7 +165,7 @@ const item = (id, stock = 3, price = 1000) => ({
     );
 
     rows[0] = item("1", 0, 999);
-    await assert.rejects(verifyPartnerItems(cart, [p], reader), /Supplier/);
+    await assert.rejects(verifyPartnerItems(cart, [p], reader), {status:409, code:"SUPPLIER_RECHECK_REQUIRED",message:"Sorry, this product is currently out of stock. Please choose another available option."});
     rows.push(item("3"));
     job = await finish(await enqueue(c._id));
     p = await product();
