@@ -4,12 +4,46 @@ const { reconcile } = require("./reservations");
 
 // Mongo leases allow overlapping instances during a rolling deployment.
 function startPartnerWorker() {
+  const { migrate, digest } = require("./inventory");
+  let migrated = false,
+    checkAt = 0;
   let stopped = false;
   let timer;
   let pending;
   async function poll() {
     let worked = false;
     try {
+      if (!migrated) {
+        try {
+          await migrate();
+          const { Connection } = require("../../models/PartnerImport");
+          const next = await Connection.findOne({
+            syncStock: true,
+            paused: { $ne: true },
+            nextRun: { $type: "date" },
+          })
+            .sort({ nextRun: 1 })
+            .select("nextRun")
+            .lean();
+          console.info(
+            "Inventory scheduler ready",
+            JSON.stringify({
+              ...(await require("./inventory").summary()),
+              next: next?.nextRun || null,
+              emailConfigured: Boolean(process.env.INVENTORY_REPORT_EMAIL),
+            }),
+          );
+          migrated = true;
+        } catch {
+          console.error("Inventory migration pending.");
+        }
+      }
+      if (Date.now() >= checkAt) {
+        checkAt = Date.now() + 300000;
+        await digest().catch(() =>
+          console.error("Inventory digest unavailable."),
+        );
+      }
       await reconcile();
       if (!stopped) worked = await tick();
     } catch {
