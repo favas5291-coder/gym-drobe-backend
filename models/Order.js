@@ -240,6 +240,7 @@ const kitSnapshotSchema = new mongoose.Schema(
 
 const sourcingSchema = new mongoose.Schema(
   {
+    partnerListing: { type: mongoose.Schema.Types.ObjectId, ref: "PartnerListing" },
     meeshoProductLink: {
       type: String,
       default: "",

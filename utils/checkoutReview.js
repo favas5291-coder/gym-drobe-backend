@@ -240,7 +240,7 @@ async function loadCheckoutReview(body) {
       $or: clauses,
     })
       .select(
-        "+kitSettings +supplier +marketplaceAccount +marketplaceCommercial +marketplaceListing " +
+        "+partnerListing +kitSettings +supplier +marketplaceAccount +marketplaceCommercial +marketplaceListing " +
           "+fulfillment +meeshoProductLink",
       )
       .lean(),
@@ -271,6 +271,8 @@ async function loadCheckoutReview(body) {
       deliveryMethod,
       paymentMethod: method,
     });
+
+  await require("./partner/checkout").verifyPartnerItems(quote.items, products);
 
   const supplierIds = [
     ...new Set(

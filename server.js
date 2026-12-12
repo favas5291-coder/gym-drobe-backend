@@ -108,6 +108,9 @@ app.use(
   paymentWebhookRoutes,
 );
 
+if (process.env.PARTNER_IMPORT_ENABLED === "true") {
+  app.post("/api/partner-events/:id", ...require("./routes/partnerRoutes").webhook());
+}
 app.use(
   express.json({
     limit: "1mb",
@@ -123,6 +126,9 @@ app.get("/api/health", (req, res) => {
 
 app.use("/api/reminders",reminders.router);
 app.use("/api/products", productRoutes);
+if (process.env.PARTNER_IMPORT_ENABLED === "true") {
+  app.use("/api/admin/partner-imports", require("./routes/partnerRoutes").router());
+}
 app.use("/api/brands", require("./routes/brandRoutes")());
 app.use("/api/auth", authRoutes);
 app.use("/api/addresses", addressRoutes);
@@ -198,6 +204,7 @@ let stopping = null;
 let shuttingDown = false;
 let marketingRetry = null;
 let stopReminderWorker;
+let stopPartnerWorker;
 
 async function initializeMarketing(attempt = 1) {
   if (shuttingDown) return;
@@ -323,6 +330,7 @@ async function boot() {
   await initializeIndexes([
     ...Object.values(require("./models/ShoppingReminder")),
     Brand,
+    ...(process.env.PARTNER_IMPORT_ENABLED === "true" ? Object.values(require("./models/PartnerImport")) : []),
     SupportTicket,
     Supplier,
     KitTemplate,
@@ -393,6 +401,9 @@ async function boot() {
   // Serve shopping first.
   // Start marketing after its indexes are ready.
   void initializeMarketing();
+  if (process.env.PARTNER_IMPORT_ENABLED === "true" && process.env.PARTNER_IMPORT_EMBEDDED === "true") {
+    stopPartnerWorker = require("./utils/partner/runner").startPartnerWorker();
+  }
   stopReminderWorker = require("./utils/reminders/worker").startReminderWorker();
   // No outbound messages: report only provider readiness after the listener is up.
   void Promise.all(["email","whatsapp"].map(async channel=>{
@@ -434,7 +445,7 @@ function shutdown() {
     marketingRetry = null;
   }
 
-  const remindersStopped=stopReminderWorker?.();
+  const workersStopped = Promise.all([stopReminderWorker?.(), stopPartnerWorker?.()]);
   stopMarketingWorker();
 
   stopping = (async () => {
@@ -450,7 +461,7 @@ function shutdown() {
     try {
       // Finish pending startup before disconnecting MongoDB.
       // boot() checks shuttingDown before opening the listener.
-      await remindersStopped;
+      await workersStopped;
       await startup?.catch(
         () => {},
       );

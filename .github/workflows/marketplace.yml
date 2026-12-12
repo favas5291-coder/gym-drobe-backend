@@ -53,6 +53,8 @@ jobs:
           node tests/integration/catalogue-cards.cjs
           node tests/integration/public-search.cjs
           node tests/integration/brand-logos-mongo.cjs
+          PARTNER_TEST_PORT=27018 node scripts/qa/partner-import.cjs
+          PARTNER_TEST_PORT=27018 node scripts/qa/partner-scale.cjs
           node tests/integration/shopping-reminder-worker.cjs
       - uses: actions/upload-artifact@v4
         if: always()

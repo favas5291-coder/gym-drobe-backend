@@ -10,10 +10,13 @@ function publicAddress(address) {
     !["192.0.0.0/24","192.88.99.0/24","198.18.0.0/15","192.0.2.0/24","198.51.100.0/24","203.0.113.0/24"].some(cidr => ip.match(ipaddr.parseCIDR(cidr)));
 }
 
-async function readPublic(input, image = false) {
+async function readPublic(input, image = false, policy = {}) {
+  const types = policy.types || (image ? ["image/jpeg", "image/png", "image/webp"] : ["text/html", "application/xhtml+xml"]);
+  const maxBytes = policy.maxBytes || (image ? 524288 : 1500000);
   const signal = AbortSignal.timeout(8000);
   let url = new URL(input);
   for (let redirects = 0; redirects <= 3; redirects++) {
+    if (policy.origin && (url.protocol !== "https:" || url.origin !== policy.origin)) throw Error("Source changed origin.");
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.port || url.href.length > 2048)
       throw Error("Enter a public product URL.");
     const records = await Promise.race([dns.lookup(url.hostname, {all:true, family:4}), new Promise((_,reject) =>
@@ -22,21 +25,32 @@ async function readPublic(input, image = false) {
     if (!records.length || !records.every(r => publicAddress(r.address))) throw Error("Source unavailable.");
     const response = await new Promise((resolve,reject) => {
       const transport = url.protocol === "https:" ? https : http;
-      transport.get(url, {signal, agent:false, family:4, headers:{Accept:image?"image/jpeg,image/png,image/webp":"text/html","Accept-Encoding":"identity"},
+      const request=transport.request(url, {method:policy.payload?(policy.method||"PUT"):"GET",signal, agent:false, family:4, headers:{Accept:types.join(","),...(policy.origin?{"User-Agent":"GymDrobePartnerImporter/1.0"}:{}),...(policy.payload?{"Content-Type":"application/json","Content-Length":Buffer.byteLength(policy.payload)}:{}),...(policy.etag?{"If-None-Match":policy.etag}:{}),...(policy.authorization ? {[policy.authHeader||"Authorization"]:policy.authorization} : {}),"Accept-Encoding":"identity"},
         lookup:(_host,opts,cb)=>opts.all?cb(null,[records[0]]):cb(null,records[0].address,4)}, resolve).on("error",reject);
+      request.end(policy.payload);
     });
     if ([301,302,303,307,308].includes(response.statusCode)) {
       response.destroy();
+      if(policy.payload)throw Error("Supplier reservation redirects are not supported.");
       url = new URL(response.headers.location, url);
+      if (policy.beforeRedirect) await policy.beforeRedirect(url.href);
       continue;
     }
+    if (response.statusCode===304 && policy.etag) {
+      response.destroy();return {notModified:true,etag:policy.etag,url:url.href};
+    }
+    if (response.statusCode===429 || response.statusCode===503) {
+      const value=String(response.headers["retry-after"]||"");
+      const delay=/^\d+$/.test(value)?Number(value)*1000:Date.parse(value)-Date.now();
+      response.destroy();throw Object.assign(Error("Partner temporarily rate-limited or unavailable."),{retryAfterMs:Number.isFinite(delay)?Math.max(0,delay):0});
+    }
     const type = String(response.headers["content-type"]||"").split(";")[0].trim().toLowerCase();
-    if(response.statusCode!==200 || !(image?["image/jpeg","image/png","image/webp"]:["text/html","application/xhtml+xml"]).includes(type)){
-      response.destroy();throw Error("Unsupported source.");
+    if(response.statusCode!==200 || !types.includes(type)){
+      response.destroy();throw Object.assign(Error("Unsupported source."),{httpStatus:response.statusCode});
     }
     const chunks=[];let bytes=0;
-    for await(const part of response){bytes+=part.length;if(bytes>(image?524288:1500000)){response.destroy();throw Error("Source exceeds the download limit.");}chunks.push(part);}
-    return {buffer:Buffer.concat(chunks),type,url:url.href};
+    for await(const part of response){bytes+=part.length;if(bytes>maxBytes){response.destroy();throw Error("Source exceeds the download limit.");}chunks.push(part);}
+    return {buffer:Buffer.concat(chunks),type,url:url.href,etag:response.headers.etag,link:response.headers.link,total:response.headers["x-wp-total"]};
   }
   throw Error("Too many redirects.");
 }
