@@ -14,6 +14,13 @@ const connection = new Schema(
     platform: String,
     brand: String,
     currency: String,
+    pricingBasis: {
+      type: String,
+      enum: ["retail", "supplierCost"],
+      default: "retail",
+    },
+    lastStockSync: Date,
+    lastPriceSync: Date,
     markup: { type: Number, default: 10 },
     rounding: { type: String, enum: ["paise", "rupee"], default: "paise" },
     mrpRequired: { type: Boolean, default: true },

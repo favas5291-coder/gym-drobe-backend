@@ -647,6 +647,18 @@ async function processJob(job, reader) {
       { _id: source._id },
       {
         $set: {
+          ...(!partial &&
+          !current.failed &&
+          current.mode !== "retry" &&
+          source.syncStock
+            ? { lastStockSync: new Date() }
+            : {}),
+          ...(!partial &&
+          !current.failed &&
+          current.mode !== "retry" &&
+          source.syncPrice
+            ? { lastPriceSync: new Date() }
+            : {}),
           pendingSync: false,
           feedEtag:
             partial || current.failed || latest.pendingSync
@@ -722,7 +734,16 @@ async function tick(reader) {
         e.retryAfterMs || 0,
         Math.min(3600000, 30000 * 2 ** Math.min(source.failures - 1, 7)),
       );
-      held.status = held.page || held.offset ? "partial" : "queued";
+      const needsAccess =
+        [401, 403].includes(e.httpStatus) ||
+        /authorized feed|partner feed|crawl permission/i.test(source.lastError);
+      held.status =
+        held.page || held.offset
+          ? "partial"
+          : needsAccess
+            ? "connection-required"
+            : "queued";
+      if (needsAccess) held.active = false;
       held.scanError = source.lastError;
       held.due = new Date(Date.now() + delay);
       held.lease = null;

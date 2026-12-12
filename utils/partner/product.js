@@ -94,8 +94,14 @@ function normalized(raw, source, overrides = {}) {
       throw Error("Ambiguous size and colour. Supply distinct offers.");
     keys.add(identity);
     const count = stock(v);
+    const supplierCost = v.supplierCost ?? raw.supplierCost;
+    if (source.pricingBasis === "supplierCost" && supplierCost == null)
+      throw Error("Supply the agreed supplier cost for every variant.");
     const amount = quote({
-      sourcePrice: v.sourcePrice ?? raw.sourcePrice,
+      sourcePrice:
+        source.pricingBasis === "supplierCost"
+          ? supplierCost
+          : (v.sourcePrice ?? raw.sourcePrice),
       markup: source.markup,
       currency: v.currency || raw.currency || source.currency,
       rounding: source.rounding,
