@@ -15,7 +15,8 @@ const categories = [
 ];
 function classify(raw) {
   const name = String(raw.name || "");
-  const text = name + " " + [raw.tags].flat().join(" ");
+  const text =
+    name + " " + (raw.category || "") + " " + [raw.tags].flat().join(" ");
   const women = /\bwomen\b/i.test(text),
     men = /\bmen\b/i.test(text);
   return {
@@ -41,7 +42,16 @@ function prepare(raw, c) {
   };
   return {
     ...decorate(raw),
-    category: raw.category || category,
+    category:
+      typeof raw.category === "string"
+        ? raw.category.trim().replace(/\s+/g, " ") || category
+        : raw.category || category,
+    subcategory:
+      raw.subcategory ||
+      (raw.category && category && category !== raw.category ? category : ""),
+    images: Array.isArray(raw.images)
+      ? [...new Set(raw.images.filter(Boolean))]
+      : raw.images,
     gender: raw.gender || gender,
     ...(Array.isArray(raw.variants)
       ? { variants: raw.variants.map(decorate) }

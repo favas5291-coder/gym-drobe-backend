@@ -147,7 +147,9 @@ function decodeRows(buffer, type) {
   };
 }
 function shopify(p, source) {
-  const names = (p.options || []).map((o) => String(o.name).toLowerCase());
+  const names = (p.options || []).map((o) =>
+    String(o.name).trim().toLowerCase(),
+  );
   const option = (v, regex) => {
     const i = names.findIndex((n) => regex.test(n));
     return i < 0 ? "" : v["option" + (i + 1)] || "";
@@ -158,6 +160,7 @@ function shopify(p, source) {
     description: p.body_html,
     brand: p.vendor,
     category: p.product_type,
+    mrp: p.mrp,
     tags: p.tags,
     inventoryUrl: "/products/" + encodeURIComponent(p.handle) + ".json",
     fulfillmentReady: source.dispatchConfirmed === true,
@@ -179,7 +182,10 @@ function shopify(p, source) {
             .filter(Boolean)
             .join(" / ")
         : option(v, /^size$/),
-      color: option(v, /^colou?r$/),
+      color: String(option(v, /^colou?r$/))
+        .trim()
+        .replace(/\s+/g, " "),
+      mrp: v.mrp,
       sourcePrice: v.price,
       regularPrice: v.regular_price ?? v.compare_at_price,
       stock: v.inventory_quantity,

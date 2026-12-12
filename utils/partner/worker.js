@@ -125,6 +125,39 @@ async function applyItem(raw, source, job, session) {
   if (!matches.length && job.mode === "sync" && !source.importNew)
     return "skipped";
 
+  // Preparation refreshes the private review snapshot only. Do not change
+  // publication, checkout identity, verified inventory or price history.
+  if (job.mode === "prepare") {
+    if (
+      !matches.length ||
+      row.externalId !== id ||
+      (row.canonical && canonical !== row.canonical)
+    )
+      return "duplicate";
+    if (row.prepared?.job?.equals(job._id)) return "duplicate";
+    row.prepared = { job: job._id, raw, at: new Date() };
+    await row.save({ session });
+    return "updated";
+  }
+  if (source.repairEnabled || job.mode === "publish") row.prepared = undefined;
+  else if (row.prepared) {
+    // Old adapters omitted secondary labels. Keep only those labels across
+    // scans when the current variant ID still matches, never stale price or stock.
+    const labels = new Map(
+      (row.prepared.raw?.variants || []).map((v) => [v.id, v.size]),
+    );
+    row.prepared = {
+      ...row.prepared,
+      raw: {
+        ...raw,
+        variants: raw.variants?.map((v) => ({
+          ...v,
+          size: v.size || labels.get(v.id),
+        })),
+      },
+    };
+  }
+  if (job.mode === "publish" && !matches.length) return "duplicate";
   const prior = row.source;
   let product = row.product
     ? await Product.findById(row.product)
@@ -334,7 +367,11 @@ async function applyItem(raw, source, job, session) {
     (await readySupplier(source.supplier, session)),
   );
   if (!eligible || row.overrides?.unpublish) product.isActive = false;
-  else if (source.autoPublish && (first || !row.applied?.everPublished))
+  else if (
+    !row.publicationHold &&
+    (source.autoPublish || job.mode === "publish") &&
+    (first || !row.applied?.everPublished)
+  )
     product.isActive = true;
   const supplier = await Supplier.findById(source.supplier)
     .select("+marketplaceAccount")
@@ -547,6 +584,7 @@ async function processJob(job, reader) {
     });
     return;
   }
+  if (job.mode === "prepare") source.repairEnabled = true;
   if (!job.staged) {
     if (!source.platform) {
       Object.assign(source, await adapters.detect(source, reader));
@@ -794,6 +832,7 @@ async function processJob(job, reader) {
     );
     if (!done.modifiedCount) return;
     const latest = await Connection.findById(source._id).session(session);
+    if (current.mode === "prepare") return;
     // 304 is a fresh verification for this single-page feed.
     if (
       !current.discovered &&
@@ -851,13 +890,16 @@ async function processJob(job, reader) {
             ? null
             : latest.pendingSync
               ? new Date()
-              : nextRun(latest.interval),
+              : require("./inventory").afterScan(
+                  latest.interval,
+                  current.createdAt,
+                ),
         },
       },
       { session },
     );
   });
-  if (source.syncStock && current.mode !== "retry") {
+  if (source.syncStock && !["retry", "prepare"].includes(current.mode)) {
     try {
       const c = await Connection.findById(source._id)
         .select("lastStockSync nextRun interval")
@@ -897,11 +939,12 @@ async function tick(reader) {
     nextRun: { $type: "date", $lte: now },
   }).sort({ nextRun: 1 });
   if (due) {
-    await enqueue(due._id);
-    await Connection.updateOne(
-      { _id: due._id, nextRun: due.nextRun },
-      { $set: { nextRun: null } },
-    );
+    const scheduled = await enqueue(due._id);
+    if (scheduled.mode !== "prepare")
+      await Connection.updateOne(
+        { _id: due._id, nextRun: due.nextRun },
+        { $set: { nextRun: null } },
+      );
   }
   const job = await Job.findOneAndUpdate(
     {
