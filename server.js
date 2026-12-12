@@ -204,6 +204,7 @@ let stopping = null;
 let shuttingDown = false;
 let marketingRetry = null;
 let stopReminderWorker;
+let stopPartnerWorker;
 
 async function initializeMarketing(attempt = 1) {
   if (shuttingDown) return;
@@ -400,6 +401,9 @@ async function boot() {
   // Serve shopping first.
   // Start marketing after its indexes are ready.
   void initializeMarketing();
+  if (process.env.PARTNER_IMPORT_ENABLED === "true" && process.env.PARTNER_IMPORT_EMBEDDED === "true") {
+    stopPartnerWorker = require("./utils/partner/runner").startPartnerWorker();
+  }
   stopReminderWorker = require("./utils/reminders/worker").startReminderWorker();
   // No outbound messages: report only provider readiness after the listener is up.
   void Promise.all(["email","whatsapp"].map(async channel=>{
@@ -441,7 +445,7 @@ function shutdown() {
     marketingRetry = null;
   }
 
-  const remindersStopped=stopReminderWorker?.();
+  const workersStopped = Promise.all([stopReminderWorker?.(), stopPartnerWorker?.()]);
   stopMarketingWorker();
 
   stopping = (async () => {
@@ -457,7 +461,7 @@ function shutdown() {
     try {
       // Finish pending startup before disconnecting MongoDB.
       // boot() checks shuttingDown before opening the listener.
-      await remindersStopped;
+      await workersStopped;
       await startup?.catch(
         () => {},
       );
