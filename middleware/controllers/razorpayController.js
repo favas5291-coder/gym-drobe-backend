@@ -3170,7 +3170,7 @@ async function finalizeCapturedPayment(
         }
         const reserved = await require("../../utils/partner/reservations").confirm(orderId);
         const needsLive = await require("../../utils/partner/checkout").unreservedProducts(imported,reserved);
-        await require("../../utils/partner/checkout").verifyPartnerItems(partnerItems, needsLive);
+        await require("../../utils/partner/checkout").verifyPartnerItems(partnerItems, needsLive, undefined, true);
       } catch {
         throw problem(409, "Supplier availability changed after payment.", "PAID_STOCK_UNAVAILABLE");
       }

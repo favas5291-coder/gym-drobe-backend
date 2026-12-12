@@ -13,7 +13,7 @@ function unavailable(soldOut = false) {
     { status: 409, code: "SUPPLIER_RECHECK_REQUIRED", gymdrobe: true },
   );
 }
-async function verifyPartnerItems(items, products, reader = read) {
+async function verifyPartnerItems(items, products, reader = read, afterPayment = false) {
   const byProduct = new Map(
     products.filter((p) => p.partnerListing).map((p) => [String(p._id), p]),
   );
@@ -79,7 +79,7 @@ async function verifyPartnerItems(items, products, reader = read) {
             ? live.variants[size]
             : live.stock;
         if (
-          item.brandListPaise &&
+          !afterPayment && item.brandListPaise &&
           item.brandListPaise !== offer?.comparison?.reference
         )
           throw unavailable();
