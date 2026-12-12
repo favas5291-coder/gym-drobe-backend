@@ -1,0 +1,211 @@
+"use strict";
+const {
+  Connection,
+  Listing,
+  Audit,
+  Job,
+  Digest,
+} = require("../../models/PartnerImport");
+const day = 86400000;
+const anchor = 21.5 * 3600000; // 03:00 Asia/Kolkata on the following calendar day
+function nextRun(minutes, now = Date.now()) {
+  if (!minutes) return null;
+  return new Date(
+    minutes === 1440
+      ? Math.floor((now - anchor) / day) * day + anchor + day
+      : now + minutes * 60000,
+  );
+}
+
+// Existing explicit manual, paused, and shorter intervals are intentional.
+async function migrate(now = Date.now()) {
+  await Connection.collection.updateMany(
+    {
+      syncStock: true,
+      paused: { $ne: true },
+      lastSuccess: { $type: "date" },
+      scheduleVersion: { $ne: 1 },
+      $or: [{ interval: 1440 }, { interval: { $exists: false } }],
+    },
+    [
+      {
+        $set: {
+          scheduleVersion: 1,
+          interval: 1440,
+          feedEtag: null,
+          nextRun: {
+            $min: [
+              { $ifNull: ["$nextRun", nextRun(1440, now)] },
+              nextRun(1440, now),
+            ],
+          },
+        },
+      },
+    ],
+  );
+}
+function snapshot(fields, previous = {}, now = new Date()) {
+  const options = fields.variantPrices.map(({ size = "", color = "" }) => {
+    const count = color
+      ? fields.variants[color][size || "default"]
+      : size
+        ? fields.variants[size]
+        : fields.stock;
+    return { size, color, count };
+  });
+  const sold = options.filter((v) => v.count === 0);
+  const state = !fields.stock ? "out" : sold.length ? "partial" : "in";
+  const old = new Map(
+    (previous.options || []).map((v) => [
+      JSON.stringify([v.size, v.color]),
+      v.count,
+    ]),
+  );
+  const changes = [];
+  for (const v of options) {
+    const before = old.get(JSON.stringify([v.size, v.color]));
+    if (before != null && (before === 0) !== (v.count === 0))
+      changes.push({ ...v, before });
+  }
+  const restocked =
+    changes.some((v) => v.count > 0) ||
+    (previous.state === "out" && state !== "out");
+  return {
+    changes,
+    restocked,
+    inventory: {
+      state,
+      options,
+      sold: sold.length,
+      previous: state !== previous.state ? previous.state : previous.previous,
+      changedAt: state !== previous.state ? now : previous.changedAt,
+      soldAt:
+        state === "out" && previous.state !== "out" ? now : previous.soldAt,
+      restockedAt: restocked ? now : previous.restockedAt,
+    },
+  };
+}
+
+// Catalogue-only offers can confirm "sold out" without ever supplying a count.
+function availabilityOnly(raw) {
+  const offers = Array.isArray(raw.variants) ? raw.variants : [raw];
+  if (!offers.length || offers.length > 2500) return;
+  const options = offers.map((v) => ({
+    size: String(v?.size || "").slice(0, 50),
+    color: String(v?.color || "").slice(0, 80),
+    count:
+      v?.availability === false ||
+      v?.availability === "out_of_stock" ||
+      v?.stock === 0 ||
+      v?.stock === "0"
+        ? 0
+        : null,
+  }));
+  const sold = options.filter((o) => o.count === 0).length;
+  return { state: sold === options.length ? "out" : "unknown", options, sold };
+}
+async function summary(now = Date.now()) {
+  const since = new Date(now - day);
+  const [brands, counts, failed, events, checked] = await Promise.all([
+    Connection.countDocuments(),
+    Listing.aggregate([
+      {
+        $group: {
+          _id: {
+            $cond: [
+              "$discontinued",
+              "discontinued",
+              { $ifNull: ["$inventory.state", "unknown"] },
+            ],
+          },
+          count: { $sum: 1 },
+          sold: { $sum: "$inventory.sold" },
+          restocked: {
+            $sum: {
+              $cond: [{ $gte: ["$inventory.restockedAt", since] }, 1, 0],
+            },
+          },
+          errors: {
+            $sum: { $cond: [{ $gt: ["$verificationError", ""] }, 1, 0] },
+          },
+        },
+      },
+    ]),
+    Job.countDocuments({
+      updatedAt: { $gte: since },
+      $or: [
+        { failed: { $gt: 0 } },
+        { status: { $in: ["partial", "connection-required"] } },
+        { active: true, scanError: { $type: "string" } },
+      ],
+    }),
+    Audit.countDocuments({ type: "sold-out", createdAt: { $gte: since } }),
+    Connection.countDocuments({ lastStockSync: { $gte: since } }),
+  ]);
+  const totals = {
+    brands,
+    checked,
+    products: 0,
+    in: 0,
+    out: 0,
+    partial: 0,
+    unknown: 0,
+    discontinued: 0,
+    sold: 0,
+    restocked: 0,
+    errors: 0,
+    failed,
+    newlyOut: events,
+  };
+  for (const c of counts) {
+    totals[c._id] = c.count;
+    totals.products += c.count;
+    for (const k of ["sold", "restocked", "errors"]) totals[k] += c[k];
+  }
+  return totals;
+}
+async function digest(
+  now = Date.now(),
+  send = require("../sendEmail").sendEmail,
+) {
+  const start = Math.floor((now - anchor) / day) * day + anchor;
+  if (now - start < 3600000) return;
+  const key = new Date(start + 19800000).toISOString().slice(0, 10);
+  if (await Digest.exists({ _id: key })) return;
+  const stats = await summary(now);
+  const to = process.env.INVENTORY_REPORT_EMAIL?.trim();
+  try {
+    await Digest.create({
+      _id: key,
+      stats,
+      status: to ? "sending" : "unconfigured",
+    });
+  } catch (e) {
+    if (e.code === 11000) return;
+    throw e;
+  }
+  if (!to) return;
+  let status = "sent";
+  try {
+    await send({
+      to,
+      subject: "GymDrobe Daily Inventory Report · " + key,
+      text:
+        Object.entries(stats)
+          .map(([k, v]) => k + " — " + v)
+          .join("\n") +
+        "\nView checks and issues at https://www.gymdrobe.com/admin/brands/inventory",
+    });
+  } catch {
+    status = "delivery unconfirmed";
+  }
+  await Digest.updateOne({ _id: key }, { $set: { status } });
+}
+module.exports = {
+  availabilityOnly,
+  nextRun,
+  migrate,
+  snapshot,
+  summary,
+  digest,
+};

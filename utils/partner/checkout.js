@@ -3,10 +3,12 @@ const { read } = require("./access");
 const { normalized } = require("./product");
 const { getDiscountedPrice } = require("../orderPricing");
 const { readySupplier } = require("./worker");
-function unavailable() {
+function unavailable(soldOut = false) {
   return Object.assign(
     Error(
-      "Supplier stock, price or dispatch could not be confirmed. Refresh your bag before paying.",
+      soldOut
+        ? "Sorry, this product is currently out of stock. Please choose another available option."
+        : "Supplier stock, price or dispatch could not be confirmed. Refresh your bag before paying.",
     ),
     { status: 409, code: "SUPPLIER_RECHECK_REQUIRED", gymdrobe: true },
   );
@@ -76,6 +78,7 @@ async function verifyPartnerItems(items, products, reader = read) {
           : live.sizes.length
             ? live.variants[size]
             : live.stock;
+        if (offer && quantity === 0) throw unavailable(true);
         if (
           !offer ||
           !(quantity >= requirements.get(key)) ||
@@ -87,7 +90,9 @@ async function verifyPartnerItems(items, products, reader = read) {
           throw unavailable();
       }
     }
-  } catch {
+  } catch (error) {
+    if (error?.code === "SUPPLIER_RECHECK_REQUIRED" && error.gymdrobe)
+      throw error;
     throw unavailable();
   }
 }

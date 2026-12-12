@@ -60,7 +60,7 @@ const publicConfig = (s) => ({
   supplier: s.supplier,
   platform: s.platform,
   stale:
-    !s.lastSuccess ||
+    Boolean(s.lastError) || !s.lastSuccess ||
     Date.now() - new Date(s.lastSuccess).getTime() >
       Math.max(s.interval || 5, 5) * 120000,
   mrpRequired: s.mrpRequired,
@@ -145,7 +145,7 @@ function settings(body) {
     out.rounding = body.rounding;
   }
   if (body.interval !== undefined) {
-    if (![0, 5, 15, 30, 60, 1440].includes(body.interval))
+    if (![0, 5, 15, 30, 60, 360, 720, 1440].includes(body.interval))
       throw bad("Invalid sync interval.");
     out.interval = body.interval;
   }
@@ -166,6 +166,7 @@ const jobSelect = "-staged -lease -cursor";
 function router() {
   const r = express.Router();
   r.use(protect, adminOnly, limit);
+  require("./inventoryRoutes")(r,handle,bad);
   r.get(
     "/",
     handle(async () => ({
@@ -382,7 +383,7 @@ function router() {
                 $set: {
                   nextRun:
                     s.interval && !s.paused
-                      ? new Date(Date.now() + s.interval * 60000)
+                      ? require("../utils/partner/inventory").nextRun(s.interval)
                       : null,
                 },
               },

@@ -14,6 +14,7 @@ const Supplier = require("../../models/Supplier");
 const adapters = require("./adapters");
 const { normalized, plain } = require("./product");
 const { secureUrl } = require("./access");
+const { nextRun, snapshot } = require("./inventory");
 const STOCK = ["stock", "variants", "sizes", "colors", "variantSkus"];
 const PRICE = ["price", "discount", "variantPrices"];
 const same = (a, b) =>
@@ -154,16 +155,20 @@ async function applyItem(raw, source, job, session) {
       product.isActive = false;
       await product.save({ session });
     }
+    const alreadyDiscontinued = row.discontinued;
     row.discontinued = true;
+    row.verificationError = "";
+    row.lastVerified = new Date();
     row.source = raw;
     await row.save({ session });
-    await record(session, {
-      connection: source._id,
-      listing: row._id,
-      job: job._id,
-      type: "discontinued",
-      message: "Partner explicitly confirmed discontinuation.",
-    });
+    if (!alreadyDiscontinued)
+      await record(session, {
+        connection: source._id,
+        listing: row._id,
+        job: job._id,
+        type: "discontinued",
+        message: "Partner explicitly confirmed discontinuation.",
+      });
     return "updated";
   }
   if (!product && canonical) {
@@ -192,6 +197,13 @@ async function applyItem(raw, source, job, session) {
     if (product) throw error;
     row.source = raw;
     row.problem = plain(error.message, 200);
+    if (/quantity unknown/.test(row.problem)) {
+      const inv = require("./inventory").availabilityOnly(raw);
+      if (inv) {
+        row.inventory = inv;
+        row.lastVerified = new Date();
+      }
+    }
     await row.save({ session });
     return "review";
   }
@@ -253,10 +265,7 @@ async function applyItem(raw, source, job, session) {
     (await readySupplier(source.supplier, session)),
   );
   if (!eligible || row.overrides?.unpublish) product.isActive = false;
-  else if (
-    source.autoPublish &&
-    (first || row.discontinued || !row.applied?.everPublished)
-  )
+  else if (source.autoPublish && (first || !row.applied?.everPublished))
     product.isActive = true;
   const supplier = await Supplier.findById(source.supplier)
     .select("+marketplaceAccount")
@@ -310,7 +319,37 @@ async function applyItem(raw, source, job, session) {
         : "Automatic publication is off or the listing was manually unpublished.");
   row.source = raw;
   row.discontinued = false;
-  row.lastVerified = new Date();
+  if (first || source.syncStock) {
+    row.lastVerified = new Date();
+    row.verificationError = "";
+    const { inventory, changes, restocked } = snapshot(after, row.inventory);
+    const priorState = row.inventory?.state;
+    row.inventory = inventory;
+    const event = async (type, detail) =>
+      record(session, {
+        connection: source._id,
+        job: job._id,
+        listing: row._id,
+        type,
+        message: plain(raw.name) + " · " + detail,
+      });
+    if (inventory.state === "out" && priorState !== "out")
+      await event("sold-out", "All variants sold out");
+    if (restocked || changes.length) {
+      const detail = changes
+        .slice(0, 12)
+        .map((v) =>
+          [v.color, v.size, v.before + " → " + v.count]
+            .filter(Boolean)
+            .join(" "),
+        )
+        .join(", ");
+      await event(
+        restocked ? "restocked" : "variant-out",
+        detail || "Available again",
+      );
+    }
+  }
   const tracked = { ...row.applied?.fields };
   for (const key of Object.keys(managed)) tracked[key] = after[key];
   row.applied = {
@@ -562,6 +601,11 @@ async function processJob(job, reader) {
         );
         if (!update.modifiedCount) throw Error("Lease expired.");
         if (repeated) return;
+        await Listing.updateOne(
+          { connection: source._id, externalId: identity },
+          { $set: { verificationError: message } },
+          { session },
+        );
         const digest = crypto
           .createHash("sha256")
           .update(message)
@@ -643,6 +687,29 @@ async function processJob(job, reader) {
     );
     if (!done.modifiedCount) return;
     const latest = await Connection.findById(source._id).session(session);
+    // 304 is a fresh verification for this single-page feed.
+    if (
+      !current.discovered &&
+      current.sourceEtag &&
+      !partial &&
+      source.syncStock
+    )
+      await Listing.updateMany(
+        {
+          connection: source._id,
+          inventory: { $exists: true },
+          verificationError: { $not: { $gt: "" } },
+        },
+        { $set: { lastVerified: new Date() } },
+        { session },
+      );
+    if ((partial || current.failed) && !latest.lastError)
+      await record(session, {
+        connection: source._id,
+        job: job._id,
+        type: "sync-incomplete",
+        message: "Incomplete inventory check. Review the source and retry.",
+      });
     await Connection.updateOne(
       { _id: source._id },
       {
@@ -677,9 +744,7 @@ async function processJob(job, reader) {
             ? null
             : latest.pendingSync
               ? new Date()
-              : latest.interval
-                ? new Date(Date.now() + latest.interval * 60000)
-                : null,
+              : nextRun(latest.interval),
         },
       },
       { session },
@@ -743,7 +808,10 @@ async function tick(reader) {
           : needsAccess
             ? "connection-required"
             : "queued";
-      if (needsAccess) held.active = false;
+      if (needsAccess) {
+        held.active = false;
+        source.nextRun = nextRun(source.interval);
+      }
       held.scanError = source.lastError;
       held.due = new Date(Date.now() + delay);
       held.lease = null;

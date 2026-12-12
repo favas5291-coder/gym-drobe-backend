@@ -34,7 +34,8 @@ const connection = new Schema(
     syncPrice: { type: Boolean, default: true },
     importNew: { type: Boolean, default: true },
     paused: Boolean,
-    interval: { type: Number, default: 5 },
+    interval: { type: Number, default: 1440 },
+    scheduleVersion: Number,
     credential: { type: String, select: false },
     webhookKey: { type: String, select: false },
     pendingSync: Boolean,
@@ -97,6 +98,8 @@ const listing = new Schema(
     identityKeys: [String],
     lastSeen: id,
     lastVerified: Date,
+    inventory: mixed,
+    verificationError: String,
     problem: String,
     discontinued: Boolean,
   },
@@ -114,6 +117,8 @@ listing.index(
     partialFilterExpression: { "identityKeys.0": { $exists: true } },
   },
 );
+listing.index({ "inventory.state": 1, _id: 1 });
+listing.index({ "inventory.restockedAt": -1 });
 listing.index({ product: 1 }, { unique: true, sparse: true });
 const audit = new Schema(
   {
@@ -128,6 +133,7 @@ const audit = new Schema(
   },
   options,
 );
+audit.index({ type: 1, createdAt: -1 });
 audit.index({ connection: 1, createdAt: -1 });
 const reservation = new Schema(
   {
@@ -169,6 +175,10 @@ const receipt = new Schema({
 receipt.index({ connection: 1, digest: 1 }, { unique: true });
 receipt.index({ expires: 1 }, { expireAfterSeconds: 0 });
 module.exports = {
+  Digest: mongoose.model(
+    "PartnerInventoryDigest",
+    new Schema({ _id: String, stats: mixed, status: String }, options),
+  ),
   Receipt: mongoose.model("PartnerWebhookReceipt", receipt),
   Failure: mongoose.model("PartnerImportFailure", failure),
   Reservation: mongoose.model("PartnerReservation", reservation),

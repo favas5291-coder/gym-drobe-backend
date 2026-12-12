@@ -121,6 +121,7 @@ app.get("/api/health", (req, res) => {
   res.json({
     success: true,
     message: "GymDrobe API is running",
+    inventoryWorker: Boolean(stopPartnerWorker),
   });
 });
 
