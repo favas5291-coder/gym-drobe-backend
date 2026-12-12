@@ -190,9 +190,9 @@ async function applyItem(raw, source, job, session) {
       return row.problem ? "review" : "skipped";
     }
   }
-  let fields;
+  let fields, pricingDetails;
   try {
-    ({ fields } = normalized(raw, source, row.overrides));
+    ({ fields, pricingDetails } = normalized(raw, source, row.overrides));
   } catch (error) {
     if (product) throw error;
     row.source = raw;
@@ -251,10 +251,17 @@ async function applyItem(raw, source, job, session) {
     });
   }
   const before = fieldsOf(product, [...Object.keys(fields), "isActive"]);
+  // Treat a manual change to any price component as one protected price group.
+  const editedPrice =
+    !first &&
+    row.overrides?.price == null &&
+    row.applied?.fields &&
+    PRICE.some((k) => !same(product.get(k), row.applied.fields[k]));
+  const updatePrice = source.syncPrice && !editedPrice;
   // Stock and prices share variant identities. A disabled sync never changes the other's mapping.
   if (
     !first &&
-    (!source.syncPrice || !source.syncStock) &&
+    (!updatePrice || !source.syncStock) &&
     (!same(fields.sizes, product.sizes) || !same(fields.colors, product.colors))
   )
     throw Error(
@@ -271,7 +278,7 @@ async function applyItem(raw, source, job, session) {
     if (
       !first &&
       ((STOCK.includes(key) && !source.syncStock) ||
-        (PRICE.includes(key) && !source.syncPrice))
+        (PRICE.includes(key) && !updatePrice))
     )
       continue;
     if (
@@ -338,6 +345,7 @@ async function applyItem(raw, source, job, session) {
   if (first || product.isModified()) await product.save({ session });
   const after = fieldsOf(product, [...Object.keys(fields), "isActive"]);
   row.product = product._id;
+  if (first || updatePrice) row.pricingDetails = pricingDetails;
   row.unitProfitPaise = require("./pricing").listingProfit(
     after.price,
     raw,
@@ -414,6 +422,19 @@ async function applyItem(raw, source, job, session) {
         type: "stock-change",
         message: plain(raw.name),
       });
+  }
+  if (
+    (first || changed) &&
+    pricingDetails?.some((p) => p.profitPaise != null && p.profitPaise <= 0)
+  ) {
+    await record(session, {
+      connection: source._id,
+      job: job._id,
+      listing: row._id,
+      type: "margin-warning",
+      message:
+        plain(raw.name) + " · One or more options have no positive net margin.",
+    });
   }
   const expenses = row.overrides?.expenses;
   if (
@@ -832,7 +853,7 @@ async function tick(reader) {
     {
       active: true,
       $or: [
-        { status: { $in: ["queued", "partial"] }, due: { $lte: now } },
+        { status: { $in: ["queued", "partial"] }, due: { $lte: new Date() } },
         { status: "running", leaseUntil: { $lt: now } },
       ],
     },

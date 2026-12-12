@@ -16,6 +16,8 @@ function hundredths(value, label, maximum) {
 function quote({
   sourcePrice,
   markup = 10,
+  priceMode = "percentage",
+  fixedAmount = 99,
   currency,
   mrp,
   override,
@@ -24,18 +26,34 @@ function quote({
   if (currency !== "INR") throw new Error("An INR source price is required");
   const source = hundredths(sourcePrice, "source selling price", 10000000000);
   if (!source) throw new Error("A positive source selling price is required");
-  const basisPoints = hundredths(markup, "markup", 100000);
-  const calculated = Number(
-    (BigInt(source) * BigInt(10000 + basisPoints) + 5000n) / 10000n,
-  );
+  if (
+    !["percentage", "smart99", "exact99", "fixed", "manual"].includes(priceMode)
+  )
+    throw Error("Invalid pricing method");
+  if (priceMode === "manual" && override == null)
+    throw Error("Set a manual selling price for this product.");
   if (!["paise", "rupee"].includes(rounding))
-    throw new Error("Invalid rounding policy");
-  const selling =
-    override == null
-      ? rounding === "rupee"
-        ? Math.round(calculated / 100) * 100
-        : calculated
-      : hundredths(override, "override price", 10000000000);
+    throw Error("Invalid rounding policy");
+  let baseMarkupPaise;
+  if (priceMode === "percentage") {
+    const basisPoints = hundredths(markup, "markup", 100000);
+    baseMarkupPaise = Number(
+      (BigInt(source) * BigInt(basisPoints) + 5000n) / 10000n,
+    );
+  } else
+    baseMarkupPaise =
+      priceMode === "fixed"
+        ? hundredths(fixedAmount, "fixed markup", 10000000000)
+        : 9900;
+  const calculated = source + baseMarkupPaise;
+  let selling = calculated;
+  if (override != null) {
+    selling = hundredths(override, "override price", 10000000000);
+    baseMarkupPaise = selling - source;
+  } else if (priceMode === "smart99")
+    selling = Math.ceil((calculated + 100) / 10000) * 10000 - 100;
+  else if (priceMode === "percentage" && rounding === "rupee")
+    selling = Math.round(calculated / 100) * 100;
   if (selling <= 0 || selling > 10000000000)
     throw new Error("Selling price outside catalogue range");
   if (mrp != null && selling > hundredths(mrp, "MRP", 10000000000))
@@ -44,9 +62,37 @@ function quote({
     sourcePaise: source,
     sellingPaise: selling,
     markupPaise: selling - source,
+    baseMarkupPaise,
+    adjustmentPaise: selling - source - baseMarkupPaise,
   };
 }
 
+function offerQuote(raw, v, source, overrides = {}) {
+  const supplierCost = v.supplierCost ?? raw.supplierCost;
+  if (source.pricingBasis === "supplierCost" && supplierCost == null)
+    throw Error("Supply the agreed supplier cost for every variant.");
+  const retail = v.sourcePrice ?? raw.sourcePrice;
+  const amount = quote({
+    sourcePrice: source.pricingBasis === "supplierCost" ? supplierCost : retail,
+    currency: v.currency || raw.currency || source.currency,
+    priceMode: source.priceMode || "percentage",
+    fixedAmount: source.fixedAmount,
+    markup: source.markup,
+    rounding: source.rounding,
+    override: overrides?.price,
+    mrp: v.mrp ?? raw.mrp,
+  });
+  const profit = estimateProfit(amount.sellingPaise, {
+    ...overrides?.expenses,
+    supplierCost: overrides?.expenses?.supplierCost ?? supplierCost,
+  });
+  return {
+    ...amount,
+    profitPaise: profit,
+    retail: retail ?? null,
+    supplierCost: supplierCost ?? null,
+  };
+}
 function estimateProfit(sellingPaise, expenses) {
   const fields = ["supplierCost", "gatewayCharges", "shipping", "tax"];
   if (fields.some((key) => expenses?.[key] == null)) return null;
@@ -79,4 +125,10 @@ function listingProfit(price, raw, overrides) {
       (negotiated.size === 1 ? [...negotiated][0] : null),
   });
 }
-module.exports = { quote, estimateProfit, hundredths, listingProfit };
+module.exports = {
+  offerQuote,
+  quote,
+  estimateProfit,
+  hundredths,
+  listingProfit,
+};

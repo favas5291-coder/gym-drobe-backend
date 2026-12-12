@@ -31,6 +31,7 @@ const { performance } = require("node:perf_hooks");
       fulfillment: { dispatchToCustomer: true },
     });
     const source = await M.Connection.create({
+      priceMode: "smart99",
       supplier,
       autoPublish: true,
       platform: "feed",
@@ -93,6 +94,7 @@ const { performance } = require("node:perf_hooks");
     const done = await M.Job.findById(job._id);
     assert.equal(done.failed, 0, done.issues.join(", "));
     assert.equal(done.published, amount);
+    assert.equal(await Product.countDocuments({price:1099}),amount);
     const elapsed = performance.now() - start;
     reads.sort((a, b) => a - b);
     console.log(

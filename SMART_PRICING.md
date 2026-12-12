@@ -1,0 +1,9 @@
+# Smart pricing operations
+
+New connections made through the catalogue importer default to smart99 with the current retail selling price as the basis. An absent stored mode means an existing percentage agreement. Do not backfill the mode on deployment. The pricing API uses admin authorization from the partner router. MongoDB changes are additive. Private details stay in PartnerListing and PartnerImportEvent.
+
+Admin → Brands → Pricing Automation opens a proposal. Choose the intended scope and basis explicitly. The example amount is local. Preview re-reads source snapshots and current variant prices. Check source age, MRP, supplier and cost issues. Confirming changes the rule for the selected connections, including future launches. Existing explicit amounts stay protected. The token covers current rules, configuration revisions and previewed rows. A scan in progress blocks application. The worker rereads the supplier feed before writing each product. The amounts can therefore change between preview and processing. Paused connections await resume. A failed refresh retains last verified fields. Check the importer for failures. Sync now uses the currently saved rule.
+
+Use Restore previous pricing for a single connection to preview and confirm its previous rule on current data. It does not rewrite completed orders. Before rolling back the pricing engine itself, pause migrated brands and restore supported rules. An older server interprets missing rules as percentage. Avoid running an older worker against smart-priced connections.
+
+For manual products the source amount and optional MRP are submitted separately. Changing the listing price or discount switches to manual entry. A source link alone does not create a recurring supplier integration. The default formula includes the markup in the price. It never adds an order fee. COD advances and shipping follow the existing checkout settings.

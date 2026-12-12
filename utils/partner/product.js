@@ -1,5 +1,5 @@
 "use strict";
-const { quote } = require("./pricing");
+const { offerQuote } = require("./pricing");
 const { secureUrl } = require("./access");
 function plain(value, max = 200) {
   if (value == null) return "";
@@ -74,6 +74,7 @@ function normalized(raw, source, overrides = {}) {
   const sizes = new Set(),
     colors = new Set(),
     keys = new Set(),
+    pricingDetails = [],
     variantPrices = [],
     variantSkus = [],
     variants = Object.create(null);
@@ -94,20 +95,8 @@ function normalized(raw, source, overrides = {}) {
       throw Error("Ambiguous size and colour. Supply distinct offers.");
     keys.add(identity);
     const count = stock(v);
-    const supplierCost = v.supplierCost ?? raw.supplierCost;
-    if (source.pricingBasis === "supplierCost" && supplierCost == null)
-      throw Error("Supply the agreed supplier cost for every variant.");
-    const amount = quote({
-      sourcePrice:
-        source.pricingBasis === "supplierCost"
-          ? supplierCost
-          : (v.sourcePrice ?? raw.sourcePrice),
-      markup: source.markup,
-      currency: v.currency || raw.currency || source.currency,
-      rounding: source.rounding,
-      override: overrides.price,
-      mrp: v.mrp ?? raw.mrp,
-    });
+    const amount = offerQuote(raw, v, source, overrides);
+    pricingDetails.push({ size, color, ...amount });
     variantPrices.push({
       size,
       color,
@@ -172,6 +161,6 @@ function normalized(raw, source, overrides = {}) {
       color: plain(row.color, 80),
       images: row.images.map((url) => mediaUrl(url, source)),
     }));
-  return { canonical, fields };
+  return { canonical, fields, pricingDetails };
 }
 module.exports = { normalized, stock, plain };
