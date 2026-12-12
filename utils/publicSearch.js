@@ -7,7 +7,7 @@ const { createSearchIndex, searchCatalogue } = require("./storefrontSearchEngine
 const metadata = {
   name: 1, brand: 1, category: 1, subcategory: 1, gender: 1, tags: 1, searchAliases: 1,
   description: { $substrCP: [{ $ifNull: ["$description", ""] }, 0, 1600] },
-  price: 1, discount: 1, stock: 1, colors: 1, sizes: 1, variants: 1, optionLabels: 1,
+  price: 1, discount: 1, availabilityOptions: 1, stock: 1, colors: 1, sizes: 1, variants: 1, optionLabels: 1,
   "variantPrices.color": 1, "variantPrices.size": 1, "variantPrices.customerUnitAmount": 1,
 };
 let pending;

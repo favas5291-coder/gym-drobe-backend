@@ -67,6 +67,8 @@ function validSelection(product, size, color) {
 }
 function getVariantStock(product, selectedSize = null, selectedColor = null) {
 	if (unavailable(product) || !validSelection(product, selectedSize, selectedColor)) return 0;
+  const allowance = product.availabilityOptions?.find(v=>v.size===(option(selectedSize)||"") && v.color===(option(selectedColor)||""));
+  if (allowance) return allowance.available && allowance.remaining===1 ? 1 : 0;
 	if (!hasVariants(product)) return count(product.stock);
 	const sizes = options(product.sizes);
 	const colors = options(product.colors);

@@ -66,6 +66,7 @@ const publicConfig = (s) => ({
       Math.max(s.interval || 5, 5) * 120000,
   mrpRequired: s.mrpRequired,
   dispatchConfirmed: s.dispatchConfirmed,
+  statusSales: s.statusSales, repairEnabled:s.repairEnabled,
   categoryMap: s.categoryMap,
   defaultCategory: s.defaultCategory,
   ...require("./pricingRoutes").rules(s),
@@ -191,6 +192,7 @@ function router() {
   r.use(protect, adminOnly, limit);
   require("./inventoryRoutes")(r, handle, bad);
   require("./pricingRoutes")(r, handle, bad);
+  require("./repairRoutes")(r,handle,bad);
   r.get(
     "/",
     handle(async () => ({
@@ -227,6 +229,7 @@ function router() {
         { origin, supplier: input.supplier },
         {
           $setOnInsert: {
+            repairEnabled:true,statusSales:input.statusSales===true && values.dispatchConfirmed===true,
             autoOffers: true, offerCollection:true, minBadge:1,
             priceMode: "smart99",
             ...values,
@@ -254,7 +257,7 @@ function router() {
     "/:id",
     handle(async (req) => {
       const s = await sourceFor(req.params.id);
-      const [jobs, events, total, counts, failures] = await Promise.all([
+      const [jobs, events, total, counts, failures, review] = await Promise.all([
         Job.find({ connection: s._id })
           .select(jobSelect)
           .sort({ _id: -1 })
@@ -274,7 +277,7 @@ function router() {
               localField: "product",
               foreignField: "_id",
               as: "p",
-              pipeline: [{ $project: { stock: 1, isActive: 1 } }],
+              pipeline: [{ $project: { stock: 1, stockStatus:1, isActive: 1,availabilityOptions:1 } }],
             },
           },
           { $unwind: "$p" },
@@ -286,7 +289,7 @@ function router() {
                 $sum: {
                   $cond: [
                     {
-                      $and: ["$p.isActive", { $isNumber: "$unitProfitPaise" }],
+                      $and: ["$p.isActive", { $eq:[{$size:{$ifNull:["$p.availabilityOptions",[]]}},0]}, { $isNumber: "$unitProfitPaise" }],
                     },
                     1,
                     0,
@@ -297,7 +300,7 @@ function router() {
                 $sum: {
                   $cond: [
                     {
-                      $and: ["$p.isActive", { $isNumber: "$unitProfitPaise" }],
+                      $and: ["$p.isActive", { $eq:[{$size:{$ifNull:["$p.availabilityOptions",[]]}},0]}, { $isNumber: "$unitProfitPaise" }],
                     },
                     { $multiply: ["$unitProfitPaise", "$p.stock"] },
                     0,
@@ -305,18 +308,19 @@ function router() {
                 },
               },
               outOfStock: {
-                $sum: { $cond: [{ $lte: ["$p.stock", 0] }, 1, 0] },
+                $sum: { $cond: [{ $eq: ["$p.stockStatus", "out-of-stock"] }, 1, 0] },
               },
             },
           },
         ]),
         Failure.countDocuments({ connection: s._id, open: true }),
+        Listing.countDocuments({connection:s._id,problem:{$gt:""}}),
       ]);
       return {
         source: { ...publicConfig(s), logoCandidate: s.logoCandidate },
         jobs,
         events,
-        total,
+        total, review,
         failures,
         counts: counts[0] || { active: 0, outOfStock: 0 },
       };

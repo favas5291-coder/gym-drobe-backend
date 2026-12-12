@@ -71,6 +71,7 @@ const PRODUCT_FIELDS = [
   "sizes",
   "colors",
   "variants",
+  "availabilityOptions",
   "variantPrices.size",
   "variantPrices.color",
   "variantPrices.customerUnitAmount",

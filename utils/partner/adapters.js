@@ -158,6 +158,7 @@ function shopify(p, source) {
     description: p.body_html,
     brand: p.vendor,
     category: p.product_type,
+    tags: p.tags,
     inventoryUrl: "/products/" + encodeURIComponent(p.handle) + ".json",
     fulfillmentReady: source.dispatchConfirmed === true,
     url: new URL("/products/" + encodeURIComponent(p.handle), source.origin)
@@ -167,7 +168,17 @@ function shopify(p, source) {
     variants: p.variants?.map((v) => ({
       id: v.id,
       sku: v.sku,
-      size: option(v, /^size$/),
+      size: source.repairEnabled
+        ? names
+            .flatMap((n, i) =>
+              /^colou?r$/.test(n) ||
+              (n === "title" && v["option" + (i + 1)] === "Default Title")
+                ? []
+                : [v["option" + (i + 1)]],
+            )
+            .filter(Boolean)
+            .join(" / ")
+        : option(v, /^size$/),
       color: option(v, /^colou?r$/),
       sourcePrice: v.price,
       regularPrice: v.regular_price ?? v.compare_at_price,
@@ -304,6 +315,46 @@ async function liveProduct(source, listing, reader = read) {
   if (source.platform === "magento") return magento(data, source);
   if (source.platform === "shopify" && !source.inventoryTemplate) {
     const product = shopify(data.product || data, source);
+    // Shopify's product JSON carries currency, while Ajax carries availability in the storefront market.
+    if (
+      source.repairEnabled &&
+      source.statusSales &&
+      product.variants?.some((v) => v.stock == null)
+    ) {
+      const path = listing.source.inventoryUrl.replace(/\.json$/, ".js");
+      const ajax = JSON.parse(
+        (
+          await reader(source, path, [
+            ...JSON_TYPES,
+            "text/javascript",
+            "application/javascript",
+          ])
+        ).buffer.toString(),
+      );
+      if (ajax.id !== product.id || ajax.requires_selling_plan)
+        throw Error("Cannot verify this product.");
+      const byId = new Map(ajax.variants.map((v) => [v.id, v]));
+      if (byId.size !== ajax.variants.length)
+        throw Error("Conflicting variant identities.");
+      for (const [i, v] of product.variants.entries()) {
+        const live = byId.get(v.id),
+          original = (data.product || data).variants[i];
+        if (
+          !live ||
+          original.price_currency !== "INR" ||
+          source.currency !== "INR" ||
+          live.price !==
+            require("./pricing").hundredths(v.sourcePrice, "price", 1e10) ||
+          live.requires_selling_plan ||
+          live.quantity_rule?.min > 1 ||
+          live.quantity_rule?.increment > 1 ||
+          live.quantity_rule?.max === 0 ||
+          typeof live.available !== "boolean"
+        )
+          throw Error("Cannot verify this offer.");
+        v.availability = live.available;
+      }
+    }
     product.fulfillmentReady = source.dispatchConfirmed === true;
     return product;
   }

@@ -41,7 +41,7 @@ function cardPage(query) {
 // The direct product endpoint supplies the rest of its gallery and record.
 const projection = {
   _id: 1, name: 1, slug: 1, category: 1, subcategory: 1, brand: 1, gender: 1,
-  price: 1, discount: 1, badge: 1, sizes: 1, colors: 1, variants: 1, stock: 1, stockStatus: 1,
+  price: 1, discount: 1, badge: 1, sizes: 1, colors: 1, variants: 1, availabilityOptions: 1, stock: 1, stockStatus: 1,
   image: 1, isFeatured: 1, isBestSeller: 1, isTrending: 1, createdAt: 1, publishedAt: 1,
   "delivery.available": 1, isNew: { $ifNull: ["$isNewArrival", { $ifNull: ["$isNew", false] }] },
   images: { $slice: [{ $ifNull: ["$images", []] }, 2] },
@@ -57,7 +57,7 @@ const projection = {
 function catalogueCardPipeline({ match, cursor, limit }) {
   // Product validation and all stock mutations maintain stock as the sum of
   // variant quantities. Match the grid's in-stock first, then featured sort.
-  const available = { $and: [{ $gt: ["$stock", 0] }, { $ne: ["$stockStatus", "out-of-stock"] }] };
+  const available = { $and: [{ $or: [{ $gt: ["$stock", 0] }, { $in: [1, { $ifNull: ["$availabilityOptions.remaining", []] }] }] }, { $ne: ["$stockStatus", "out-of-stock"] }] };
   const stages = [
     { $set: { cardRank: { $add: [{ $cond: [available, 2, 0] }, { $cond: ["$isFeatured", 1, 0] }] } } },
   ];
