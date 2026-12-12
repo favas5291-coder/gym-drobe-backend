@@ -197,10 +197,42 @@ async function applyItem(raw, source, job, session) {
     if (product) throw error;
     row.source = raw;
     row.problem = plain(error.message, 200);
-    if (/quantity unknown/.test(row.problem)) {
-      const inv = require("./inventory").availabilityOnly(raw);
+    if (
+      source.syncStock &&
+      (raw.variants || [raw])?.some?.(
+        (v) => typeof v?.availability === "boolean",
+      )
+    ) {
+      const inv = require("./inventory").availabilityOnly(raw, row.inventory);
       if (inv) {
-        row.inventory = inv;
+        const { changes, restock, ...availability } = inv;
+        const full = inv.state === "out" && row.inventory?.state !== "out";
+        if (full || changes.length) {
+          await record(session, {
+            connection: source._id,
+            job: job._id,
+            listing: row._id,
+            type: full ? "sold-out" : restock ? "restocked" : "variant-out",
+            message:
+              plain(raw.name) +
+              " · " +
+              (full
+                ? "All variants sold out"
+                : changes
+                    .slice(0, 12)
+                    .map((o) =>
+                      [
+                        o.color,
+                        o.size,
+                        o.count === 0 ? "sold out" : "available",
+                      ]
+                        .filter(Boolean)
+                        .join(" "),
+                    )
+                    .join(", ")),
+          });
+        }
+        row.inventory = availability;
         row.lastVerified = new Date();
       }
     }
@@ -750,6 +782,38 @@ async function processJob(job, reader) {
       { session },
     );
   });
+  if (source.syncStock && current.mode !== "retry") {
+    try {
+      const c = await Connection.findById(source._id)
+        .select("lastStockSync nextRun interval")
+        .lean();
+      const totals = await Listing.aggregate([
+        { $match: { connection: source._id, discontinued: { $ne: true } } },
+        {
+          $group: {
+            _id: { $ifNull: ["$inventory.state", "unknown"] },
+            products: { $sum: 1 },
+            soldVariants: { $sum: "$inventory.sold" },
+          },
+        },
+      ]);
+      console.info(
+        "Inventory check finished",
+        JSON.stringify({
+          partial,
+          failed: current.failed,
+          review: current.review,
+          discovered: current.discovered,
+          last: c.lastStockSync,
+          next: c.nextRun,
+          interval: c.interval,
+          totals,
+        }),
+      );
+    } catch {
+      console.warn("Inventory check metrics unavailable.");
+    }
+  }
 }
 async function tick(reader) {
   const now = new Date();
