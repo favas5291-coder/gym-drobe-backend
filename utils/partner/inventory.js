@@ -87,10 +87,15 @@ function snapshot(fields, previous = {}, now = new Date()) {
 }
 
 // Catalogue-only offers can confirm "sold out" without ever supplying a count.
-function availabilityOnly(raw) {
+function availabilityOnly(raw, previous = {}, now = new Date()) {
   const offers = Array.isArray(raw.variants) ? raw.variants : [raw];
   if (!offers.length || offers.length > 2500) return;
   const options = offers.map((v) => ({
+    id: String(v?.id ?? v?.sku ?? JSON.stringify([v?.size, v?.color])).slice(
+      0,
+      250,
+    ),
+    available: v?.availability === true,
     size: String(v?.size || "").slice(0, 50),
     color: String(v?.color || "").slice(0, 80),
     count:
@@ -102,7 +107,35 @@ function availabilityOnly(raw) {
         : null,
   }));
   const sold = options.filter((o) => o.count === 0).length;
-  return { state: sold === options.length ? "out" : "unknown", options, sold };
+  const known = options.every((o) => o.count === 0 || o.available);
+  const state = !known
+    ? "unknown"
+    : sold === options.length
+      ? "out"
+      : sold
+        ? "partial"
+        : "in";
+  const prior = new Map((previous.options || []).map((v) => [v.id, v]));
+  const changes = options.filter((o) => {
+    const before = prior.get(o.id);
+    return (
+      before &&
+      ((before.count === 0 && o.available && o.count !== 0) ||
+        (before.available && before.count !== 0 && o.count === 0))
+    );
+  });
+  const restock = changes.some((o) => o.count !== 0);
+  return {
+    state,
+    options,
+    sold,
+    changes,
+    restock,
+    quantityUnknown: true,
+    previous: state !== previous.state ? previous.state : previous.previous,
+    soldAt: state === "out" && previous.state !== "out" ? now : previous.soldAt,
+    restockedAt: restock ? now : previous.restockedAt,
+  };
 }
 async function summary(now = Date.now()) {
   const since = new Date(now - day);
