@@ -78,6 +78,11 @@ async function verifyPartnerItems(items, products, reader = read) {
           : live.sizes.length
             ? live.variants[size]
             : live.stock;
+        if (
+          item.brandListPaise &&
+          item.brandListPaise !== offer?.comparison?.reference
+        )
+          throw unavailable();
         if (offer && quantity === 0) throw unavailable(true);
         if (
           !offer ||

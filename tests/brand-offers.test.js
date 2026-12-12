@@ -96,3 +96,21 @@ test("order snapshots use selected variant and expire independently", () => {
   assert.deepEqual(snapshot(fields, "S", "", 1000), {});
   assert.deepEqual(snapshot(fields, "M", "", 999), {});
 });
+test("product reminder only quotes the chosen current variant", () => {
+  const { fields } = normalized(
+    {
+      ...row,
+      variants: [
+        { size: "S", sourcePrice: 1699, regularPrice: 2199, stock: 1 },
+      ],
+    },
+    rule,
+  );
+  const { reminder } = require("../utils/partner/offers");
+  fields.offerUntil = Date.now() + 60000;
+  assert.equal(
+    reminder(fields, { size: "S", colour: "" }),
+    "₹1,799 · Brand list price ₹2,199 · Save ₹400",
+  );
+  assert.equal(reminder(fields, { size: "L", colour: "" }), "");
+});

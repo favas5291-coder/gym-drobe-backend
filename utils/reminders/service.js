@@ -377,7 +377,13 @@ async function eligible(items, s, allowUnselected = false) {
     return sizes.some((size) =>
       colours.some((colour) => getVariantStock(p, size, colour) >= x.quantity),
     )
-      ? [{ ...line(x), name: p.name }]
+      ? [
+          {
+            ...line(x),
+            name: p.name,
+            priceNote: require("../partner/offers").reminder(p, x),
+          },
+        ]
       : [];
   });
 }
@@ -390,7 +396,7 @@ async function link(r, kind, items, now, s) {
         owner: r._id,
         contactKey: r.contactKey,
         kind,
-        items,
+        items: items.map(line),
         expires: expiry(now, kind === "stop" ? 30 : 1),
       },
     ],
@@ -541,6 +547,7 @@ async function dispatch(now = new Date(), p = provider) {
           id: rec._id,
           kind,
           name: items[0].name,
+          priceNote: kind === "product" ? items[0].priceNote : "",
           url,
           unsubscribe:
             r.channel === "email"

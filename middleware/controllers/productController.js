@@ -777,6 +777,7 @@ function normalizePayload(body) {
       if(result.discount)throw Error("Enter the current discounted source price without an extra discount.");
       const raw={sourcePrice:body.sourceSellingPrice,regularPrice:body.sourceRegularPrice,mrp:body.sourceMrp,saleEnd:body.sourceSaleEnd};
       result.listComparison=require("../../utils/partner/offers").comparison(raw,raw,{autoOffers:true},q.sellingPaise);
+      result.offerStarted=result.listComparison?Date.now():null;
       result.offerUntil=result.listComparison?Date.now()+86400000:0;
       result.price=q.sellingPaise/100;
       result.discount=0;

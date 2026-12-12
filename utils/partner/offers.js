@@ -71,3 +71,27 @@ function structuredList(offer) {
   return prices.length === 1 ? prices[0].price : undefined;
 }
 module.exports = { comparison, snapshot, active, structuredList };
+
+// Only include comparison copy for an unambiguous, current selection.
+module.exports.reminder = function (product, selection) {
+  const { brandListPaise } = snapshot(
+    product,
+    selection.size,
+    selection.colour,
+  );
+  if (!brandListPaise) return "";
+  const row = product.variantPrices?.find(
+    (v) =>
+      (v.size || "") === selection.size && (v.color || "") === selection.colour,
+  );
+  const paid = row?.customerUnitAmount ?? Math.round(product.price * 100);
+  const amount = (p) =>
+    "₹" + (p / 100).toLocaleString("en-IN", { maximumFractionDigits: 2 });
+  return (
+    amount(paid) +
+    " · Brand list price " +
+    amount(brandListPaise) +
+    " · Save " +
+    amount(brandListPaise - paid)
+  );
+};

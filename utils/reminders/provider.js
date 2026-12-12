@@ -104,7 +104,17 @@ async function status(channel) {
     };
   }
 }
-async function send({ channel, to, kind, code, name, url, unsubscribe, id }) {
+async function send({
+  channel,
+  to,
+  kind,
+  code,
+  name,
+  priceNote,
+  url,
+  unsubscribe,
+  id,
+}) {
   if (channel === "email") {
     const text =
       kind === "verification"
@@ -116,6 +126,7 @@ async function send({ channel, to, kind, code, name, url, unsubscribe, id }) {
               url
             : "Still interested in " +
               name +
+              (priceNote ? " (" + priceNote + ")" : "") +
               "? Check the available sizes and colours: " +
               url) +
           "\n\nGymDrobe\nStop shopping reminders: " +
@@ -133,7 +144,16 @@ async function send({ channel, to, kind, code, name, url, unsubscribe, id }) {
     ).id;
   }
   const values =
-    kind === "verification" ? [code] : kind === "cart" ? [url] : [name, url];
+    kind === "verification"
+      ? [code]
+      : kind === "cart"
+        ? [url]
+        : [
+            priceNote && env.REMINDER_WA_PRICE_IN_PRODUCT === "approved"
+              ? name + " (" + priceNote + ")"
+              : name,
+            url,
+          ];
   const components = [
     {
       type: "body",

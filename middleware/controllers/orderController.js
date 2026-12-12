@@ -387,7 +387,7 @@ function safeOrder(order) {
       name: item.name,
       brand: item.brand,
       image: item.image,
-      originalPrice: item.originalPrice,
+      brandListPaise: item.brandListPaise, originalPrice: item.originalPrice,
       price: item.price,
       discount: item.discount,
       quantity: item.quantity,
