@@ -334,3 +334,12 @@ test("media domain approval applies to galleries, colour images and video", () =
       /Approve the partner media host/,
     );
 });
+
+test("supplier cost markup uses contract prices and preserves retail and overrides", () => {
+  const source = { ...base, pricingBasis: "supplierCost" };
+  const raw = { ...bag, supplierCost: 500 };
+  assert.equal(normalized(raw, source).fields.price, 550);
+  assert.equal(normalized(raw, source, { price: 599 }).fields.price, 599);
+  assert.equal(raw.variants[0].sourcePrice, "999");
+  assert.throws(() => normalized(bag, source), /supplier cost/);
+});

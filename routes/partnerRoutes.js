@@ -67,6 +67,9 @@ const publicConfig = (s) => ({
   dispatchConfirmed: s.dispatchConfirmed,
   categoryMap: s.categoryMap,
   defaultCategory: s.defaultCategory,
+  pricingBasis: s.pricingBasis,
+  lastStockSync: s.lastStockSync,
+  lastPriceSync: s.lastPriceSync,
   markup: s.markup,
   interval: s.interval,
   rounding: s.rounding,
@@ -97,6 +100,11 @@ function settings(body) {
         throw bad("Choose a valid " + k + " setting.");
       out[k] = body[k];
     }
+  }
+  if (body.pricingBasis !== undefined) {
+    if (!["retail", "supplierCost"].includes(body.pricingBasis))
+      throw bad("Choose a supported markup basis.");
+    out.pricingBasis = body.pricingBasis;
   }
   if (body.markup !== undefined) {
     try {
@@ -173,7 +181,13 @@ function router() {
         origin = new URL(secureUrl(input.website)).origin;
       if (!input.supplier) {
         const choices = await Connection.find({ origin }).limit(2);
-        if (choices.length !== 1) return { setupRequired: true };
+        if (choices.length !== 1)
+          return {
+            setupRequired: true,
+            message: choices.length
+              ? "Several suppliers serve this website. Choose the authorized supplier."
+              : "This website has no saved supplier. Choose one and confirm the pricing settings below.",
+          };
         const source = choices[0];
         if (source.paused)
           throw bad("Resume this connection before importing.");
