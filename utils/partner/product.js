@@ -95,9 +95,16 @@ function normalized(raw, source, overrides = {}) {
       throw Error("Ambiguous size and colour. Supply distinct offers.");
     keys.add(identity);
     const count = stock(v);
+    const { active, comparison } = require("./offers");
+    if (!active(raw, v))
+      throw Error(
+        "Promotion outside its validity window. Refresh the selling price.",
+      );
     const amount = offerQuote(raw, v, source, overrides);
     pricingDetails.push({ size, color, ...amount });
+    const deal = comparison(raw, v, source, amount.sellingPaise);
     variantPrices.push({
+      ...(deal ? { comparison: deal } : {}),
       size,
       color,
       customerUnitAmount: amount.sellingPaise,

@@ -67,6 +67,7 @@ function suggestions(html, base) {
   const images=[];
   for(const item of [].concat(product.image||[])){try{const url=new URL(typeof item==="string"?item:item.url||item.contentUrl,base);if(["https:","http:"].includes(url.protocol)&&!url.username&&!url.password)images.push(url.href);}catch{}}
   const str=x=>typeof x==="string"?x.trim().slice(0,200):"";
-  return {name:str(product.name),category:str(product.category),images:[...new Set(images)].slice(0,12),currency:currencies.length===1?currencies[0]:"",low:values.length?Math.min(...values):null,high:values.length?Math.max(...values):null};
+  const ref=offers.length===1?require("./partner/offers").structuredList(offers[0]):null;
+  return {...(ref&&require("./partner/offers").active(offers[0],{saleEnd:offers[0].priceValidUntil??offers[0].validThrough,saleStart:offers[0].validFrom})?{regularPrice:ref,saleEnd:offers[0].priceValidUntil??offers[0].validThrough}:{}), name:str(product.name),category:str(product.category),images:[...new Set(images)].slice(0,12),currency:currencies.length===1?currencies[0]:"",low:values.length?Math.min(...values):null,high:values.length?Math.max(...values):null};
 }
 module.exports={readPublic,publicAddress,suggestions};

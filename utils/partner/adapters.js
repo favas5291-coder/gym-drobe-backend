@@ -43,6 +43,17 @@ function xmlTree(text) {
 }
 function typedFeedFields(row) {
   const value = { ...row };
+  if (
+    row.regular_price ||
+    row.compare_at_price ||
+    (row.sale_price && row.price)
+  )
+    value.regularPrice ??=
+      row.regular_price || row.compare_at_price || row.price;
+  if (row.sale_price || row.price)
+    value.sourcePrice ??= row.sale_price || row.price;
+  if (row.sale_price_effective_date)
+    [value.saleStart, value.saleEnd] = row.sale_price_effective_date.split("/");
   for (const key of ["fulfillmentReady", "discontinued", "availability"]) {
     if (row[key] === "true" || row[key] === "false")
       value[key] = row[key] === "true";
@@ -120,7 +131,7 @@ function decodeRows(buffer, type) {
         name: obj.title || obj.name,
         url: obj.link || obj.url,
         sourcePrice: price?.[1] ?? obj.sourcePrice,
-        regularPrice: obj.price,
+        regularPrice: obj.regularPrice || obj.price?.replace(/\s+INR$/, ""),
         currency: price?.[2] || obj.currency,
         images: n.children
           .filter((c) =>
@@ -181,6 +192,12 @@ function woo(p, source) {
     images: p.images?.map((i) => i.src),
     sourcePrice: p.price,
     regularPrice: p.regular_price,
+    ...(p.on_sale
+      ? {
+          saleStart: p.date_on_sale_from_gmt && p.date_on_sale_from_gmt + "Z",
+          saleEnd: p.date_on_sale_to_gmt && p.date_on_sale_to_gmt + "Z",
+        }
+      : {}),
     currency: source.currency,
     sku: p.sku,
     stock: p.stock_quantity,
@@ -203,7 +220,8 @@ function magento(p, source) {
     category: attrs.category,
     brand: attrs.brand,
     currency: source.currency,
-    sourcePrice: p.price,
+    sourcePrice: p.final_price ?? p.price,
+    regularPrice: p.regular_price ?? p.price,
     stock: p.extension_attributes?.stock_item?.qty,
     availability:
       p.status === 2 ||
@@ -255,6 +273,13 @@ async function wooDetails(p, source, reader) {
         color: pick(/^colou?r$/i),
         sourcePrice: v.price,
         regularPrice: v.regular_price ?? v.compare_at_price,
+        ...(v.on_sale
+          ? {
+              saleStart:
+                v.date_on_sale_from_gmt && v.date_on_sale_from_gmt + "Z",
+              saleEnd: v.date_on_sale_to_gmt && v.date_on_sale_to_gmt + "Z",
+            }
+          : {}),
         stock: v.stock_quantity,
         availability:
           v.status && v.status !== "publish"
@@ -342,6 +367,9 @@ function structured(html, url) {
           .concat(p.image || [])
           .map((i) => (typeof i === "string" ? i : i.url)),
         sourcePrice: offer?.price,
+        regularPrice: require("./offers").structuredList(offer),
+        saleStart: offer?.validFrom,
+        saleEnd: offer?.priceValidUntil ?? offer?.validThrough,
         currency: offer?.priceCurrency,
         stock: offer?.inventoryLevel?.value,
         availability: /(?:^|\/)OutOfStock$/i.test(offer?.availability)

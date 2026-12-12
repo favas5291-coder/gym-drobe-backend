@@ -1046,6 +1046,7 @@ async function snapshot(body) {
             color,
           ),
 
+        ...require("../../utils/partner/offers").snapshot(product,size,color),
         originalPrice:
           getOriginalPrice(
             product,

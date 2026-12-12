@@ -292,6 +292,14 @@ async function applyItem(raw, source, job, session) {
     product.set(key, value);
     managed[key] = true;
   }
+  // Keep freshness separate from monetary fields and their change history.
+  if (source.autoOffers || product.offerUntil != null) {
+    const until =
+      source.autoOffers && (first || updatePrice) && !source.paused
+        ? Date.now() + Math.max(15, (source.interval || 1440) * 2) * 60000
+        : 0;
+    product.offerUntil = until;
+  }
   product.meeshoProductLink = canonical;
   if (raw.inventoryUrl) secureUrl(raw.inventoryUrl, source.origin);
   const mrpVerified =
@@ -528,7 +536,9 @@ async function processJob(job, reader) {
       source,
       job.cursor,
       reader,
-      job.mode === "sync" && !job.page ? source.feedEtag : null,
+      job.mode === "sync" && !job.page && !source.autoOffers
+        ? source.feedEtag
+        : null,
     );
     if (
       !job.page &&

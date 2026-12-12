@@ -49,6 +49,7 @@ const projection = {
     input: { $ifNull: ["$colorImages", []] }, as: "group",
     in: { color: "$$group.color", images: { $slice: [{ $ifNull: ["$$group.images", []] }, 2] } },
   } },
+  offerUntil:1, listComparison:1, "variantPrices.comparison":1,
   "variantPrices.size": 1, "variantPrices.color": 1, "variantPrices.customerUnitAmount": 1,
   "variantPrices.mrpUnitAmount": 1, "variantPrices.taxInclusive": 1, cardRank: 1,
 };

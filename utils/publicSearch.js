@@ -43,7 +43,7 @@ async function suggestions(term) {
   return {
     matches: answers.matches.map(({product, price, available, color, size}) => ({
       price, available, color, size,
-      product: { id: product.id, name: product.name, gender: product.gender, image: product.image,
+      product: { offerUntil:product.offerUntil, listComparison:product.listComparison, variantPrices:product.variantPrices?.filter(v=>(v.color||null)===(color||null)&&(v.size||null)===(size||null)), id: product.id, name: product.name, gender: product.gender, image: product.image,
         images: product.images, colorImages: product.colorImages, colors: product.colors },
     })),
     categories: result.categories, brands: result.brands, correctedQuery: result.correctedQuery,

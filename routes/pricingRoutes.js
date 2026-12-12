@@ -5,6 +5,9 @@ const { Connection, Listing, Job, Audit } = require("../models/PartnerImport");
 const { offerQuote, quote, hundredths } = require("../utils/partner/pricing");
 const { enqueue } = require("../utils/partner/worker");
 const rules = (c) => ({
+  autoOffers: c.autoOffers === true,
+  offerCollection: c.offerCollection !== false,
+  minBadge: c.minBadge ?? 1,
   priceMode: c.priceMode || "percentage",
   fixedAmount: c.fixedAmount ?? 99,
   pricingBasis: c.pricingBasis || "retail",
@@ -14,6 +17,12 @@ const rules = (c) => ({
 });
 function policy(input, bad) {
   const rule = rules(input);
+  if (
+    !Number.isInteger(rule.minBadge) ||
+    rule.minBadge < 0 ||
+    rule.minBadge > 100
+  )
+    throw bad("Choose a badge threshold from 0 to 100.");
   if (
     !["retail", "supplierCost"].includes(rule.pricingBasis) ||
     typeof input.syncPrice !== "boolean"
@@ -85,7 +94,20 @@ function previewListing(row, c, target) {
         issues.add("No positive estimated net profit");
       if (current > 0 && Math.abs(proposed - current) / current >= 0.25)
         issues.add("Price change of 25% or more");
-      return { ...info, ...q, proposed };
+      const comparison = require("../utils/partner/offers").comparison(
+        raw,
+        v,
+        target,
+        proposed,
+      );
+      return {
+        ...info,
+        ...q,
+        proposed,
+        comparison,
+        regularPrice:
+          v?.regularPrice ?? (v?.sourcePrice == null ? raw.regularPrice : null),
+      };
     } catch (e) {
       issues.add(e.message);
       return info;
@@ -112,7 +134,26 @@ async function preview(input, bad) {
   const digest = createHash("sha256");
   const targets = new Map();
   for (const c of sources) {
-    const target = input.action === "restore" ? c.previousPricing : proposed;
+    const target =
+      input.action === "restore"
+        ? c.previousPricing
+        : input.action === "offers"
+          ? {
+              ...rules(c),
+              autoOffers: proposed.autoOffers,
+              offerCollection: proposed.offerCollection,
+              minBadge: proposed.minBadge,
+            }
+          : {
+              ...proposed,
+              ...(input.rule.autoOffers === undefined
+                ? {
+                    autoOffers: c.autoOffers === true,
+                    offerCollection: c.offerCollection !== false,
+                    minBadge: c.minBadge ?? 1,
+                  }
+                : {}),
+            };
     if (!target)
       throw bad("No previous rule for this selection. Choose a single brand.");
     targets.set(String(c._id), { c, target });
@@ -127,6 +168,9 @@ async function preview(input, bad) {
     );
   }
   const totals = {
+    comparisons: 0,
+    badges: 0,
+    missingReference: 0,
     products: 0,
     automatic: 0,
     manual: 0,
@@ -151,7 +195,7 @@ async function preview(input, bad) {
   })
     .sort({ _id: 1 })
     .select(
-      "connection product source.name source.variants source.currency source.mrp source.supplierCost source.sourcePrice externalId problem verificationError discontinued overrides applied.fields.price applied.fields.discount applied.fields.variantPrices",
+      "connection product source.name source.regularPrice source.saleStart source.saleEnd source.variants source.currency source.mrp source.supplierCost source.sourcePrice externalId problem verificationError discontinued overrides applied.fields.price applied.fields.discount applied.fields.variantPrices",
     )
     .populate("product", "price discount variantPrices")
     .lean()
@@ -162,6 +206,11 @@ async function preview(input, bad) {
     digest.update(JSON.stringify(row));
     rows.push(row);
     totals.products++;
+    if (!row.options.some((o) => o.regularPrice)) totals.missingReference++;
+    if (!row.issues.length && !row.override && target.syncPrice) {
+      if (row.options.some((o) => o.comparison)) totals.comparisons++;
+      if (row.options.some((o) => o.comparison?.badge)) totals.badges++;
+    }
     if (row.override) totals.protected++;
     if (row.override || row.mode === "manual") totals.manual++;
     else {

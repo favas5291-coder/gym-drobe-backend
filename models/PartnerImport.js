@@ -15,6 +15,7 @@ const connection = new Schema(
     brand: String,
     currency: String,
     // Missing mode identifies an existing percentage connection.
+    autoOffers: Boolean, offerCollection: Boolean, minBadge: {type:Number,min:0,max:100},
     priceMode: {
       type: String,
       enum: ["smart99", "exact99", "fixed", "percentage", "manual"],

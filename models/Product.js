@@ -654,7 +654,9 @@ const productSchema = new mongoose.Schema(
     marketplaceListing: { type: mongoose.Schema.Types.ObjectId, ref: "MarketplaceListing", select: false },
     marketplaceCommercial: { type: mongoose.Schema.Types.Mixed, select: false },
     // This is the customer-safe projection; supplier prices/terms never appear here.
-    variantPrices: { type: [new mongoose.Schema({ size: String, color: String, customerUnitAmount: { type: Number, min: 1, validate: Number.isSafeInteger }, mrpUnitAmount: { type: Number, default: null }, taxInclusive: { type: Boolean, enum: [true] } }, { _id: false, strict: "throw" })], default: undefined },
+    offerUntil: Number,
+    listComparison: mongoose.Schema.Types.Mixed,
+    variantPrices: { type: [new mongoose.Schema({ size: String, color: String, comparison: mongoose.Schema.Types.Mixed, customerUnitAmount: { type: Number, min: 1, validate: Number.isSafeInteger }, mrpUnitAmount: { type: Number, default: null }, taxInclusive: { type: Boolean, enum: [true] } }, { _id: false, strict: "throw" })], default: undefined },
 
     // Keep the legacy field name for existing records.
     // This supports generic brand/supplier product links.
