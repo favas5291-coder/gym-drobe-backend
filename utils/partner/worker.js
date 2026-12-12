@@ -15,7 +15,14 @@ const adapters = require("./adapters");
 const { normalized, plain } = require("./product");
 const { secureUrl } = require("./access");
 const { nextRun, snapshot } = require("./inventory");
-const STOCK = ["stock", "variants", "sizes", "colors", "variantSkus"];
+const STOCK = [
+  "availabilityOptions",
+  "stock",
+  "variants",
+  "sizes",
+  "colors",
+  "variantSkus",
+];
 const PRICE = ["price", "discount", "variantPrices"];
 const same = (a, b) =>
   isDeepStrictEqual(
@@ -273,6 +280,14 @@ async function applyItem(raw, source, job, session) {
   });
   if (!first && source.syncStock)
     reconcileStock(fields, row.applied?.sourceStock, product);
+  // Repeated positive snapshots cannot release a locally committed unit.
+  for (const v of fields.availabilityOptions || []) {
+    const prior = product.availabilityOptions?.find(
+      (o) => o.color === v.color && o.size === v.size,
+    );
+    if (prior?.available && prior.remaining === 0 && row.applied?.statusSales)
+      v.remaining = 0;
+  }
   const managed = {};
   for (const [key, value] of Object.entries(fields)) {
     if (
@@ -309,7 +324,10 @@ async function applyItem(raw, source, job, session) {
   const mrpVerified =
     !source.mrpRequired ||
     fields.variantPrices.every((v) => v.mrpUnitAmount != null);
+  const statusBlocked =
+    fields.availabilityOptions?.length && !source.statusSales;
   const eligible = Boolean(
+    !statusBlocked &&
     mrpVerified &&
     raw.inventoryUrl &&
     raw.fulfillmentReady === true &&
@@ -323,13 +341,17 @@ async function applyItem(raw, source, job, session) {
     .session(session)
     .lean();
   let reason = "";
-  if (!mrpVerified) reason = "A verified MRP is missing.";
+  if (statusBlocked)
+    reason = "Confirm single-unit fulfilment or connect a quantity feed.";
+  else if (!mrpVerified) reason = "A verified MRP is missing.";
   else if (!raw.inventoryUrl)
     reason = "Connect an authoritative inventory feed.";
   else if (!raw.fulfillmentReady)
     reason = "Supplier dispatch readiness is unconfirmed.";
   else if (!eligible)
     reason = "Verify the supplier and enable direct dispatch.";
+  else if (supplier?.marketplaceAccount && fields.availabilityOptions?.length)
+    reason = "Connect supplier quantities for marketplace settlement.";
   else if (supplier?.marketplaceAccount) {
     if (!raw.commercialDetails)
       reason =
@@ -374,7 +396,16 @@ async function applyItem(raw, source, job, session) {
   if (first || source.syncStock) {
     row.lastVerified = new Date();
     row.verificationError = "";
-    const { inventory, changes, restocked } = snapshot(after, row.inventory);
+    const status =
+      fields.availabilityOptions?.length === fields.variantPrices.length &&
+      require("./inventory").availabilityOnly(raw, row.inventory);
+    const { inventory, changes, restocked } = status
+      ? {
+          inventory: { ...status, changes: undefined, restock: undefined },
+          changes: status.changes,
+          restocked: status.restock,
+        }
+      : snapshot(after, row.inventory);
     const priorState = row.inventory?.state;
     row.inventory = inventory;
     const event = async (type, detail) =>
@@ -391,7 +422,15 @@ async function applyItem(raw, source, job, session) {
       const detail = changes
         .slice(0, 12)
         .map((v) =>
-          [v.color, v.size, v.before + " → " + v.count]
+          [
+            v.color,
+            v.size,
+            status
+              ? v.available
+                ? "available"
+                : "sold out"
+              : v.before + " → " + v.count,
+          ]
             .filter(Boolean)
             .join(" "),
         )
@@ -406,6 +445,7 @@ async function applyItem(raw, source, job, session) {
   for (const key of Object.keys(managed)) tracked[key] = after[key];
   row.applied = {
     fields: tracked,
+    statusSales: source.statusSales,
     sourceStock:
       source.syncStock || first ? upstreamStock : row.applied?.sourceStock,
     everPublished: Boolean(product.isActive || row.applied?.everPublished),

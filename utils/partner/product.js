@@ -47,6 +47,8 @@ function mediaUrl(value, source) {
 function normalized(raw, source, overrides = {}) {
   if (!raw || raw.unsupported)
     throw Error("A complete variant and current-price feed is required.");
+  const { prepare, statusOnly } = require("./repair");
+  raw = prepare(raw, source);
   const name = plain(raw.name),
     brand = plain(raw.brand || source.brand, 100),
     category = plain(
@@ -74,6 +76,7 @@ function normalized(raw, source, overrides = {}) {
   const sizes = new Set(),
     colors = new Set(),
     keys = new Set(),
+    allowances = [],
     pricingDetails = [],
     variantPrices = [],
     variantSkus = [],
@@ -94,7 +97,17 @@ function normalized(raw, source, overrides = {}) {
     if (keys.has(identity))
       throw Error("Ambiguous size and colour. Supply distinct offers.");
     keys.add(identity);
-    const count = stock(v);
+    const status = statusOnly(v, source);
+    // Zero in the numeric ledger means no counted inventory. Permission to order
+    // one is a separate, locally consumable allowance, never a supplier quantity.
+    const count = status ? 0 : stock(v);
+    if (status)
+      allowances.push({
+        size,
+        color,
+        available: v.availability,
+        remaining: v.availability && source.statusSales === true ? 1 : 0,
+      });
     const { active, comparison } = require("./offers");
     if (!active(raw, v))
       throw Error(
@@ -123,6 +136,10 @@ function normalized(raw, source, overrides = {}) {
     if (v.sku && (size || color))
       variantSkus.push({ size, color, sku: plain(v.sku, 100).toUpperCase() });
   }
+  if (allowances.length && allowances.length !== offers.length)
+    throw Error(
+      "Mixed stock formats. Supply consistent variant quantities or availability.",
+    );
   if (
     variantPrices.some(
       (v) =>
@@ -133,6 +150,9 @@ function normalized(raw, source, overrides = {}) {
     throw Error("Incomplete variant options.");
   const fields = {
     name,
+    ...(source.repairEnabled
+      ? { gender: plain(raw.gender, 50), availabilityOptions: allowances }
+      : {}),
     brand,
     category,
     subcategory: plain(raw.subcategory, 100),

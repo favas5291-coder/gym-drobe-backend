@@ -351,7 +351,7 @@ function stockSlot(state, selection) {
 
 function getTotalStock(product) {
   try {
-    return inventory(product).total;
+    return inventory(product).total + (product.availabilityOptions?.filter(v=>v.available && v.remaining===1).length || 0);
   } catch {
     return 0;
   }
@@ -369,6 +369,8 @@ function getVariantStock(
       selectedColor,
     );
 
+    const allowance = allowanceFor(product,selection);
+    if(allowance) return allowance.available && allowance.remaining===1 ? 1 : 0;
     return stockSlot(
       inventory(product, selection),
       selection,
@@ -437,6 +439,9 @@ function updateStockStatus(product) {
   );
 }
 
+function allowanceFor(product,selection){
+  return product.availabilityOptions?.find(v=>v.size===(selection.size||"") && v.color===(selection.color||""));
+}
 function changeStock(
   product,
   value,
@@ -460,6 +465,14 @@ function changeStock(
     selectedColor,
   );
 
+  const allowance=allowanceFor(product,selection);
+  if(allowance){
+    if(qty!==1 || (!restoring && (!allowance.available || allowance.remaining!==1))) throw Error("This selection is limited to one verified unit.");
+    allowance.remaining=restoring && allowance.available ? 1 : 0;
+    product.markModified?.("availabilityOptions");
+    product.stockStatus=getTotalStock(product)>0?"in-stock":"out-of-stock";
+    return product;
+  }
   const state = inventory(product, selection);
   const slot = stockSlot(state, selection);
 

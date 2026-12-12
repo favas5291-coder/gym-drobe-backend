@@ -13,7 +13,12 @@ function unavailable(soldOut = false) {
     { status: 409, code: "SUPPLIER_RECHECK_REQUIRED", gymdrobe: true },
   );
 }
-async function verifyPartnerItems(items, products, reader = read, afterPayment = false) {
+async function verifyPartnerItems(
+  items,
+  products,
+  reader = read,
+  afterPayment = false,
+) {
   const byProduct = new Map(
     products.filter((p) => p.partnerListing).map((p) => [String(p._id), p]),
   );
@@ -24,6 +29,7 @@ async function verifyPartnerItems(items, products, reader = read, afterPayment =
       if (
         !listing?.source?.inventoryUrl ||
         listing.discontinued ||
+        listing.problem ||
         listing.overrides?.unpublish
       )
         throw unavailable();
@@ -73,13 +79,30 @@ async function verifyPartnerItems(items, products, reader = read, afterPayment =
         const offer = live.variantPrices.find(
           (v) => v.size === size && v.color === color,
         );
-        const quantity = live.colors.length
-          ? live.variants[color]?.[size || "default"]
-          : live.sizes.length
-            ? live.variants[size]
-            : live.stock;
+        const status = live.availabilityOptions?.find(
+          (v) => v.size === size && v.color === color,
+        );
+        if (status) {
+          const matches = (v) =>
+            (v.size || "") === size && (v.color || "") === color;
+          const expected = listing.source.variants?.find(matches);
+          if (
+            !source.statusSales ||
+            !expected?.id ||
+            current.variants.find(matches)?.id !== expected.id
+          )
+            throw unavailable();
+        }
+        const quantity = status
+          ? status.remaining
+          : live.colors.length
+            ? live.variants[color]?.[size || "default"]
+            : live.sizes.length
+              ? live.variants[size]
+              : live.stock;
         if (
-          !afterPayment && item.brandListPaise &&
+          !afterPayment &&
+          item.brandListPaise &&
           item.brandListPaise !== offer?.comparison?.reference
         )
           throw unavailable();

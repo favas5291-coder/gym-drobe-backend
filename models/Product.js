@@ -656,6 +656,7 @@ const productSchema = new mongoose.Schema(
     // This is the customer-safe projection; supplier prices/terms never appear here.
     offerStarted: Number, offerUntil: Number,
     listComparison: mongoose.Schema.Types.Mixed,
+    availabilityOptions: { type: [new mongoose.Schema({size:String,color:String,available:Boolean,remaining:{type:Number,enum:[0,1]}},{_id:false,strict:"throw"})],default:undefined },
     variantPrices: { type: [new mongoose.Schema({ size: String, color: String, comparison: mongoose.Schema.Types.Mixed, customerUnitAmount: { type: Number, min: 1, validate: Number.isSafeInteger }, mrpUnitAmount: { type: Number, default: null }, taxInclusive: { type: Boolean, enum: [true] } }, { _id: false, strict: "throw" })], default: undefined },
 
     // Keep the legacy field name for existing records.
@@ -1312,7 +1313,7 @@ productSchema.pre(
     }
 
     this.stockStatus =
-      this.stock <= 0
+      this.availabilityOptions?.some(v=>v.available && v.remaining===1) ? "in-stock" : this.stock <= 0
         ? "out-of-stock"
         : this.stock <= 10
           ? "low-stock"

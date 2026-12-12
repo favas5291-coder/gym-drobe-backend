@@ -24,7 +24,7 @@ async function releaseArtwork(actor, media) {
 
 async function catalogueBrands(admin = false) {
   const [products, records] = await Promise.all([
-    Product.find({ isActive: true }).select("brand price discount colors sizes stock variants variantPrices").lean().maxTimeMS(2500),
+    Product.find({ isActive: true }).select("brand price discount colors sizes stock variants variantPrices availabilityOptions").lean().maxTimeMS(2500),
     Brand.find().select(admin ? "website approved revision" : "approved.media").lean().maxTimeMS(2500),
   ]);
   const saved = new Map(records.map(record => [record._id, record]));
