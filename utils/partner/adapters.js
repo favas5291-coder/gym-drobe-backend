@@ -2,6 +2,7 @@
 const { SaxesParser } = require("saxes");
 const { parse } = require("papaparse");
 const { secureUrl, read } = require("./access");
+const {metadata}=require("./mrp");
 const JSON_TYPES = ["application/json", "application/feed+json"];
 const XML_TYPES = [
   "application/xml",
@@ -50,8 +51,9 @@ function typedFeedFields(row) {
   )
     value.regularPrice ??=
       row.regular_price || row.compare_at_price || row.price;
-  if (row.sale_price || row.price)
-    value.sourcePrice ??= row.sale_price || row.price;
+  if(row.sale_price || row.selling_price || row.price || row.retail_price)
+    value.sourcePrice ??= row.sale_price || row.selling_price || row.price || row.retail_price;
+  if(row.original_price)value.regularPrice ??= row.original_price;
   if (row.sale_price_effective_date)
     [value.saleStart, value.saleEnd] = row.sale_price_effective_date.split("/");
   for (const key of ["fulfillmentReady", "discontinued", "availability"]) {
@@ -67,7 +69,12 @@ function decodeRows(buffer, type) {
     if (!Array.isArray(body.products))
       throw Error("Feed needs a products array.");
     return {
-      rows: body.products,
+      rows: body.products.map(p=> {
+        if(!p || typeof p!=="object")return p;
+        const row=typedFeedFields(p);
+        if(Array.isArray(row.variants))row.variants=row.variants.map(v=>v&&typeof v==="object"?typedFeedFields(v):v);
+        return row;
+      }),
       next: body.next || null,
       ...(Number.isSafeInteger(body.total) && body.total >= 0
         ? { total: body.total }
@@ -130,7 +137,7 @@ function decodeRows(buffer, type) {
         ...typedFeedFields(obj),
         name: obj.title || obj.name,
         url: obj.link || obj.url,
-        sourcePrice: price?.[1] ?? obj.sourcePrice,
+        sourcePrice: price?.[1] ?? obj.sourcePrice ?? obj.selling_price ?? obj.retail_price,
         regularPrice: obj.regularPrice || obj.price?.replace(/\s+INR$/, ""),
         currency: price?.[2] || obj.currency,
         images: n.children
@@ -161,6 +168,7 @@ function shopify(p, source) {
     brand: p.vendor,
     category: p.product_type,
     mrp: p.mrp,
+    ...metadata(p),
     tags: p.tags,
     inventoryUrl: "/products/" + encodeURIComponent(p.handle) + ".json",
     fulfillmentReady: source.dispatchConfirmed === true,
@@ -186,6 +194,7 @@ function shopify(p, source) {
         .trim()
         .replace(/\s+/g, " "),
       mrp: v.mrp,
+      ...metadata(v),barcode:v.barcode,compareAtPrice:v.compare_at_price,
       sourcePrice: v.price,
       regularPrice: v.regular_price ?? v.compare_at_price,
       stock: v.inventory_quantity,
@@ -202,6 +211,7 @@ function woo(p, source) {
   return {
     id: p.id,
     name: p.name,
+    ...metadata(p),...(p.global_unique_id?{barcode:p.global_unique_id}:{}),
     url: p.permalink,
     description: p.description,
     category: p.categories?.[0]?.name,
@@ -233,6 +243,7 @@ function magento(p, source) {
     id: p.id,
     sku: p.sku,
     name: p.name,
+    ...metadata(p),...(p.global_unique_id?{barcode:p.global_unique_id}:{}),
     description: attrs.description,
     category: attrs.category,
     brand: attrs.brand,
@@ -286,6 +297,7 @@ async function wooDetails(p, source, reader) {
       variants.push({
         id: v.id,
         sku: v.sku,
+        ...metadata(v),...(v.global_unique_id?{barcode:v.global_unique_id}:{}),
         size: pick(/^size$/i),
         color: pick(/^colou?r$/i),
         sourcePrice: v.price,
@@ -423,6 +435,7 @@ function structured(html, url) {
         images: []
           .concat(p.image || [])
           .map((i) => (typeof i === "string" ? i : i.url)),
+        mrpEvidence:[...(metadata(p).mrpEvidence||[]),...(metadata(offer).mrpEvidence||[])],
         sourcePrice: offer?.price,
         regularPrice: require("./offers").structuredList(offer),
         saleStart: offer?.validFrom,
@@ -572,7 +585,7 @@ module.exports = {
   liveProduct,
   page,
   detect,
-  decodeRows,
+  xmlTree,decodeRows,
   structured,
   shopify,
   woo,

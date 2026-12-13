@@ -47,10 +47,13 @@ function policy(input, bad) {
   };
 }
 function previewListing(row, c, target) {
-  const raw = row.source || {},
+  let raw = row.source || {};
+  const issues = new Set();
+  try { if(c.repairEnabled)raw=require("../utils/partner/mrp").resolve(raw,c); }
+  catch {issues.add("Review conflicting MRP evidence");}
+  const
     p = row.product,
     applied = row.applied?.fields;
-  const issues = new Set();
   const override =
     row.overrides?.price != null ||
     (!p && !row.problem && !row.discontinued) ||
@@ -86,7 +89,7 @@ function previewListing(row, c, target) {
       mrp: v?.mrp ?? raw.mrp ?? null,
     };
     try {
-      if (c.mrpRequired && info.mrp == null) issues.add("Verified MRP missing");
+      if (c.mrpRequired && !require("../utils/partner/mrp").exempt(c,raw) && info.mrp == null) issues.add("Verified MRP missing");
       const q = offerQuote(raw, v, { ...c, ...target }, row.overrides);
       const proposed =
         (override || !target.syncPrice) && p ? current : q.sellingPaise;
@@ -190,12 +193,13 @@ async function preview(input, bad) {
     profit = 0,
     profitN = 0;
   const rows = [];
+  for(const {c} of targets.values())await require("../utils/partner/mrpFeed").attach(c);
   const cursor = Listing.find({
     connection: { $in: sources.map((c) => c._id) },
   })
     .sort({ _id: 1 })
     .select(
-      "connection product source.name source.regularPrice source.saleStart source.saleEnd source.variants source.currency source.mrp source.supplierCost source.sourcePrice externalId problem verificationError discontinued overrides applied.fields.price applied.fields.discount applied.fields.variantPrices",
+      "connection product source.name source.id source.url source.sku source.barcode source.description source.mrpEvidence source.regularPrice source.saleStart source.saleEnd source.variants source.currency source.mrp source.supplierCost source.sourcePrice externalId problem verificationError discontinued overrides applied.fields.price applied.fields.discount applied.fields.variantPrices",
     )
     .populate("product", "price discount variantPrices")
     .lean()

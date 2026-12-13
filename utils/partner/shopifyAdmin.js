@@ -1,9 +1,11 @@
 "use strict";
 const endpoint = "/admin/api/2026-10/graphql.json";
-const fields = `id title descriptionHtml vendor productType onlineStoreUrl status
+const mrpField = 'mrpField:metafield(namespace:"custom",key:"mrp"){value type}';
+const {metadata}=require("./mrp");
+const fields = `id title ${mrpField} descriptionHtml vendor productType onlineStoreUrl status
  options { name }
  images(first:20){nodes{url} pageInfo{hasNextPage}}
- variants(first:100){nodes{id sku price compareAtPrice inventoryQuantity selectedOptions{name value}} pageInfo{hasNextPage endCursor}}`;
+ variants(first:100){nodes{id sku barcode ${mrpField} price compareAtPrice inventoryQuantity selectedOptions{name value}} pageInfo{hasNextPage endCursor}}`;
 async function query(source, reader, document, variables) {
   const response = await reader(source, endpoint, ["application/json"], {
     graphql: { query: document, variables },
@@ -23,7 +25,7 @@ async function product(source, reader, p, currency) {
     const data = await query(
       source,
       reader,
-      `query($id:ID!,$cursor:String!){product(id:$id){variants(first:100,after:$cursor){nodes{id sku price compareAtPrice inventoryQuantity selectedOptions{name value}} pageInfo{hasNextPage endCursor}}}}`,
+      `query($id:ID!,$cursor:String!){product(id:$id){variants(first:100,after:$cursor){nodes{id sku barcode ${mrpField} price compareAtPrice inventoryQuantity selectedOptions{name value}} pageInfo{hasNextPage endCursor}}}}`,
       { id: p.id, cursor: cursor.endCursor },
     );
     const next = data.product?.variants;
@@ -38,7 +40,7 @@ async function product(source, reader, p, currency) {
   }
   return {
     id: p.id,
-    name: p.title,
+    name: p.title,...metadata(p),
     brand: p.vendor,
     category: p.productType,
     url: p.onlineStoreUrl,
@@ -55,7 +57,7 @@ async function product(source, reader, p, currency) {
       p.options.some((o) => !/^size$|^colou?r$|^title$/i.test(o.name)),
     variants: offers.map((v) => ({
       id: v.id,
-      sku: v.sku,
+      sku: v.sku,barcode:v.barcode,...metadata(v),compareAtPrice:v.compareAtPrice,
       sourcePrice: v.price,
       regularPrice: v.compareAtPrice,
       stock: v.inventoryQuantity,

@@ -29,19 +29,9 @@ function classify(raw) {
 function prepare(raw, c) {
   if (!c.repairEnabled || !raw) return raw;
   const { category, gender } = classify(raw);
-  const lookup = (key) => c.verifiedMrps?.get?.(key) ?? c.verifiedMrps?.[key];
-  const decorate = (v) => {
-    const limits = [
-      v !== raw && v.id != null && lookup("v_" + v.id),
-      lookup("p_" + raw.id),
-    ].filter(Boolean);
-    const limit = limits.length ? Math.min(...limits) : null;
-    const mrp = v.mrp ?? raw.mrp;
-    if (!limit) return v;
-    return { ...v, mrp: mrp == null ? limit : Math.min(Number(mrp), limit) };
-  };
+  raw = require("./mrp").resolve(raw, c);
   return {
-    ...decorate(raw),
+    ...raw,
     category:
       typeof raw.category === "string"
         ? raw.category.trim().replace(/\s+/g, " ") || category
@@ -53,9 +43,6 @@ function prepare(raw, c) {
       ? [...new Set(raw.images.filter(Boolean))]
       : raw.images,
     gender: raw.gender || gender,
-    ...(Array.isArray(raw.variants)
-      ? { variants: raw.variants.map(decorate) }
-      : {}),
   };
 }
 function statusOnly(v, c) {

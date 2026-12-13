@@ -36,6 +36,8 @@ const connection = new Schema(
     logoCheckedAt: Date,
     repairEnabled: Boolean,
     statusSales: Boolean,
+    mrpPolicy: mixed,
+    mrpDraft: mixed,
     verifiedMrps: {type:Map,of:Number},
     dispatchConfirmed: Boolean,
     defaultCategory: String,
@@ -71,6 +73,8 @@ const job = new Schema(
     visited: { type: [String], select: false },
     cursor: String,
     staged: mixed,
+    mrpVerified: {type:Number, default:0},
+    mrpMissing: {type:Number,default:0},
     offset: { type: Number, default: 0 },
     page: { type: Number, default: 0 },
     sourceEtag: String,
@@ -188,7 +192,11 @@ const receipt = new Schema({
 });
 receipt.index({ connection: 1, digest: 1 }, { unique: true });
 receipt.index({ expires: 1 }, { expireAfterSeconds: 0 });
+const book = new Schema({connection:{type:id,required:true}, policy:{type:String,required:true}, job:id, blocked:[String], rows:[mixed], checkedAt:Date, expires:Date},options);
+book.index({connection:1,policy:1},{unique:true});
+book.index({expires:1},{expireAfterSeconds:0});
 module.exports = {
+  MrpBook: mongoose.model("PartnerMrpBook",book),
   Digest: mongoose.model(
     "PartnerInventoryDigest",
     new Schema({ _id: String, stats: mixed, status: String }, options),

@@ -1,4 +1,6 @@
 "use strict";
+const mrp = require("../utils/partner/mrp");
+const feed = require("../utils/partner/mrpFeed");
 const mongoose = require("mongoose");
 const { createHash } = require("node:crypto");
 const { Connection, Listing, Job, Audit } = require("../models/PartnerImport");
@@ -14,6 +16,9 @@ async function plan(req, bad, session = null) {
   if (!source) throw bad("Select an existing connection.");
   const settings = {
     repairEnabled: true,
+    ...(source.mrpDraft || source.mrpPolicy
+      ? { mrpPolicy: source.mrpDraft || source.mrpPolicy }
+      : {}),
     ...(body.inr === true ? { currency: "INR" } : {}),
     statusSales: body.statusSales === true,
     dispatchConfirmed: body.dispatchConfirmed === true,
@@ -48,10 +53,16 @@ async function plan(req, bad, session = null) {
   for (const line of String(body.mrps || "")
     .split(/\r?\n/)
     .filter((l) => l.trim())) {
-    const match = /^([pv]_\d{1,24})\s*,\s*(\d{1,8}(?:\.\d{1,2})?)$/.exec(
-      line.trim(),
-    );
-    if (!match || Number(match[2]) <= 0 || supplied.has(match[1]))
+    const match =
+      /^([pv]_[A-Za-z0-9_:/-]{1,180})\s*,\s*(\d{1,8}(?:\.\d{1,2})?)$/.exec(
+        line.trim(),
+      );
+    if (
+      !match ||
+      match[1] === "v_undefined" ||
+      Number(match[2]) <= 0 ||
+      supplied.has(match[1])
+    )
       throw bad(
         "Enter unique product or variant keys with a verified positive MRP in rupees.",
       );
@@ -59,6 +70,23 @@ async function plan(req, bad, session = null) {
     settings.verifiedMrps[match[1]] = Number(match[2]);
   }
   const target = { ...source, ...settings };
+  await feed.attach(target, { session });
+  const totals = {
+    verified: 0,
+    missing: 0,
+    exempt: 0,
+    compared: 0,
+    priced: 0,
+    variants: 0,
+    verifiedVariants: 0,
+    compareVariants: 0,
+  };
+  const pending = source.mrpDraft && source.mrpDraft.check !== "complete";
+  const expired =
+    target.mrpPolicy?.mode &&
+    target.mrpPolicy.mode !== "auto" &&
+    !mrp.current(target.mrpPolicy);
+  const unavailable = target.mrpPolicy?.mode === "feed" && !target.mrpBook;
   const rows = [],
     reasons = Object.create(null);
   const hash = createHash("sha256").update(
@@ -89,11 +117,12 @@ async function plan(req, bad, session = null) {
     supplied.delete(key);
     const variants = (Array.isArray(raw.variants) ? raw.variants : [raw]).map(
       (v) => {
-        const id = "v_" + v.id;
+        const id = "v_" + (raw.variants ? v.id : undefined);
         supplied.delete(id);
         return {
           key: id,
           sku: plain(v.sku),
+          barcode: plain(v.barcode ?? v.gtin ?? v.ean),
           option: [v.color, v.size].filter(Boolean).join(" "),
           source: v.sourcePrice ?? raw.sourcePrice,
           mrp:
@@ -113,11 +142,40 @@ async function plan(req, bad, session = null) {
       held: !!row.publicationHold,
       variants,
       name: plain(raw.name || row.externalId),
-      url: row.canonical,
+      url: row.canonical || raw.url,
       previous: row.problem,
       issues,
       stock: row.inventory?.state || "unknown",
     };
+    if (pending) issues.push("Finish MRP source verification");
+    if (expired) issues.push("MRP authorization expired");
+    if (unavailable) issues.push("Refresh supplier MRP feed");
+    const exempt = mrp.exempt(target, raw);
+    result.mrpExempt = exempt;
+    if (exempt) totals.exempt++;
+    try {
+      const resolved = mrp.resolve(raw, target);
+      for (const [index, item] of (resolved.variants || [resolved]).entries()) {
+        Object.assign(variants[index], {
+          mrp: item.mrp ?? null,
+          mrpMethod: item.mrpMethod,
+          compareAt: item.compareAtPrice ?? null,
+        });
+      }
+    } catch (e) {
+      issues.push(plain(e.message));
+    }
+    totals.variants += variants.length;
+    totals.verifiedVariants += variants.filter((v) => v.mrp > 0).length;
+    totals.compareVariants += variants.filter(
+      (v) => Number(v.compareAt) > 0,
+    ).length;
+    if (variants.length && variants.every((v) => Number(v.compareAt) > 0))
+      totals.compared++;
+    result.mrpVerified =
+      variants.length > 0 && variants.every((v) => v.mrp > 0);
+    if (result.mrpVerified) totals.verified++;
+    else if (!exempt) totals.missing++;
     const product = row.product;
     if (product) result.current = product.price;
     if (row.verificationError) result.warning = plain(row.verificationError);
@@ -166,6 +224,7 @@ async function plan(req, bad, session = null) {
       result.gender = fields.gender;
       result.image = fields.image;
       result.price = fields.price;
+      totals.priced++;
       fields.variantPrices.forEach((v, i) => {
         variants[i].price = v.customerUnitAmount / 100;
         variants[i].mrp =
@@ -199,9 +258,11 @@ async function plan(req, bad, session = null) {
       )
     )
       issues.push("Confirm one-unit fulfilment or provide counts");
-    if (source.mrpRequired && variants.some((v) => v.mrp == null))
+    if (source.mrpRequired && !exempt && !result.mrpVerified)
       issues.push("Supply verified MRP");
-    for (const issue of issues) reasons[issue] = (reasons[issue] || 0) + 1;
+    result.issues = [...new Set(issues)];
+    for (const issue of result.issues)
+      reasons[issue] = (reasons[issue] || 0) + 1;
     rows.push(result);
     // Routine background scans change __v even if commercial terms are identical.
     hash.update(JSON.stringify([row._id, product, result, row.overrides, raw]));
@@ -211,6 +272,8 @@ async function plan(req, bad, session = null) {
     source,
     settings,
     preview: {
+      mrp: totals,
+      mrpCheckedAt: target.mrpCheckedAt,
       rows,
       reasons,
       published: rows.filter((r) => r.published).length,
@@ -223,6 +286,64 @@ async function plan(req, bad, session = null) {
   };
 }
 module.exports = (r, handle, bad) => {
+  r.post(
+    "/repair/verify",
+    handle(async (req) => {
+      const { source: id, revision, automation } = req.body;
+      let job;
+      await mongoose.connection.transaction(async (session) => {
+        const c = await Connection.findById(id).session(session);
+        if (!c || c.paused || c.configurationRevision !== revision)
+          throw bad("Refresh this connection and retry.");
+        if (await Job.exists({ connection: id, active: true }).session(session))
+          throw bad("A check is running. Wait until it finishes.");
+        let next;
+        try {
+          next = automation
+            ? feed.policy(automation, c, req.user._id)
+            : c.mrpDraft ||
+              c.mrpPolicy ||
+              feed.policy({ mode: "auto" }, c, req.user._id);
+        } catch (e) {
+          throw bad(e.message);
+        }
+        if (next.mode !== "auto" && !mrp.current(next))
+          throw bad("Renew approval for this MRP source.");
+        // Verify a private copy. Refreshing a feed cannot replace the checkout snapshot.
+        if (!automation && !c.mrpDraft)
+          next = { ...next, id: require("node:crypto").randomUUID() };
+        c.mrpDraft = { ...next, check: "pending" };
+        await c.save({ session });
+        [job] = await Job.create(
+          [
+            {
+              connection: id,
+              mode: "prepare",
+              status: "queued",
+              active: true,
+              due: new Date(),
+              createdBy: req.user._id,
+            },
+          ],
+          { session },
+        );
+        await Audit.create(
+          [
+            {
+              connection: id,
+              actor: req.user._id,
+              job: job._id,
+              type: "mrp-verification",
+              message: "Check MRP source · " + next.mode,
+              after: feed.summary(next),
+            },
+          ],
+          { session },
+        );
+      });
+      return { job: job._id };
+    }),
+  );
   r.post(
     "/repair/prepare",
     handle(async (req) => {
@@ -259,6 +380,11 @@ module.exports = (r, handle, bad) => {
           throw bad(
             "Resume the connection or wait for the current scan to finish.",
           );
+        if (
+          source.mrpDraft &&
+          (source.mrpDraft.check !== "complete" || !req.body.publish)
+        )
+          throw bad("Verify the MRP source and confirm eligible products.");
         if (preview.token !== req.body.token)
           throw bad("The catalogue or settings changed. Preview again.");
         if (req.body.publish === true) {
@@ -274,7 +400,19 @@ module.exports = (r, handle, bad) => {
             throw bad("Choose products from the preview.");
           const keys = new Set(picked ?? eligible.map((row) => row.key));
           const chosen = eligible.filter((row) => keys.has(row.key));
-          if (!chosen.length || chosen.length !== keys.size)
+          const configurationOnly =
+            req.body.activateOnly === true &&
+            source.mrpDraft &&
+            !picked &&
+            !eligible.length &&
+            preview.published > 0 &&
+            preview.rows
+              .filter((r) => r.published)
+              .every((r) => !r.issues.length);
+          if (
+            (!chosen.length && !configurationOnly) ||
+            chosen.length !== keys.size
+          )
             throw bad(
               "No matching eligible products. Review the remaining issues.",
             );
@@ -302,14 +440,15 @@ module.exports = (r, handle, bad) => {
             { $set: { publicationHold: true } },
             { session },
           );
-          await Listing.updateMany(
-            {
-              connection: source._id,
-              _id: { $in: chosen.map((r) => r.listingId) },
-            },
-            { $set: { publicationHold: false } },
-            { session },
-          );
+          if (chosen.length)
+            await Listing.updateMany(
+              {
+                connection: source._id,
+                _id: { $in: chosen.map((r) => r.listingId) },
+              },
+              { $set: { publicationHold: false } },
+              { session },
+            );
           const [job] = await Job.create(
             [
               {
@@ -337,6 +476,7 @@ module.exports = (r, handle, bad) => {
               feedEtag: null,
               nextRun: jobId ? null : new Date(),
             },
+            $unset: { mrpDraft: 1 },
             $inc: { configurationRevision: 1 },
           },
           { session, runValidators: true },
@@ -351,7 +491,10 @@ module.exports = (r, handle, bad) => {
               type: "repair",
               message: "Approved rescan · " + preview.eligible + " candidates",
               before: rules(source),
-              after: settings,
+              after: {
+                ...settings,
+                mrpPolicy: feed.summary(settings.mrpPolicy),
+              },
             },
           ],
           { session },

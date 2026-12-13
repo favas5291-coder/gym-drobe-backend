@@ -298,6 +298,13 @@ async function applyItem(raw, source, job, session) {
     row.applied?.fields &&
     PRICE.some((k) => !same(product.get(k), row.applied.fields[k]));
   const updatePrice = source.syncPrice && !editedPrice;
+  if (!first && !updatePrice) {
+    for(const offer of fields.variantPrices){
+      const saved=product.variantPrices?.find(x=>x.size===offer.size&&x.color===offer.color);
+      if(offer.mrpUnitAmount!=null && (saved?.customerUnitAmount??Math.round(product.price*100))>offer.mrpUnitAmount)
+        throw Error("Protected price exceeds the current MRP.");
+    }
+  }
   // Stock and prices share variant identities. A disabled sync never changes the other's mapping.
   if (
     !first &&
@@ -355,7 +362,7 @@ async function applyItem(raw, source, job, session) {
   product.meeshoProductLink = canonical;
   if (raw.inventoryUrl) secureUrl(raw.inventoryUrl, source.origin);
   const mrpVerified =
-    !source.mrpRequired ||
+    !source.mrpRequired || require("./mrp").exempt(source,raw) ||
     fields.variantPrices.every((v) => v.mrpUnitAmount != null);
   const statusBlocked =
     fields.availabilityOptions?.length && !source.statusSales;
@@ -584,7 +591,13 @@ async function processJob(job, reader) {
     });
     return;
   }
-  if (job.mode === "prepare") source.repairEnabled = true;
+  if (job.mode === "prepare" && !source.platform)
+    throw Error("Connect the brand before verifying prices.");
+  if (job.mode === "prepare") {
+    source.repairEnabled = true;
+    if (source.mrpDraft) source.mrpPolicy=source.mrpDraft;
+  }
+  await require("./mrpFeed").attach(source,{job});
   if (!job.staged) {
     if (!source.platform) {
       Object.assign(source, await adapters.detect(source, reader));
@@ -618,7 +631,7 @@ async function processJob(job, reader) {
       source,
       job.cursor,
       reader,
-      job.mode === "sync" && !job.page && !source.autoOffers
+      job.mode === "sync" && !job.page && !source.autoOffers && !source.mrpPolicy
         ? source.feedEtag
         : null,
     );
@@ -688,6 +701,10 @@ async function processJob(job, reader) {
         if (outcome !== "duplicate") {
           locked[outcome]++;
           locked.discovered++;
+          try {
+            if (require("./mrp").stats(raw,source).verified) locked.mrpVerified++;
+            else locked.mrpMissing++;
+          } catch { locked.mrpMissing++; }
         }
         locked.offset++;
         locked.leaseUntil = new Date(Date.now() + 60000);
@@ -832,7 +849,10 @@ async function processJob(job, reader) {
     );
     if (!done.modifiedCount) return;
     const latest = await Connection.findById(source._id).session(session);
-    if (current.mode === "prepare") return;
+    if (current.mode === "prepare") {
+      if(latest.mrpDraft) await Connection.updateOne({_id:source._id},{"$set":{"mrpDraft.check":partial||current.failed?"partial":"complete"}},{session});
+      return;
+    }
     // 304 is a fresh verification for this single-page feed.
     if (
       !current.discovered &&
@@ -971,6 +991,16 @@ async function tick(reader) {
       const held = await Job.findOne(fence(job)).session(session);
       if (!held) return;
       const source = await Connection.findById(job.connection).session(session);
+      if (job.mode==="prepare"){
+        // A private source test cannot mark the active connection stale.
+        const retry=(held.__v||0)<3 && e.retryAfterMs;
+        held.scanError=plain(e.message,200);
+        held.status=retry?"queued":"needs-review";
+        held.active=!!retry; held.due=new Date(Date.now()+Math.max(30000,e.retryAfterMs||0));
+        held.lease=null;held.leaseUntil=null;
+        if(source.mrpDraft)await Connection.updateOne({_id:source._id},{$set:{"mrpDraft.check":"failed"}},{session});
+        await held.save({session});return;
+      }
       source.failures++;
       source.lastError =
         e.httpStatus === 401 || e.httpStatus === 403
