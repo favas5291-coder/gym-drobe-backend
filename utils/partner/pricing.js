@@ -67,7 +67,24 @@ function quote({
   };
 }
 
+// A conditional amount is not a reliable one-unit sourcing price. Treat a
+// member tariff, coupon, or quantity tier as unavailable until an authorized
+// feed supplies an unconditional price. Do not infer eligibility from text.
+function restrictedPrice(raw, v) {
+  return [raw, v].filter(Boolean).some(row =>
+    [row.membersOnly, row.members_only, row.requiresCoupon, row.requires_coupon,
+      row.membershipRequired, row.requiresMembership, row.conditionalPrice, row.requires_selling_plan]
+      .some(flag => flag === true || flag === 1 || (typeof flag === "string" && /^(?:true|yes|1)$/i.test(flag.trim()))) ||
+    row.validForMemberTier != null ||
+    Number(row.eligibleQuantity?.minValue ?? row.minimumQuantity ?? row.quantity_rule?.min) > 1 ||
+    Number(row.quantity_rule?.increment) > 1
+  );
+}
+
 function offerQuote(raw, v, source, overrides = {}) {
+  if (restrictedPrice(raw, v))
+    throw Object.assign(Error("Verify an unconditional single-item price for this option."),
+      { code: "CONDITIONAL_PRICE" });
   const supplierCost = v.supplierCost ?? raw.supplierCost;
   if (source.pricingBasis === "supplierCost" && supplierCost == null)
     throw Error("Supply the agreed supplier cost for every variant.");
@@ -122,16 +139,34 @@ function offerQuote(raw, v, source, overrides = {}) {
     supplierCost: supplierCost ?? null,
   };
 }
+// For order lines the caller allocates each amount once, after discounts,
+// never adding the COD advance as a second source of revenue. Omitted costs
+// mean "unknown", not a zero expense. Never round fractional paise.
+function contributionPaise({ selling, customerShipping, purchase, shipping, gatewayCharges, tax, other }) {
+  const parts = [selling, customerShipping, purchase, shipping, gatewayCharges, tax, other];
+  if (parts.some(n => n != null && (!Number.isSafeInteger(n) || n < 0)))
+    throw Error("Contribution requires non-negative integer paise");
+  if (parts.some(n => n == null)) return null;
+  const receipts = selling + customerShipping;
+  const outlay = purchase + shipping + gatewayCharges + tax + other;
+  if (!Number.isSafeInteger(receipts) || !Number.isSafeInteger(outlay))
+    throw Error("Contribution exceeds supported range");
+  return receipts - outlay;
+}
+
 function estimateProfit(sellingPaise, expenses) {
   const fields = ["supplierCost", "gatewayCharges", "shipping", "tax"];
   if (fields.some((key) => expenses?.[key] == null)) return null;
-  return (
-    sellingPaise -
-    fields.reduce(
-      (sum, key) => sum + hundredths(expenses[key], key, 10000000000),
-      0,
-    )
-  );
+  const paise = key => hundredths(expenses[key], key, 1e10);
+  return contributionPaise({
+    selling: sellingPaise,
+    customerShipping: 0, // Product-level estimates exclude order-level receipts.
+    purchase: paise("supplierCost"),
+    shipping: paise("shipping"),
+    gatewayCharges: paise("gatewayCharges"),
+    tax: paise("tax"),
+    other: 0,
+  });
 }
 
 // The catalogue price represents the lowest-priced variant. Only report a listing-level
@@ -160,4 +195,6 @@ module.exports = {
   estimateProfit,
   hundredths,
   listingProfit,
+  contributionPaise,
+  restrictedPrice,
 };

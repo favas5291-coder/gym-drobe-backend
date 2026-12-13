@@ -84,6 +84,8 @@ const job = new Schema(
     visited: { type: [String], select: false },
     cursor: String,
     staged: mixed,
+    observedAt: Date,
+    observedRevision: Number,
     previews: { type:Number, default:0 },
     remaining:Boolean,
     activeOnly:Boolean,
@@ -138,6 +140,7 @@ const listing = new Schema(
     publicationState: {type:String,enum:["approval","approved","protected","excluded","blocked","published"]},
     prepared: mixed,
     lastVerified: Date,
+    baseline: mixed,
     inventory: mixed,
     verificationError: String,
     mediaHealth: mixed,
@@ -220,6 +223,9 @@ const book = new Schema({connection:{type:id,required:true}, policy:{type:String
 book.index({connection:1,policy:1},{unique:true});
 book.index({expires:1},{expireAfterSeconds:0});
 module.exports = {
+  Operator: mongoose.model("CatalogueOperator", new Schema({
+    _id: String, heartbeat: Date, lastWork: Date, errorAt: Date, recoveredAt: Date,
+  }, options)),
   MrpBook: mongoose.model("PartnerMrpBook",book),
   Digest: mongoose.model(
     "PartnerInventoryDigest",

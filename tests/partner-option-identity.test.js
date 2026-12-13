@@ -207,3 +207,46 @@ test("A supplier feed without variant IDs still checks the selected quantity and
   row.variants[0].sourcePrice = 600;
   await assert.rejects(check(1), { code: "SUPPLIER_RECHECK_REQUIRED" });
 });
+
+test("Manual retail captures the selected source price privately and requires full online payment", async (t) => {
+  const connection = { ...source, platform: "feed", supplier: "0123456789abcdef01234567" };
+  const row = {
+    id: "feed",
+    name: "Gym Hoodie",
+    url: "https://example.com/hoodie",
+    images: ["/a.jpg"],
+    variants: [
+      { id: "one", size: "M", stock: 1, sourcePrice: "900.50" },
+      { id: "two", size: "S", stock: 3, sourcePrice: "500.00" },
+    ],
+    inventoryUrl: "/inventory",
+    fulfillmentReady: true,
+  };
+  const product = mockListing(t, connection, row);
+  const item = { product: "product", selectedSize: "S", quantity: 1, price: 599 };
+  const check = (method, captured = false) => verifyPartnerItems(
+    [item], [product], async () => response(row), captured, method,
+  );
+  const result = await check("razorpay");
+  const snapshot = result.get(item);
+  assert.equal(snapshot.sourceUnitPaise, 50000);
+  assert.equal(snapshot.variantId, "two");
+  assert.equal(snapshot.supplier, connection.supplier);
+  assert.equal(snapshot.connection, "test");
+  assert.equal(snapshot.manualRetail, true);
+  assert.ok(snapshot.sourceCheckedAt instanceof Date);
+  assert.equal(item.sourcing, undefined);
+  await assert.rejects(check("cod-partial"), { status: 409, code: "MANUAL_PREPAID_REQUIRED" });
+  row.variants[1].deliveryAvailable = false;
+  await assert.rejects(check("razorpay"), { code: "SUPPLIER_RECHECK_REQUIRED" });
+  row.variants[1].deliveryAvailable = true;
+  item.sourcing = snapshot;
+  await check("razorpay", true);
+  row.variants[1].id = "replacement";
+  await assert.rejects(check("razorpay", true), { code: "SUPPLIER_RECHECK_REQUIRED" });
+  row.variants[1].id = "two";
+  product.marketplaceAccount = "marketplace";
+  await assert.rejects(check("razorpay", true), { code: "SUPPLIER_RECHECK_REQUIRED" });
+  delete item.sourcing;
+  assert.equal((await check("cod-partial")).size, 0);
+});

@@ -272,7 +272,10 @@ async function loadCheckoutReview(body) {
       paymentMethod: method,
     });
 
-  await require("./partner/checkout").verifyPartnerItems(quote.items, products);
+  const retailSnapshots = await require("./partner/checkout").verifyPartnerItems(
+    quote.items, products, undefined, false, method,
+  );
+  if (retailSnapshots.size) quote.prepaidOnly = true;
 
   const supplierIds = [
     ...new Set(
@@ -537,6 +540,7 @@ async function loadCheckoutReview(body) {
   return {
     quote,
     products,
+    retailSnapshots,
   };
 }
 

@@ -35,7 +35,7 @@ test("import-only remains private across sync, and confirmed stock or price can 
   assert.equal(pending.fields.stock,0);
   assert.equal(normalized({...raw,stock:3},source).fields.stock,3);
 });
-test("Coming Soon cannot expose amounts, internal metadata, or purchase options",async()=>{
+test("Price verification previews cannot expose amounts, internal metadata, or purchase options",async()=>{
   const p={catalogueOnly:true,name:"Hoodie",price:1799,stock:1,variantPrices:[{}],availabilityOptions:[{}],supplier:"A",discount:18};
   const view=customerView(p);
   assert.equal(view.price,null);
@@ -43,4 +43,67 @@ test("Coming Soon cannot expose amounts, internal metadata, or purchase options"
   assert.equal(view.purchasable,false);
   for(const key of ["variantPrices","availabilityOptions","supplier","discount"]) assert.ok(!(key in view));
   await assert.rejects(verifyPartnerItems([], [p]),{status:409});
+});
+
+test("display-only source stock is independent from local quantities, expiry and sales", () => {
+  const { syncPreview } = require("../utils/partner/storeVisibility");
+  const product = { catalogueOnly:true, stock:0, sizes:["S","M","L","XL"], colors:["Blue"] };
+  const fields = { variantPrices: product.sizes.map(size=>({size, color:"Blue"})) };
+  const values = {
+    product, fields, source: { ...source, syncStock:true, interval:5 },
+    display:true, mrpVerified:false,
+    raw:{ variants:[{availability:true}, {availability:true, stock:0}, {stock:10}, {}] },
+    row:{lastVerified:new Date(Date.now()-3600000)}, job:{},
+  };
+  syncPreview(values);
+  product.previewStatus.options[0].sourcePrice = 999;
+  const view = customerView(product);
+  assert.equal(view.previewStatus.pending,"price");
+  assert.deepEqual(view.previewStatus.options.map(v=>v.state), ["available","sold","available","unknown"]);
+  assert.equal(view.previewStatus.options[0].sourcePrice,undefined);
+  assert.equal(view.purchasable,false);
+  assert.equal(view.stock,0);
+  assert.equal(view.stockStatus,"verification-pending");
+  syncPreview({...values, job:{existingOnly:true}, mrpVerified:true});
+  assert.deepEqual(customerView(product).previewStatus,{pending:"stock",expires:0,options:[]});
+  syncPreview({...values,display:false});
+  assert.equal(product.previewStatus,undefined);
+});
+
+test("Shopify and WooCommerce deferred offers never grant a status-only purchase", async () => {
+  const { shopify, woo, liveProduct } = require("../utils/partner/adapters");
+  const { availabilityOnly } = require("../utils/partner/inventory");
+  const { stock } = require("../utils/partner/product");
+  const c = { ...source, platform:"shopify", repairEnabled:true, statusSales:true };
+  const item = { id:1, title:"Hoodie", handle:"hoodie", vendor:"Brand", product_type:"Hoodies",
+    images:[{src:origin+"/hoodie.jpg"}], variants:[{id:2, available:true, price:599, price_currency:"INR"}] };
+  const option = extra => shopify({...item, variants:[{...item.variants[0], ...extra}]}, c);
+  for (const [extra, state] of [
+    [{inventory_policy:"continue"}, "unknown"],
+    [{inventory_policy:"continue", inventory_quantity:0}, "backorder"],
+    [{inventory_policy:"continue", inventory_quantity:-2}, "backorder"],
+    [{preorder:true}, "preorder"],
+    [{availability:"https://schema.org/PreOrder"}, "preorder"],
+  ]) {
+    const raw = option(extra);
+    const v = raw.variants[0];
+    assert.equal(v.stockRestriction,state);
+    assert.equal(stock(v),0);
+    assert.equal(availabilityOnly(raw).options[0].available,false);
+    const {fields} = normalized(raw, c);
+    assert.equal(fields.stock,0);
+    assert.equal(fields.availabilityOptions?.[0]?.remaining ?? 0,0);
+    const previewProduct = {catalogueOnly:true};
+    require("../utils/partner/storeVisibility").syncPreview({ product:previewProduct, source:c, fields, raw, display:true, job:{}, first:true });
+    assert.equal(customerView(previewProduct).previewStatus.options[0].state,state);
+  }
+  assert.equal(stock(option({inventory_policy:"continue",inventory_quantity:4}).variants[0]),4);
+  assert.equal(normalized(option({}),c).fields.availabilityOptions[0].remaining,1);
+  assert.equal(stock(woo({stock_status:"onbackorder",stock_quantity:8},c)),0);
+  const live = await liveProduct(c, {source:option({inventory_policy:"continue"})}, async (_,url) => ({
+    buffer: Buffer.from(JSON.stringify(url.endsWith(".js") ?
+      {id:item.id, variants:[{id:2,price:59900,available:true}]} :
+      {product:{...item,variants:[{...item.variants[0],inventory_policy:"continue"}]}}))
+  }));
+  assert.equal(live.variants[0].availability,false);
 });

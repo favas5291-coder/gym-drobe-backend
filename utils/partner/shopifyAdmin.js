@@ -11,7 +11,7 @@ const { metadata } = require("./mrp");
 const fields = `id title ${mrpField} descriptionHtml vendor productType onlineStoreUrl status publishedAt tags
  options { name }
  images(first:20){nodes{id url altText} pageInfo{hasNextPage endCursor}}
- variants(first:5){nodes{id image{id url altText} sku barcode ${mrpField} price compareAtPrice inventoryQuantity selectedOptions{name value}} pageInfo{hasNextPage endCursor}}`;
+ variants(first:5){nodes{id image{id url altText} sku barcode ${mrpField} price compareAtPrice inventoryQuantity inventoryPolicy selectedOptions{name value}} pageInfo{hasNextPage endCursor}}`;
 async function query(source, reader, document, variables) {
   const response = await reader(source, endpoint, ["application/json"], {
     graphql: { query: document, variables },
@@ -51,7 +51,7 @@ async function product(source, reader, p, currency) {
     const data = await query(
       source,
       reader,
-      `query($id:ID!,$cursor:String!){product(id:$id){variants(first:100,after:$cursor){nodes{id image{id url altText} sku barcode ${mrpField} price compareAtPrice inventoryQuantity selectedOptions{name value}} pageInfo{hasNextPage endCursor}}}}`,
+      `query($id:ID!,$cursor:String!){product(id:$id){variants(first:100,after:$cursor){nodes{id image{id url altText} sku barcode ${mrpField} price compareAtPrice inventoryQuantity inventoryPolicy selectedOptions{name value}} pageInfo{hasNextPage endCursor}}}}`,
       { id: p.id, cursor: cursor.endCursor },
     );
     const next = data.product?.variants;
@@ -111,6 +111,7 @@ async function product(source, reader, p, currency) {
       sourcePrice: v.price,
       regularPrice: v.compareAtPrice,
       stock: v.inventoryQuantity,
+      ...require("./deferredStock").guard(v,p),
       size: choices
         ? choices[i].size
         : v.selectedOptions.find((o) => /^size$/i.test(o.name))?.value || "",

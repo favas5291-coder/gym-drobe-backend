@@ -4,6 +4,8 @@ const { SaxesParser } = require("saxes");
 const { parse } = require("papaparse");
 const { secureUrl, read } = require("./access");
 const {metadata}=require("./mrp");
+const { restrictedPrice } = require("./pricing");
+const priceFlags = (row) => restrictedPrice(row) ? { conditionalPrice: true } : {};
 const JSON_TYPES = ["application/json", "application/feed+json"];
 const XML_TYPES = [
   "application/xml",
@@ -179,6 +181,7 @@ function shopify(p, source) {
   })))) : null;
   return {
     id: p.id,
+    ...priceFlags(p),
     name: p.title,
     ...(gender ? {gender} : {}),
     ...(collections.length ? {collections} : {}),
@@ -215,10 +218,12 @@ function shopify(p, source) {
       color: choices ? choices[i].color : String(option(v, /^colou?r$/)).trim().replace(/\s+/g, " "),
       mrp: v.mrp,
       ...metadata(v),barcode:v.barcode,compareAtPrice:v.compare_at_price,
+      ...priceFlags(v),
       sourcePrice: v.price,
       regularPrice: v.regular_price ?? v.compare_at_price,
       stock: v.inventory_quantity,
-      availability: v.available,
+      availability: p.available === false ? false : v.available,
+      ...require("./deferredStock").guard(v,p),
     })),
   };
 }
@@ -237,6 +242,7 @@ function woo(p, source) {
     category: p.categories?.[0]?.name,
     brand: p.brands?.[0]?.name,
     images: p.images?.map((i) => i.src),
+    ...priceFlags(p),
     sourcePrice: p.price,
     regularPrice: p.regular_price,
     ...(p.on_sale
@@ -249,6 +255,7 @@ function woo(p, source) {
     sku: p.sku,
     stock: p.stock_quantity,
     availability: wooAvailability(p.stock_status),
+    ...require("./deferredStock").guard(p),
     unsupported: !["simple", "variable"].includes(p.type),
     inventoryUrl: "/wp-json/wc/v3/products/" + encodeURIComponent(p.id),
     fulfillmentReady:
@@ -268,6 +275,7 @@ function magento(p, source) {
     category: attrs.category,
     brand: attrs.brand,
     currency: source.currency,
+    ...priceFlags(p),
     sourcePrice: p.final_price ?? p.price,
     regularPrice: p.regular_price ?? p.price,
     stock: p.extension_attributes?.stock_item?.qty,
@@ -336,6 +344,7 @@ async function wooDetails(p, source, reader) {
         size: source.repairEnabled ? selected.size : pick(/^size$/i),
         color: source.repairEnabled ? selected.color : pick(/^colou?r$/i),
         ...(v.image?.src ? { image: v.image.src } : {}),
+        ...priceFlags(v),
         sourcePrice: v.price,
         regularPrice: v.regular_price ?? v.compare_at_price,
         ...(v.on_sale
@@ -350,6 +359,7 @@ async function wooDetails(p, source, reader) {
           v.status && v.status !== "publish"
             ? false
             : wooAvailability(v.stock_status),
+        ...require("./deferredStock").guard(v),
       });
     }
     if (batch.length < 50) {
@@ -416,7 +426,9 @@ async function liveProduct(source, listing, reader = read) {
           typeof live.available !== "boolean"
         )
           throw Error("Cannot verify this offer.");
-        v.availability = live.available;
+        const restriction = require("./deferredStock").guard({ ...original, ...live }, ajax);
+        Object.assign(v, restriction);
+        v.availability = !v.stockRestriction && ajax.available !== false && (data.product || data).available !== false && live.available;
       }
     }
     await require("./pageMrp").verifyLive(product, source, listing, reader);
@@ -488,6 +500,7 @@ function structured(html, url) {
           .concat(p.image || [])
           .map((i) => (typeof i === "string" ? i : i.url)),
         mrpEvidence:[...(metadata(p).mrpEvidence||[]),...(metadata(offer).mrpEvidence||[])],
+        ...priceFlags(offer),
         sourcePrice: offer?.price,
         regularPrice: require("./offers").structuredList(offer),
         saleStart: offer?.validFrom,
@@ -499,6 +512,7 @@ function structured(html, url) {
           : /(?:^|\/)InStock$/i.test(offer?.availability)
             ? true
             : undefined,
+        ...require("./deferredStock").guard(offer || {}),
         unsupported: Array.isArray(p.offers) && p.offers.length !== 1,
       };
     });

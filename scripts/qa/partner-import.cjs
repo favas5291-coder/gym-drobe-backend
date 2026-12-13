@@ -80,13 +80,22 @@ const item = (id, stock = 3, price = 1000) => ({
           { _id: job._id },
           { $set: { due: new Date(0) } },
         );
-        await tick(reader);
+        await tick(reader, "inventory");
+        await tick(reader, "pricing");
       }
       throw Error("Job did not complete.");
     }
     let job = await enqueue(c._id, "import");
     assert.equal(String((await enqueue(c._id))._id), String(job._id));
-    await tick(reader);
+    assert.equal(await tick(reader, "pricing"), false);
+    await tick(reader, "inventory");
+    assert.equal(await Product.countDocuments(), 0);
+    const staged = await models.Job.findById(job._id);
+    assert.ok(staged.observedAt);
+    assert.equal(staged.staged.rows.length, 1);
+    assert.equal(await tick(reader, "inventory"), false);
+    const consumers = await Promise.all([tick(reader, "pricing"), tick(reader, "pricing")]);
+    assert.equal(consumers.filter(Boolean).length, 1);
     assert.equal(
       await Product.countDocuments(),
       1,
@@ -109,6 +118,23 @@ const item = (id, stock = 3, price = 1000) => ({
     assert.equal(job.imported, 2);
     assert.equal(job.published, 2);
     assert.equal(await Product.countDocuments({ isActive: true }), 2);
+    // A deployment delayed consumption. Retire this job and let the
+    // inventory scheduler refresh rather than publishing stale observations.
+    const expired = await enqueue(c._id);
+    await tick(reader, "inventory");
+    await models.Job.updateOne({ _id: expired._id }, { $set: { observedAt: new Date(0) } });
+    await tick(reader, "pricing");
+    assert.equal((await models.Job.findById(expired._id)).active, false);
+    assert.ok((await models.Connection.findById(c._id)).nextRun <= Date.now());
+    await tick(reader, "inventory");
+    await finish(await models.Job.findOne({ connection: c._id, active: true }));
+    const ops = require("../../utils/partner/operators");
+    await Promise.all(["inventory", "pricing"].map(name => ops.pulse(name,true)));
+    const report = await ops.overview();
+    assert.equal(report.inventory.status, "Active");
+    assert.equal(report.pricing.status, "Active");
+    assert.equal(report.counts.visible, 2);
+    assert.equal(report.counts.purchasable, 2);
     const listing = await models.Listing.findOne({ externalId: "1" });
     const product = () =>
       Product.findById(listing.product).select("+partnerListing");

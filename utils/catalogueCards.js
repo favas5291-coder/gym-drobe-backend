@@ -45,7 +45,7 @@ function cardPage(query) {
 // A card carries what the grid displays, including swatch and hover photos.
 // The direct product endpoint supplies the rest of its gallery and record.
 const projection = {
-  catalogueOnly: 1, _id: 1, name: 1, slug: 1, category: 1, subcategory: 1, brand: 1, gender: 1,
+  catalogueOnly: 1, previewStatus: 1, _id: 1, name: 1, slug: 1, category: 1, subcategory: 1, brand: 1, gender: 1,
   price: 1, discount: 1, badge: 1, sizes: 1, colors: 1, variants: 1, availabilityOptions: 1, stock: 1, stockStatus: 1,
   image: 1, isFeatured: 1, isBestSeller: 1, isTrending: 1, createdAt: 1, publishedAt: 1,
   "delivery.available": 1, isNew: { $ifNull: ["$isNewArrival", { $ifNull: ["$isNew", false] }] },

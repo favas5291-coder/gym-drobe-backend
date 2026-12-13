@@ -733,6 +733,7 @@ async function snapshot(body) {
     const {
       quote: reviewed,
       products,
+      retailSnapshots,
     } = await loadCheckoutReview({
       ...body,
       pincode: destination.pincode,
@@ -790,12 +791,10 @@ async function snapshot(body) {
         (item) => ({
           ...item,
 
-          sourcing:
-            snapshotProductSourcing(
-              sourceProducts.get(
-                String(item.product),
-              ),
-            ),
+          sourcing: {
+            ...snapshotProductSourcing(sourceProducts.get(String(item.product))),
+            ...retailSnapshots?.get(item),
+          },
         }),
       ), products, reviewed.pricing),
 
@@ -1110,7 +1109,12 @@ async function snapshot(body) {
     );
   }
 
-  await require("../../utils/partner/checkout").verifyPartnerItems([...rows.values()], [...products.values()]);
+  const retailSnapshots = await require("../../utils/partner/checkout").verifyPartnerItems(
+    [...rows.values()], [...products.values()], undefined, false, body.paymentMethod,
+  );
+  for (const [item, evidence] of retailSnapshots) {
+    Object.assign(item.sourcing, evidence);
+  }
 
   const method =
     body.deliveryMethod ??
@@ -3162,7 +3166,7 @@ async function finalizeCapturedPayment(
     const partnerItems = initial.items.filter(item => item.sourcing?.partnerListing);
     if (partnerItems.length && !paidOrder(initial) && !refunding(initial)) {
       const imported = await Product.find({ _id: { $in: partnerItems.map(item => item.product) } })
-        .select("+partnerListing").lean();
+        .select("+partnerListing +marketplaceAccount").lean();
       const resolved = new Map(imported.map(product => [String(product._id), String(product.partnerListing)]));
       try {
         if (partnerItems.some(item => resolved.get(String(item.product)) !== String(item.sourcing.partnerListing))) {

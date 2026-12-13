@@ -240,6 +240,14 @@ const kitSnapshotSchema = new mongoose.Schema(
 
 const sourcingSchema = new mongoose.Schema(
   {
+    // Trusted checkout evidence for the private purchasing queue only.
+    manualRetail: Boolean,
+    connection: { type: mongoose.Schema.Types.ObjectId, ref: "PartnerSource" },
+    supplier: { type: mongoose.Schema.Types.ObjectId, ref: "Supplier" },
+    variantId: { type: String, maxlength: 256 },
+    sourceUnitPaise: { type: Number, min: 1, validate: Number.isSafeInteger },
+    sourceCheckedAt: Date,
+    saleEnd: Date,
     partnerListing: { type: mongoose.Schema.Types.ObjectId, ref: "PartnerListing" },
     meeshoProductLink: {
       type: String,
@@ -1424,6 +1432,11 @@ orderSchema.index(
   {
     sparse: true,
   },
+);
+
+orderSchema.index(
+  { status: 1, "payment.status": 1, updatedAt: -1 },
+  { partialFilterExpression: { "items.sourcing.manualRetail": true } },
 );
 
 orderSchema.index({

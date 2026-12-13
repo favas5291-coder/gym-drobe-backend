@@ -14,7 +14,7 @@ function plain(value, max = 200) {
     .slice(0, max);
 }
 function stock(row) {
-  if (row.availability === false || row.availability === "out_of_stock")
+  if (require("./deferredStock").restriction(row) || row.availability === false || row.availability === "out_of_stock")
     return 0;
   if (
     !["string", "number"].includes(typeof row.stock) ||
@@ -111,12 +111,13 @@ function normalized(raw, source, overrides = {}, { preview = false } = {}) {
     if (keys.has(identity))
       throw Error("Ambiguous size and colour. Supply distinct offers.");
     keys.add(identity);
+    const restriction = require("./deferredStock").restriction(v);
     const status = statusOnly(v, source);
     // Zero in the numeric ledger means no counted inventory. Permission to order
     // one is a separate, locally consumable allowance, never a supplier quantity.
     // Missing quantities can produce a display-only draft. Keep the source
     // unknown and allocate no sellable stock. Checkout never uses preview mode.
-    const pending = preview && !status && v.stock == null &&
+    const pending = preview && !restriction && !status && v.stock == null &&
       v.availability !== false && v.availability !== "out_of_stock";
     if (pending) stockPending = true;
     const count = status || pending ? 0 : stock(v);
@@ -124,8 +125,8 @@ function normalized(raw, source, overrides = {}, { preview = false } = {}) {
       allowances.push({
         size,
         color,
-        available: v.availability,
-        remaining: v.availability && source.statusSales === true ? 1 : 0,
+        available: !restriction && v.availability,
+        remaining: !restriction && v.availability && source.statusSales === true ? 1 : 0,
       });
     const { active, comparison } = require("./offers");
     if (!active(raw, v))

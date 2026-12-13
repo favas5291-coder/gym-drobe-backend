@@ -29,15 +29,66 @@ function mayDisplay({row, product, source, job, supplier, state, reason, raw}) {
       "Confirm single-unit fulfilment or connect a quantity feed.", "Stock verification pending."].includes(reason));
 }
 
+// These are observations at the brand, separate from our local reservation
+// ledger. A true flag without a quantity never creates a unit for checkout.
+function observation(v) {
+  const restriction = require("./deferredStock").restriction(v);
+  if (restriction) return restriction;
+  if (v.availability === false || v.availability === "out_of_stock") return "sold";
+  if (v.stock != null) {
+    if (!/^\d+$/.test(String(v.stock))) return "unknown";
+    return Number(v.stock) > 0 ? "available" : "sold";
+  }
+  return v.availability === true ? "available" : "unknown";
+}
+
+function syncPreview({ product, source, raw, fields, display, mrpVerified, row, job, first }) {
+  if (!display) {
+    if (product.previewStatus) product.previewStatus = undefined;
+    return;
+  }
+  const pending = mrpVerified ? "stock" : "price";
+  if (!first && !source.syncStock) {
+    if (product.previewStatus) product.previewStatus.pending = pending;
+    else product.previewStatus = { pending, options: [], expires: 0 };
+    return;
+  }
+  // A replay of saved rows may not renew stock freshness.
+  const checked = Number(job.existingOnly ? row.lastVerified || 0 : job.observedAt || Date.now());
+  const lifetime = Math.max(15, Math.min(1440, source.interval || 0) * 2) * 60000;
+  const offers = raw.variants || [raw];
+  // Use the same validated labels and tuple order as the price normalizer.
+  const options = fields.variantPrices.map(({ color, size }, index) => ({
+    color, size, state: observation(offers[index]),
+  }));
+  product.previewStatus = { pending, expires: checked + lifetime, options };
+}
+
+function publicPreview(status) {
+  if (!["stock", "price"].includes(status?.pending)) return;
+  const fresh = Number.isFinite(status.expires) && status.expires > Date.now();
+  const options = fresh && Array.isArray(status.options) ? status.options.map(({size, color, state}) => ({
+    size: typeof size === "string" ? size : "",
+    color: typeof color === "string" ? color : "",
+    state: ["sold", "available", "preorder", "backorder"].includes(state) ? state : "unknown",
+  })) : [];
+  return { pending: status.pending, expires: fresh ? status.expires : 0, options };
+}
+
 const displayFields = new Set((
   "_id id slug name productCode description category subcategory gender brand material " +
   "image images colorImages videoUrl highlights specifications careInstructions whatsIncluded " +
   "sizes colors optionLabels tags searchAliases createdAt publishedAt isNew isNewArrival"
 ).split(" "));
 function customerView(product) {
-  if (!product.catalogueOnly) return product;
+  if (!product.catalogueOnly) {
+    if (!product.previewStatus) return product;
+    const { previewStatus, ...active } = product;
+    return active;
+  }
   const card = Object.fromEntries(Object.entries(product).filter(([k]) => displayFields.has(k)));
   return { ...card, catalogueOnly: true, purchasable: false, price: null,
-    stock: 0, stockStatus: "out-of-stock", delivery: { available: false } };
+    previewStatus: publicPreview(product.previewStatus),
+    stock: 0, stockStatus: "verification-pending", delivery: { available: false } };
 }
-module.exports = { visible, authorized, mayDisplay, customerView };
+module.exports = { visible, authorized, mayDisplay, customerView, syncPreview };

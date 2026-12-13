@@ -128,6 +128,7 @@ app.get("/api/health", (req, res) => {
 app.use("/api/reminders",reminders.router);
 app.use("/api/products", productRoutes);
 if (process.env.PARTNER_IMPORT_ENABLED === "true") {
+  app.use("/api/admin/manual-fulfilment", require("./routes/manualFulfilment"));
   app.use("/api/admin/partner-imports", require("./routes/partnerRoutes").router());
   app.use("/api/supplier-prices", require("./routes/supplierPriceRoutes").supplier());
 }
@@ -332,7 +333,9 @@ async function boot() {
   await initializeIndexes([
     ...Object.values(require("./models/ShoppingReminder")),
     Brand,
-    ...(process.env.PARTNER_IMPORT_ENABLED === "true" ? [...Object.values(require("./models/PartnerImport")), require("./models/SupplierPriceRequest")] : []),
+    ...(process.env.PARTNER_IMPORT_ENABLED === "true" ? [...Object.values(require("./models/PartnerImport")), ...Object.values(require("./models/ManualFulfilment")), require("./models/SupplierPriceRequest")] : []),
+    ...(process.env.PARTNER_IMPORT_ENABLED === "true" && process.env.MARKETPLACE_ENABLED !== "true"
+      ? [require("./models/Order")] : []),
     SupportTicket,
     Supplier,
     KitTemplate,

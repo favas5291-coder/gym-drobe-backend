@@ -1,5 +1,5 @@
 "use strict";
-const { hundredths } = require("./pricing");
+const { hundredths, restrictedPrice } = require("./pricing");
 
 function windowOf(raw, variant) {
   const start = variant.saleStart ?? raw.saleStart;
@@ -13,7 +13,8 @@ function active(raw, v, now = Date.now()) {
 }
 // Never borrow a parent compare-at price for a differently priced option.
 function comparison(raw, v, rule, selling, now = Date.now()) {
-  if (!rule.autoOffers || !active(raw, v, now)) return null;
+  if (!rule.autoOffers || !active(raw, v, now) || restrictedPrice(raw, v) ||
+      !Number.isSafeInteger(selling) || selling <= 0) return null;
   const list =
     v.regularPrice ??
     v.compare_at_price ??
