@@ -80,6 +80,40 @@ function startPartnerWorker() {
               },
             },
           ]);
+          // A read-only source audit. Do not apply approvals, call suppliers or log item data.
+          for (const c of gates) {
+            if (c.platform !== "shopify") continue;
+            const count = {
+              products: 0,
+              explicit: 0,
+              variants: 0,
+              verifiedVariants: 0,
+              compareCandidates: 0,
+              incomplete: 0,
+            };
+            for await (const item of Listing.find({ connection: c._id })
+              .select("source")
+              .lean()
+              .cursor({ batchSize: 50 })) {
+              const raw = item.source;
+              count.products++;
+              if (!raw?.variants?.length) {
+                count.incomplete++;
+                continue;
+              }
+              count.variants += raw.variants.length;
+              if (raw.variants.every((v) => Number(v?.regularPrice) > 0))
+                count.compareCandidates++;
+              try {
+                const result = require("./mrp").stats(raw, {});
+                count.verifiedVariants += raw.variants.length - result.missing;
+                if (result.verified) count.explicit++;
+              } catch {
+                count.incomplete++;
+              }
+            }
+            console.info("MRP evidence check", JSON.stringify(count));
+          }
           const flags = await Promise.all(
             gates.map(async (c) => ({
               platform: c.platform,

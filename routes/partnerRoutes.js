@@ -65,6 +65,9 @@ const publicConfig = (s) => ({
     Date.now() - new Date(s.lastSuccess).getTime() >
       Math.max(s.interval || 5, 5) * 120000,
   mrpRequired: s.mrpRequired,
+  mrpAutomation:require("../utils/partner/mrpFeed").summary(s.mrpDraft||s.mrpPolicy),
+  mrpDraftStatus:s.mrpDraft?.check,
+  sheetsAccount:process.env.PARTNER_SHEETS_CLIENT_EMAIL||"",
   dispatchConfirmed: s.dispatchConfirmed,
   statusSales: s.statusSales, repairEnabled:s.repairEnabled,
   categoryMap: s.categoryMap,
@@ -223,6 +226,7 @@ function router() {
       }
       if (!(await Supplier.exists({ _id: input.supplier })))
         throw bad("Choose an existing supplier.");
+      if(input.mrpRequired===false)throw bad("Use a documented product rule in MRP automation.");
       const values = settings(input),
         feed = input.feed ? secureUrl(input.feed, origin) : "";
       const source = await Connection.findOneAndUpdate(
@@ -331,6 +335,7 @@ function router() {
     handle(async (req) => {
       const s = await sourceFor(req.params.id),
         values = settings(req.body);
+      if(s.mrpRequired && values.mrpRequired===false)throw bad("Use a documented product rule in MRP automation.");
       for (const [k, v] of Object.entries(
         require("./pricingRoutes").rules(s),
       )) {

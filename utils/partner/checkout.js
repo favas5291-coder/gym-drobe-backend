@@ -46,6 +46,9 @@ async function verifyPartnerItems(
         .lean();
       if (!source || source.paused || !(await readySupplier(source.supplier)))
         throw unavailable();
+      if (source.mrpPolicy?.mode === "feed" && source.lastError)
+        throw unavailable();
+      await require("./mrpFeed").attach(source, { failClosed: true });
       const current = await require("./adapters").liveProduct(
         source,
         listing,
@@ -65,6 +68,7 @@ async function verifyPartnerItems(
       const live = normalized(current, source, listing.overrides).fields;
       if (
         source.mrpRequired &&
+        !require("./mrp").exempt(source, current) &&
         live.variantPrices.some((v) => v.mrpUnitAmount == null)
       )
         throw unavailable();
