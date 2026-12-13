@@ -638,6 +638,21 @@ async function processJob(job, reader, role) {
   if (job.staged && job.observedAt &&
       (Date.now() - job.observedAt > 300000 ||
        job.observedRevision !== (source.configurationRevision || 0))) {
+    // An unconsumed sitemap batch can be refreshed at its exact cursor.
+    // Only undo the cycle marker for the discarded, uncommitted page.
+    if (job.discoveryMethod === "sitemap" && job.staged.discoveryMethod === "sitemap" &&
+        !job.offset && !job.existingOnly && job.cursor?.startsWith("{") &&
+        job.observedRevision === (source.configurationRevision || 0)) {
+      const digest=job.staged.next
+        ? crypto.createHash("sha256").update(String(job.staged.next)).digest("hex")
+        : null;
+      await Job.updateOne(fence(job), {
+        ...(digest ? {$pull:{visited:digest}} : {}),
+        $set:{staged:null,status:"queued",lease:null,leaseUntil:null,due:new Date(),
+          scanError:"Refreshing the interrupted batch from the brand."}
+      });
+      return;
+    }
     await mongoose.connection.transaction(async session => {
       const retired = await Job.updateOne(fence(job), { $set: {
         active: false, status: "partial", staged: null, lease: null, leaseUntil: null,

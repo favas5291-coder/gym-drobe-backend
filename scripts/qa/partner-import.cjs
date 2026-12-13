@@ -118,6 +118,27 @@ const item = (id, stock = 3, price = 1000) => ({
     assert.equal(job.imported, 2);
     assert.equal(job.published, 2);
     assert.equal(await Product.countDocuments({ isActive: true }), 2);
+    // Simulate a private sitemap scan sleeping between the producer and consumer.
+    const cursor = JSON.stringify({pages:["/products/shirt"]});
+    const next = JSON.stringify({pages:["/products/jeans"]});
+    const delayed = await models.Job.create({
+      connection:c._id, mode:"sync", status:"queued", active:true, due:new Date(0),
+      cursor, page:100, discovered:294, discoveryMethod:"sitemap",
+      staged:{discoveryMethod:"sitemap",rows:[item("stale")],next},
+      visited:["earlier",crypto.createHash("sha256").update(next).digest("hex")],
+      observedAt:new Date(0),observedRevision:0,
+    });
+    await tick(reader,"pricing");
+    const resumed=await models.Job.findById(delayed._id).select("+visited").lean();
+    assert.equal(resumed.active,true);
+    assert.equal(resumed.cursor,cursor);
+    assert.equal(resumed.discovered,294);
+    assert.equal(resumed.page,100);
+    assert.equal(resumed.staged,null);
+    assert.deepEqual(resumed.visited,["earlier"]);
+    assert.equal(await Product.countDocuments(),2);
+    await models.Job.deleteOne({_id:delayed._id});
+    console.log("PASS expired sitemap batch requeued at saved cursor without activating stale offers.");
     // A deployment delayed consumption. Retire this job and let the
     // inventory scheduler refresh rather than publishing stale observations.
     const expired = await enqueue(c._id);
