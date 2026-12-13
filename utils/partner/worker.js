@@ -195,7 +195,8 @@ async function applyItem(raw, source, job, session, batch, entry) {
   row.canonical = canonical;
   row.lastSeen = job._id;
   if (raw.discontinued === true) {
-    if (product?.isActive) {
+    if (product?.isActive || product?.catalogueOnly) {
+      product.catalogueOnly = false;
       product.isActive = false;
       await product.validate();
       batch.changed.push(product);
@@ -236,9 +237,11 @@ async function applyItem(raw, source, job, session, batch, entry) {
       return row.problem ? "review" : "skipped";
     }
   }
-  let fields, pricingDetails;
+  let fields, pricingDetails, stockPending;
   try {
-    ({ fields, pricingDetails } = normalized(raw, source, row.overrides));
+    ({ fields, pricingDetails, stockPending } = normalized(raw, source, row.overrides, {
+      preview: require("./storeVisibility").authorized(source) && !batch.supplier?.marketplaceAccount,
+    }));
   } catch (error) {
     if (product) {
       // A confirmed lower ceiling immediately withdraws the listing. Transport
@@ -246,7 +249,8 @@ async function applyItem(raw, source, job, session, batch, entry) {
       if (!/exceeds (?:the supplied )?MRP/i.test(error.message)) throw error;
       const decision = require("./publication").decide(row,product,source,job,error.message);
       row.publicationState = decision.state;
-      if (product.isActive) {
+      if (product.isActive || product.catalogueOnly) {
+        product.catalogueOnly = false;
         product.isActive = false;
         product.offerUntil = 0;
         await product.validate();
@@ -310,7 +314,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
       isActive: false,
     });
   }
-  const before = fieldsOf(product, [...Object.keys(fields), "isActive"]);
+  const before = fieldsOf(product, [...Object.keys(fields), "isActive", "catalogueOnly"]);
   // Treat a manual change to any price component as one protected price group.
   const editedPrice =
     !first &&
@@ -410,7 +414,8 @@ async function applyItem(raw, source, job, session, batch, entry) {
   );
   const supplier = batch.supplier;
   let reason = "";
-  if (statusBlocked)
+  if (stockPending) reason = "Stock verification pending.";
+  else if (statusBlocked)
     reason = "Confirm single-unit fulfilment or connect a quantity feed.";
   else if (!mrpVerified) reason = "A verified MRP is missing.";
   else if (!raw.inventoryUrl)
@@ -445,7 +450,17 @@ async function applyItem(raw, source, job, session, batch, entry) {
       reason =
         "Check the supplier account, accepted terms, authorized brand and category.";
   }
+  if (raw.publicationRestricted === true) reason = "Publication restricted.";
   const decision = require("./publication").decide(row,product,source,job,reason);
+  const display = require("./storeVisibility").mayDisplay({
+    row, product, source, job, supplier, state:decision.state, reason, raw,
+  });
+  if (display || product.catalogueOnly) product.catalogueOnly = display;
+  if (display) {
+    product.offerUntil = undefined;
+    product.offerStarted = undefined;
+    if (!before.catalogueOnly && !before.isActive) job.previews++;
+  }
   row.publicationState = decision.state;
   product.isActive = decision.active;
   if (decision.active && row.publicationHold) row.publicationHold = false;
@@ -454,7 +469,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
     await product.validate();
     batch.changed.push(product);
   }
-  const after = fieldsOf(product, [...Object.keys(fields), "isActive"]);
+  const after = fieldsOf(product, [...Object.keys(fields), "isActive", "catalogueOnly"]);
   row.product = product._id;
   if (first || updatePrice) row.pricingDetails = pricingDetails;
   row.unitProfitPaise = require("./pricing").listingProfit(
@@ -755,7 +770,8 @@ async function processJob(job, reader) {
         locked.offset = end;
         locked.leaseUntil = new Date(Date.now() + 60000);
         await locked.save({ session });
-      });
+        return batch.changed.length;
+      }).then(changes => { if (changes) require("../publicSearch").invalidate(); });
     } catch (error) {
       if (
         error.errorLabels?.length ||

@@ -40,7 +40,9 @@ const connection = new Schema(
     mrpDraft: mixed,
     verifiedMrps: {type:Map,of:Number},
     // Content rights are independent of fulfilment and price evidence.
+    awaitingPublication: Boolean,
     cataloguePermission: {
+      showPending: Boolean,
       approvedBy: id,
       approvedAt: Date,
       supplier: id,
@@ -82,6 +84,7 @@ const job = new Schema(
     visited: { type: [String], select: false },
     cursor: String,
     staged: mixed,
+    previews: { type:Number, default:0 },
     remaining:Boolean,
     activeOnly:Boolean,
     catalogue: mixed,

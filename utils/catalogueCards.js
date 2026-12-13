@@ -1,3 +1,4 @@
+const { visible, customerView } = require("./partner/storeVisibility");
 const { Types } = require("mongoose");
 const Product = require("../models/Product");
 const { reviewSummaryLookup, publicReviewSummary } = require("./publicReviewSummary");
@@ -26,7 +27,7 @@ function cardPage(query) {
       (brand !== undefined && (typeof brand !== "string" || !brand.trim() ||
         brand.length > 100 || /[\x00-\x1f\x7f]/.test(brand))) ||
       (gender !== undefined && !genders.has(gender))) throw invalidRequest();
-  const match = { isActive: true };
+  const match = { ...visible };
   // Literal equality only. Department aliases, multi-select and fuzzy search
   // continue through the full catalogue's existing client filtering.
   if (category) match.category = category.trim();
@@ -44,7 +45,7 @@ function cardPage(query) {
 // A card carries what the grid displays, including swatch and hover photos.
 // The direct product endpoint supplies the rest of its gallery and record.
 const projection = {
-  _id: 1, name: 1, slug: 1, category: 1, subcategory: 1, brand: 1, gender: 1,
+  catalogueOnly: 1, _id: 1, name: 1, slug: 1, category: 1, subcategory: 1, brand: 1, gender: 1,
   price: 1, discount: 1, badge: 1, sizes: 1, colors: 1, variants: 1, availabilityOptions: 1, stock: 1, stockStatus: 1,
   image: 1, isFeatured: 1, isBestSeller: 1, isTrending: 1, createdAt: 1, publishedAt: 1,
   "delivery.available": 1, isNew: { $ifNull: ["$isNewArrival", { $ifNull: ["$isNew", false] }] },
@@ -61,7 +62,7 @@ const projection = {
 function catalogueCardPipeline({ match, cursor, limit }) {
   // Product validation and all stock mutations maintain stock as the sum of
   // variant quantities. Match the grid's in-stock first, then featured sort.
-  const available = { $and: [{ $or: [{ $gt: ["$stock", 0] }, { $in: [1, { $ifNull: ["$availabilityOptions.remaining", []] }] }] }, { $ne: ["$stockStatus", "out-of-stock"] }] };
+  const available = { $and: [{ $ne:["$catalogueOnly",true] }, { $or: [{ $gt: ["$stock", 0] }, { $in: [1, { $ifNull: ["$availabilityOptions.remaining", []] }] }] }, { $ne: ["$stockStatus", "out-of-stock"] }] };
   const stages = [
     { $set: { cardRank: { $add: [{ $cond: [available, 2, 0] }, { $cond: ["$isFeatured", 1, 0] }] } } },
   ];
@@ -89,7 +90,7 @@ async function readCatalogueCards(query) {
   const last = rows.at(-1);
   const nextCursor = more ? last.cardRank + "." + last._id : null;
   const products = rows.map(({ cardRank, summary, ...card }) => ({
-    ...card, id: String(card._id), ...publicReviewSummary(summary),
+    ...customerView(card), id: String(card._id), ...publicReviewSummary(summary),
   }));
   return { success: true, view: "cards", ...(page.placement ? { placement: page.placement } : {}), count: products.length, total: totals[0]?.count || 0, products, nextCursor };
 }

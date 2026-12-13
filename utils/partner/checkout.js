@@ -47,6 +47,7 @@ async function verifyPartnerItems(
   reader = read,
   afterPayment = false,
 ) {
+  if (products.some(p => p.catalogueOnly)) throw unavailable();
   const byProduct = new Map(
     products.filter((p) => p.partnerListing).map((p) => [String(p._id), p]),
   );
@@ -55,7 +56,7 @@ async function verifyPartnerItems(
     for (const product of byProduct.values()) {
       const listing = await Listing.findById(product.partnerListing).lean();
       if (
-        !listing?.source?.inventoryUrl ||
+        product.isActive === false || !listing?.source?.inventoryUrl ||
         listing.discontinued ||
         listing.problem ||
         listing.overrides?.unpublish

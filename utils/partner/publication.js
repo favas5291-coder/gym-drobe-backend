@@ -26,6 +26,7 @@ function decide(row, product, source, job, reason) {
           ? "approval"
           : "blocked",
     };
+  if (source.awaitingPublication) return { active:false, state:"approval" };
   if (product.isActive) return { active: true, state: "published" };
   // A verified supplier submission can clear a system hold only with the
   // saved release policy. Legacy holds with no recorded state need approval.

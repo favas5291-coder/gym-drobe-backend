@@ -649,6 +649,7 @@ const productSchema = new mongoose.Schema(
       index: true,
     },
 
+    catalogueOnly: Boolean,
     partnerArchived: {type:Boolean, select:false},
     partnerListing: { type: mongoose.Schema.Types.ObjectId, ref: "PartnerListing", select: false },
     marketplaceAccount: { type: mongoose.Schema.Types.ObjectId, ref: "MarketplaceAccount", select: false, index: true },
