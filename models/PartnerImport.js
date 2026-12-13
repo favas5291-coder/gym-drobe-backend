@@ -85,6 +85,7 @@ const job = new Schema(
     cursor: String,
     discoveryMethod: String,
     discoverySkipped: Number,
+    discoveryReasons: mixed,
     staged: mixed,
     observedAt: Date,
     observedRevision: Number,

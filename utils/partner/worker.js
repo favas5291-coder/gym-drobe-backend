@@ -716,7 +716,7 @@ async function processJob(job, reader, role) {
       $set: {
         ...(Number.isSafeInteger(data.total) ? { expected: data.total } : {}),
         ...(data.discoveryMethod ? { discoveryMethod:data.discoveryMethod,
-          discoverySkipped:data.skipped || 0 } : {}),
+          discoveryReasons:data.reasons, discoverySkipped:data.skipped || 0 } : {}),
         scanError: "",
         attempts: 0,
         staged: data,
@@ -873,12 +873,15 @@ async function processJob(job, reader, role) {
   }
   const current = await Job.findOne(fence(job)).select("-staged -visited").lean();
   if (!current) return;
-  if (current.discoveryMethod === "sitemap" && (current.page < 4 || current.page % 25 === 0 || !job.staged.next)) {
-    console.info("Sitemap checkpoint",JSON.stringify({page:current.page, candidates:current.expected,
+  if (current.discoveryMethod === "sitemap" && (current.page < 4 || current.page % 10 === 0 || !job.staged.next)) {
+    console.info("Sitemap checkpoint",JSON.stringify({key:require("./discoveryReport").key(source._id),
+      reasons:current.discoveryReasons,page:current.page,candidates:current.expected,
       observedBatchVariants:job.staged.rows.reduce((n,r)=>n+(r.variants?.length||0),0),
       discovered:current.discovered, imported:current.imported, failed:current.failed,
       skipped:current.discoverySkipped, held:current.review, awaitingApproval:!!source.awaitingPublication}));
   }
+  if (current.discoveryMethod==="sitemap" && (!job.staged.next || current.page % 50 === 3))
+    await require("./discoveryReport").report(source).catch(()=>console.warn("Discovery audit deferred."));
   if (current.offset < job.staged.rows.length || job.staged.next) {
     const advance = current.offset === job.staged.rows.length;
     await Job.updateOne(fence(job), {
@@ -1146,7 +1149,7 @@ async function tick(reader, role = "combined") {
           new Date(Math.max(next.getTime(), Date.now() + delay));
       }
       if (source.platform === "shopify" && !source.lastSuccess)
-        console.warn("Initial catalogue check",JSON.stringify({status:held.status,page:held.page,
+        console.warn("Initial catalogue check",JSON.stringify({key:require("./discoveryReport").key(source._id),issue:require("./discoveryReport").problem(source.lastError),status:held.status,page:held.page,
           http:e.httpStatus,restricted:e.code==="ROBOTS_DENIED",attempt:held.attempts}));
       held.scanError = source.lastError;
       held.due = new Date(Date.now() + delay);

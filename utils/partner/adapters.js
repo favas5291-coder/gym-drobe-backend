@@ -422,6 +422,10 @@ async function liveProduct(source, listing, reader = read, discovery = false) {
       for (const [i, v] of product.variants.entries()) {
         const live = byId.get(v.id),
           original = (data.product || data).variants[i];
+        if (discovery && original.price_currency !== "INR")
+          throw Error("Cannot verify market currency.");
+        if (discovery && live && live.price !== require("./pricing").hundredths(v.sourcePrice, "price", 1e10))
+          throw Error("Cannot verify price match.");
         if (
           !live ||
           (discovery && (!Number.isSafeInteger(v.id) || original.product_id !== product.id ||

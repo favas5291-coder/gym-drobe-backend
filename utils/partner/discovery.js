@@ -119,6 +119,27 @@ async function sitemap(source, cursor, reader) {
   state.done ??= [];
   state.found ??= 0;
   state.skipped ??= 0;
+  state.reasons ??= {};
+  function skip(error) {
+    const reason =
+      error.code === "ROBOTS_DENIED"
+        ? "policy"
+        : error.httpStatus
+          ? "http" + error.httpStatus
+          : /currency/.test(error.message)
+            ? "currency"
+            : /price match/.test(error.message)
+              ? "priceMismatch"
+              : /variant/.test(error.message)
+                ? "variant"
+                : /Moved|Unmatched/.test(error.message)
+                  ? "identity"
+                  : error instanceof SyntaxError
+                    ? "invalidResponse"
+                    : "unverifiedOffer";
+    state.reasons[reason] = (state.reasons[reason] || 0) + 1;
+    state.skipped++;
+  }
   if (state.pending)
     return require("./collectionPages").collectionPage(
       source,
@@ -155,7 +176,7 @@ async function sitemap(source, cursor, reader) {
           reader,
           structured,
         );
-      state.skipped++;
+      skip(e);
     }
   }
   const rows = [];
@@ -192,7 +213,7 @@ async function sitemap(source, cursor, reader) {
         )
       )
         throw e;
-      state.skipped++;
+      skip(e);
     }
   }
   const more = state.maps.length || state.pages.length;
@@ -206,6 +227,7 @@ async function sitemap(source, cursor, reader) {
     rows,
     discoveryMethod: "sitemap",
     skipped: state.skipped,
+    reasons: state.reasons,
     ...(source.platform === "shopify" && !state.maps.length
       ? { total: state.checked + state.pages.length }
       : {}),
