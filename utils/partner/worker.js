@@ -691,7 +691,7 @@ async function processJob(job, reader, role) {
     );
     if (!job.existingOnly) await require("./media").enrich(source, data.rows, reader, Listing);
     if (
-      !job.page &&
+      !job.discovered &&
       !source.brand &&
       data.rows[0]?.brand &&
       source.name === new URL(source.origin).hostname
@@ -715,6 +715,8 @@ async function processJob(job, reader, role) {
       ...(nextDigest ? { $push: { visited: nextDigest } } : {}),
       $set: {
         ...(Number.isSafeInteger(data.total) ? { expected: data.total } : {}),
+        ...(data.discoveryMethod ? { discoveryMethod:data.discoveryMethod,
+          discoverySkipped:data.skipped || 0 } : {}),
         scanError: "",
         attempts: 0,
         staged: data,
@@ -871,6 +873,12 @@ async function processJob(job, reader, role) {
   }
   const current = await Job.findOne(fence(job)).select("-staged -visited").lean();
   if (!current) return;
+  if (current.discoveryMethod === "sitemap" && (current.page < 4 || current.page % 25 === 0 || !job.staged.next)) {
+    console.info("Sitemap checkpoint",JSON.stringify({page:current.page, candidates:current.expected,
+      observedBatchVariants:job.staged.rows.reduce((n,r)=>n+(r.variants?.length||0),0),
+      discovered:current.discovered, imported:current.imported, failed:current.failed,
+      skipped:current.discoverySkipped, held:current.review, awaitingApproval:!!source.awaitingPublication}));
+  }
   if (current.offset < job.staged.rows.length || job.staged.next) {
     const advance = current.offset === job.staged.rows.length;
     await Job.updateOne(fence(job), {
@@ -897,7 +905,7 @@ async function processJob(job, reader, role) {
     current.expected != null &&
     current.discovered !== current.expected;
   const partial =
-    mismatch ||
+    !!current.discoverySkipped || mismatch ||
     (current.mode !== "retry" &&
       !current.discovered &&
       !current.sourceEtag &&
@@ -922,7 +930,7 @@ async function processJob(job, reader, role) {
             ? {
                 issues: [
                   ...current.issues,
-                  mismatch
+                  current.discoverySkipped ? current.discoverySkipped+" sitemap entries could not be verified." : mismatch
                     ? "Unique product count differs from the supplied catalogue total."
                     : "No structured products found. Connect an authorized catalogue feed.",
                 ],
@@ -1137,6 +1145,9 @@ async function tick(reader, role = "combined") {
         source.nextRun = !next || source.paused ? null :
           new Date(Math.max(next.getTime(), Date.now() + delay));
       }
+      if (source.platform === "shopify" && !source.lastSuccess)
+        console.warn("Initial catalogue check",JSON.stringify({status:held.status,page:held.page,
+          http:e.httpStatus,restricted:e.code==="ROBOTS_DENIED",attempt:held.attempts}));
       held.scanError = source.lastError;
       held.due = new Date(Date.now() + delay);
       held.lease = null;

@@ -283,7 +283,7 @@ test("EMI, down payments and conditional coupons cannot become a retail quote", 
 });
 test("display commitment requires current exact matches and never authorizes checkout", () => {
   const { syncPreview, customerView } = require("../utils/partner/storeVisibility");
-  const origin = "https://coitonic.com";
+  const origin = "https://second-brand.example";
   const c = {...source,origin,supplier:"s",syncPrice:true,syncStock:true,autoPublish:true,
     releaseWhenReady:true,autoOffers:true,interval:5,
     cataloguePermission:{origin,supplier:"s",approvedAt:new Date(),showPending:true}};
@@ -306,6 +306,7 @@ test("display commitment requires current exact matches and never authorizes che
   productDoc.previewStatus.retailUntil=Date.now()-100;
   assert.equal(customerView(productDoc).previewStatus.options[0].retailPaise,undefined);
   for(const denied of [{reason:"Official variant prices disagree."},{row:{publicationHold:true}},
+    {source:{...c,supplier:"other"}},{source:{...c,cataloguePermission:null}},
     {source:{...c,syncPrice:false}},{source:{...c,priceMode:"percentage"}},
     {source:{...c,releaseWhenReady:false}},{job:{existingOnly:true}}]){
     syncPreview({...input,...denied});

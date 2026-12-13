@@ -3,7 +3,7 @@ const { quote, restrictedPrice } = require("./pricing");
 
 // Explicit owner policy for displaying retail prices while ordering is
 // suspended. No MRP exemption, sale permission or supplier agreement.
-const approvedOrigins = new Set(["https://coitonic.com"]);
+const { authorized } = require("./storeVisibility");
 
 function commitment({source, row, raw, prices, pricingDetails, mrpVerified, reason, until}) {
   const now = Date.now();
@@ -20,7 +20,7 @@ function commitment({source, row, raw, prices, pricingDetails, mrpVerified, reas
   // For a missing ceiling require both an approved display policy and
   // independent, current page confirmation of every Shopify variant.
   if (!mrpVerified) {
-    if (!approvedOrigins.has(source.origin) || !source.autoPublish || !source.releaseWhenReady ||
+    if (!authorized(source) || !source.autoPublish || !source.releaseWhenReady ||
         source.platform !== "shopify" || source.priceMode !== "smart99" ||
         source.pricingBasis === "supplierCost" || row.overrides?.price != null ||
         raw.pageMrp?.version !== 2 || !require("./pageMrp").corroborated(raw, source, now)) return;
