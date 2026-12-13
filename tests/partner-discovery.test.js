@@ -124,3 +124,119 @@ test("provider throttling and private access errors do not trigger alternate req
     assert.equal(calls, 1);
   }
 });
+
+test("Shopify 404 recovers through exact INR page offers and Ajax with fresh evidence", async () => {
+  const source = {
+    origin: "https://page-offers.example",
+    platform: "shopify",
+    priceMode: "smart99",
+    currency: "INR",
+    repairEnabled: true,
+  };
+  const url = source.origin + "/products/shirt";
+  const offer = {
+    "@type": "Offer",
+    sku: "BLUE-S",
+    priceCurrency: "INR",
+    price: "599.00",
+    url: url + "?variant=2",
+  };
+  const ajax = {
+    url: "/products/shirt",
+    title: "Shirt",
+    vendor: "Vendor",
+    id: 1,
+    handle: "shirt",
+    images: ["//cdn.shopify.com/shirt.jpg"],
+    options: [{ name: "Size" }],
+    variants: [
+      { id: 2, sku: "BLUE-S", price: 59900, option1: "S", available: false },
+    ],
+  };
+  const reader = async (_, address) => {
+    if (address === url + ".json")
+      throw Object.assign(Error("missing"), { httpStatus: 404 });
+    const data = {
+      "/robots.txt": "User-agent: *\nAllow: /",
+      "/sitemap.xml": "<urlset><url><loc>" + url + "</loc></url></urlset>",
+      "/products/shirt":
+        '<script type="application/ld+json">' +
+        JSON.stringify({ "@type": "Product", url, offers: [offer] }) +
+        "</script>",
+      "/products/shirt.js": JSON.stringify(ajax),
+    };
+    return { buffer: Buffer.from(data[new URL(address).pathname]) };
+  };
+  const result = await require("../utils/partner/discovery").sitemap(
+    source,
+    null,
+    reader,
+  );
+  const row = result.rows[0];
+  assert.equal(row.variants[0].availability, false);
+  assert.equal(row.variants[0].sourcePrice, "599.00");
+  assert.deepEqual(row.pageMrp.values, []);
+  offer.priceValidUntil = "2023-09-30";
+  await assert.rejects(
+    require("../utils/partner/adapters").liveProduct(
+      source,
+      { source: row },
+      reader,
+    ),
+    /Cannot verify/,
+  );
+});
+
+test("a confirmed Shopify pair can commit the price only for an approved brand, never supply MRP", () => {
+  const { commitment } = require("../utils/partner/retailDisplay");
+  const { fingerprint } = require("../utils/partner/pageMrp");
+  const origin = "https://pair.example";
+  const source = {
+    origin,
+    supplier: "one",
+    cataloguePermission: {
+      showPending: true,
+      approvedAt: new Date(),
+      supplier: "one",
+      origin,
+    },
+    autoPublish: true,
+    releaseWhenReady: true,
+    syncPrice: true,
+    platform: "shopify",
+    priceMode: "smart99",
+    currency: "INR",
+    dispatchConfirmed: true,
+  };
+  const raw = {
+    id: 1,
+    url: origin + "/products/shirt",
+    sitemapProduct: true,
+    currency: "INR",
+    inventoryUrl: "/products/shirt.json",
+    fulfillmentReady: true,
+    variants: [{ id: 2, sku: "X", sourcePrice: 599 }],
+  };
+  raw.offerProof = { checkedAt: Date.now(), key: fingerprint(raw) };
+  const input = {
+    source,
+    row: {},
+    raw,
+    reason: "A verified MRP is missing.",
+    prices: [{ customerUnitAmount: 69900 }],
+    pricingDetails: [{ sellingPaise: 69900 }],
+    until: Date.now() + 50000,
+  };
+  assert.equal(commitment(input), input.until);
+  assert.equal(raw.mrp, undefined);
+  assert.equal(
+    commitment({ ...input, source: { ...source, awaitingPublication: true } }),
+    undefined,
+  );
+  assert.equal(
+    commitment({ ...input, source: { ...source, supplier: "two" } }),
+    undefined,
+  );
+  raw.variants[0].sku = "changed";
+  assert.equal(commitment(input), undefined);
+});

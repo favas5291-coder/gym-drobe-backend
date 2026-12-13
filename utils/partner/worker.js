@@ -34,8 +34,10 @@ const same = (a, b) =>
 // Page cache timestamps and failed evidence probes are operational metadata.
 // Continue saving the cache, but only audit changed product or MRP values.
 function comparableSource(source) {
-  if (!source?.pageMrp) return source;
-  const { pageMrp, ...rest } = source;
+  if (!source?.pageMrp && !source?.offerProof) return source;
+  const { pageMrp, offerProof, ...rest } = source;
+  if (offerProof) rest.offerProof = {key:offerProof.key};
+  if (!pageMrp) return rest;
   if (pageMrp.values?.length) rest.pageMrp = { values: pageMrp.values };
   if (pageMrp.conflicts?.length) rest.pageMrp = { ...rest.pageMrp, conflicts: pageMrp.conflicts };
   return rest;

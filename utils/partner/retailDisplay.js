@@ -18,13 +18,20 @@ function commitment({source, row, raw, prices, pricingDetails, mrpVerified, reas
         (d.profitPaise != null && d.profitPaise <= 0))) return;
 
   // For a missing ceiling require both an approved display policy and
-  // independent, current page confirmation of every Shopify variant.
+  // current, corroborated evidence for every Shopify variant.
   if (!mrpVerified) {
     if (!authorized(source) || !source.autoPublish || !source.releaseWhenReady ||
         source.platform !== "shopify" || source.priceMode !== "smart99" ||
-        source.pricingBasis === "supplierCost" || row.overrides?.price != null ||
-        raw.pageMrp?.version !== 2 || !require("./pageMrp").corroborated(raw, source, now)) return;
-    until = Math.min(until,raw.pageMrp.expires);
+        source.pricingBasis === "supplierCost" || row.overrides?.price != null) return;
+    const {usable,fingerprint,corroborated}=require("./pageMrp");
+    const proof=raw.offerProof;
+    if (raw.pageMrp?.version === 2 && corroborated(raw,source,now))
+      until = Math.min(until,raw.pageMrp.expires);
+    else if (raw.sitemapProduct && Number.isSafeInteger(proof?.checkedAt) &&
+      proof.checkedAt<=now && now-proof.checkedAt<900000 && usable(raw,source) &&
+      proof.key === fingerprint(raw))
+      until = Math.min(until,proof.checkedAt+900000);
+    else return;
     for (const [i,v] of raw.variants.entries()) {
       if (restrictedPrice(raw,v) || quote({sourcePrice:v.sourcePrice, currency:raw.currency,
           priceMode:"smart99"}).sellingPaise !== prices[i].customerUnitAmount) return;

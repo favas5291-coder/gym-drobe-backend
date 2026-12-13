@@ -172,6 +172,12 @@ function extract(html, row, now = Date.now()) {
           )
             continue;
           for (const p of node.hasVariant) inspect(p);
+        } else if (node?.["@type"] === "Product" && node.url === row.url && Array.isArray(node.offers)) {
+          // A parent SKU, description or MRP may belong to the default option only.
+          // Bind each child offer to its own SKU and exact variant URL.
+          if (restrictedPrice(node)) continue;
+          for (const offer of node.offers)
+            inspect({"@type":"Product",sku:offer?.sku,url:offer?.url,offers:offer});
         } else inspect(node);
       }
     }
@@ -215,6 +221,7 @@ async function enrichPrices(source, rows, reader, cache) {
         (!source.syncPrice && (exempt(source, row) || stats(row, source).verified))
       )
         continue;
+      if (row.offerPage && corroborated(row,source,now)) continue;
       const saved = cache.get(String(row.id))?.pageMrp;
       if (saved && saved.key === fingerprint(row)) {
         row.pageMrp = saved;
@@ -255,4 +262,4 @@ async function enrichPrices(source, rows, reader, cache) {
     }
   }
 }
-module.exports = { corroborated, extract, readCache, verifyLive, enrichPrices };
+module.exports = { fingerprint, usable, corroborated, extract, readCache, verifyLive, enrichPrices };
