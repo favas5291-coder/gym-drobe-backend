@@ -54,3 +54,14 @@ test("short schedules meet the 3 AM India recovery run and manual schedules stay
   assert.equal(afterScan(5,start,start+2000).toISOString(),"2026-12-10T21:30:00.000Z");
   assert.equal(afterScan(0,start,start+2000),null);
 });
+
+test("only slow private sitemap scans leave extra review time",()=>{
+  const {afterCatalogue}=require("../utils/partner/inventory");
+  const now=Date.parse("2026-12-13T16:00:00Z");
+  const job={discoveryMethod:"sitemap",createdAt:new Date(now-3600000)};
+  const source={awaitingPublication:true,interval:5};
+  assert.equal(+afterCatalogue(source,job,now),now+1800000);
+  assert.equal(+afterCatalogue({...source,awaitingPublication:false},job,now),now+30000);
+  assert.equal(afterCatalogue({...source,interval:0},job,now),null);
+  assert.equal(+afterCatalogue(source,{...job,createdAt:new Date(now-2000)},now),now+298000);
+});
