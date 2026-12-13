@@ -134,6 +134,9 @@ function label(html) {
   if (lines.length !== 1) return null;
   const declaration = lines[0]
     .replace(/\(\s*(?:incl\.?|inclusive) (?:of )?(?:all )?taxes\.?\s*\)/gi, " ")
+    // Explicit currency in a supplier table header is equivalent to the
+    // rupee prefix. Do not infer INR from an unlabelled amount.
+    .replace(/^(M\.? ?R\.? ?P\.?|max(?:imum)? retail price) ?\(\s*(INR|₹)\s*\) ?[:–-]? ?(?=\d)/i, "$1 $2 ")
     .replace(/ +/g, " ")
     .trim();
   const m =
