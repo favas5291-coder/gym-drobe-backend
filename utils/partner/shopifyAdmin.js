@@ -1,4 +1,5 @@
 "use strict";
+const { selections, optionNames } = require("./selection");
 const endpoint = "/admin/api/2026-10/graphql.json";
 const mrpField = `
  mrpField:metafield(namespace:"custom",key:"mrp"){value type}
@@ -7,7 +8,7 @@ const mrpField = `
 `;
 const { metadata } = require("./mrp");
 // Keep the requested GraphQL cost bounded, including image and MRP fields.
-const fields = `id title ${mrpField} descriptionHtml vendor productType onlineStoreUrl status
+const fields = `id title ${mrpField} descriptionHtml vendor productType onlineStoreUrl status publishedAt tags
  options { name }
  images(first:20){nodes{id url altText} pageInfo{hasNextPage endCursor}}
  variants(first:5){nodes{id image{id url altText} sku barcode ${mrpField} price compareAtPrice inventoryQuantity selectedOptions{name value}} pageInfo{hasNextPage endCursor}}`;
@@ -63,6 +64,10 @@ async function product(source, reader, p, currency) {
     offers.push(...next.nodes);
     cursor = next.pageInfo;
   }
+  const axes = optionNames(p.options).map((o) => o.name);
+  const choices = source.repairEnabled
+    ? offers.map((v) => selections(optionNames(v.selectedOptions), axes))
+    : null;
   return {
     id: p.id,
     name: p.title,
@@ -71,11 +76,18 @@ async function product(source, reader, p, currency) {
     category: p.productType,
     url: p.onlineStoreUrl,
     description: p.descriptionHtml,
+    launchedAt: p.publishedAt,
+    tags: p.tags,
+    ...(choices?.length
+      ? { labels: choices[0].labels, optionNames: axes }
+      : {}),
     images: photos.map((i) => i.url),
     colorImages: require("./media").galleries(
-      offers.map((v) => ({
+      offers.map((v, i) => ({
         id: v.id,
-        color: v.selectedOptions.find((o) => /^colou?r$/i.test(o.name))?.value,
+        color: choices
+          ? choices[i].color
+          : v.selectedOptions.find((o) => /^colou?r$/i.test(o.name))?.value,
         image: v.image,
       })),
       photos,
@@ -87,10 +99,10 @@ async function product(source, reader, p, currency) {
       p.status === "ACTIVE" &&
       Boolean(p.onlineStoreUrl) &&
       source.dispatchConfirmed === true,
-    unsupported: p.options.some(
-      (o) => !/^size$|^colou?r$|^title$/i.test(o.name),
-    ),
-    variants: offers.map((v) => ({
+    unsupported: choices
+      ? choices.some((choice) => choice.invalid)
+      : p.options.some((o) => !/^size$|^colou?r$|^title$/i.test(o.name)),
+    variants: offers.map((v, i) => ({
       id: v.id,
       sku: v.sku,
       barcode: v.barcode,
@@ -99,9 +111,12 @@ async function product(source, reader, p, currency) {
       sourcePrice: v.price,
       regularPrice: v.compareAtPrice,
       stock: v.inventoryQuantity,
-      size: v.selectedOptions.find((o) => /^size$/i.test(o.name))?.value || "",
-      color:
-        v.selectedOptions.find((o) => /^colou?r$/i.test(o.name))?.value || "",
+      size: choices
+        ? choices[i].size
+        : v.selectedOptions.find((o) => /^size$/i.test(o.name))?.value || "",
+      color: choices
+        ? choices[i].color
+        : v.selectedOptions.find((o) => /^colou?r$/i.test(o.name))?.value || "",
     })),
   };
 }

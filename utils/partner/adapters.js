@@ -1,4 +1,5 @@
 "use strict";
+const { selections, optionNames } = require("./selection");
 const { SaxesParser } = require("saxes");
 const { parse } = require("papaparse");
 const { secureUrl, read } = require("./access");
@@ -62,10 +63,12 @@ function typedFeedFields(row) {
   }
   return value;
 }
-function decodeRows(buffer, type) {
+function decodeRows(buffer, type, source, address) {
   const text = buffer.toString("utf8");
   if (JSON_TYPES.includes(type)) {
     const body = JSON.parse(text);
+    if (source && address && require("./bigCommerce").supports(body, address))
+      return require("./bigCommerce").decode(body, source, address);
     if (!Array.isArray(body.products))
       throw Error("Feed needs a products array.");
     return {
@@ -156,21 +159,38 @@ function decodeRows(buffer, type) {
   };
 }
 function shopify(p, source) {
+  const cleanLabel = (value) =>
+    typeof value === "string"
+      ? value.replace(/<[^>]*>|[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 120)
+      : "";
   const names = (p.options || []).map((o) =>
-    String(o.name).trim().toLowerCase(),
+    cleanLabel(o.name).toLowerCase(),
   );
+  const gender = cleanLabel(p.gender ?? p.target_gender);
+  const collections = [p.collections].flat().slice(0, 100)
+    .map((c) => cleanLabel(c?.title ?? c)).filter(Boolean);
+  const launchedAt = cleanLabel(p.published_at);
   const option = (v, regex) => {
     const i = names.findIndex((n) => regex.test(n));
     return i < 0 ? "" : v["option" + (i + 1)] || "";
   };
+  const choices = source.repairEnabled ? p.variants?.map(v => selections(names.map((name,i) => ({
+    name,value:v["option"+(i+1)],
+  })))) : null;
   return {
     id: p.id,
     name: p.title,
+    ...(gender ? {gender} : {}),
+    ...(collections.length ? {collections} : {}),
+    ...(names.length ? {optionNames: names} : {}),
+    ...(choices?.length ? {labels:choices[0].labels} : {}),
+    ...(choices?.some(choice=>choice.invalid) ? {unsupported:true} : {}),
+    ...(launchedAt && Number.isFinite(Date.parse(launchedAt)) ? {launchedAt} : {}),
     description: p.body_html,
     colorImages: require("./media").galleries(
-      p.variants?.map((v) => ({
+      p.variants?.map((v,i) => ({
         id: v.id,
-        color: option(v, /^colou?r$/),
+        color: choices ? choices[i].color : option(v, /^colou?r$/),
         featured_image: v.featured_image,
         image_id: v.image_id,
       })),
@@ -188,23 +208,11 @@ function shopify(p, source) {
       .href,
     images: p.images?.map((i) => i.src),
     currency: source.currency,
-    variants: p.variants?.map((v) => ({
+    variants: p.variants?.map((v,i) => ({
       id: v.id,
       sku: v.sku,
-      size: source.repairEnabled
-        ? names
-            .flatMap((n, i) =>
-              /^colou?r$/.test(n) ||
-              (n === "title" && v["option" + (i + 1)] === "Default Title")
-                ? []
-                : [v["option" + (i + 1)]],
-            )
-            .filter(Boolean)
-            .join(" / ")
-        : option(v, /^size$/),
-      color: String(option(v, /^colou?r$/))
-        .trim()
-        .replace(/\s+/g, " "),
+      size: choices ? choices[i].size : option(v, /^size$/),
+      color: choices ? choices[i].color : String(option(v, /^colou?r$/)).trim().replace(/\s+/g, " "),
       mrp: v.mrp,
       ...metadata(v),barcode:v.barcode,compareAtPrice:v.compare_at_price,
       sourcePrice: v.price,
@@ -294,6 +302,10 @@ async function wooDetails(p, source, reader) {
   const product = woo(p, source);
   if (p.type !== "variable") return product;
   const variants = [];
+  const declared = source.repairEnabled && Array.isArray(p.attributes)
+    ? p.attributes.filter(a => a?.variation === true).sort((a,b) => (a.position ?? 0) - (b.position ?? 0))
+    : [];
+  let axes = declared.length ? optionNames(declared).map(a => a.name) : null;
   for (let pageNumber = 1; pageNumber <= 50; pageNumber++) {
     const endpoint =
       product.inventoryUrl + "/variations?per_page=50&page=" + pageNumber;
@@ -304,15 +316,25 @@ async function wooDetails(p, source, reader) {
     for (const v of batch) {
       const pick = (regex) =>
         v.attributes?.find((a) => regex.test(a.name))?.option;
-      if (v.attributes?.some((a) => !/^size$|^colou?r$/i.test(a.name)))
+      let selected;
+      if (source.repairEnabled) {
+        const attrs = optionNames(v.attributes);
+        // Some partners omit the parent's attribute list. Use a stable
+        // order across variant pages, imports, and checkout even then.
+        axes ??= attrs.map(a => a.name).sort();
+        selected = selections(attrs, axes);
+        if (!axes.length || selected.invalid) product.unsupported = true;
+        product.labels = selected.labels;
+        product.optionNames = axes;
+      } else if (v.attributes?.some((a) => !/^size$|^colou?r$/i.test(a.name)))
         product.unsupported = true;
       variants.push({
         id: v.id,
         sku: v.sku,
         ...(v.description ? { description: v.description } : {}),
         ...metadata(v),...(v.global_unique_id?{barcode:v.global_unique_id}:{}),
-        size: pick(/^size$/i),
-        color: pick(/^colou?r$/i),
+        size: source.repairEnabled ? selected.size : pick(/^size$/i),
+        color: source.repairEnabled ? selected.color : pick(/^colou?r$/i),
         ...(v.image?.src ? { image: v.image.src } : {}),
         sourcePrice: v.price,
         regularPrice: v.regular_price ?? v.compare_at_price,
@@ -341,6 +363,15 @@ async function wooDetails(p, source, reader) {
 async function liveProduct(source, listing, reader = read) {
   if (source.platform === "shopify-admin")
     return require("./shopifyAdmin").live(source, listing.externalId, reader);
+  if (source.platform === "feed" && listing.source.bigCommerce === true) {
+    if (!listing.source.inventoryUrl)
+      throw Error("Connect a BigCommerce live product endpoint.");
+    const url = secureUrl(listing.source.inventoryUrl, source.origin);
+    const res = await reader(source, url, JSON_TYPES);
+    return require("./bigCommerce").live(
+      JSON.parse(res.buffer.toString()), listing, source,
+    );
+  }
   const res = await reader(source, listing.source.inventoryUrl, JSON_TYPES);
   const data = JSON.parse(res.buffer.toString());
   if (source.platform === "woocommerce")
@@ -388,6 +419,7 @@ async function liveProduct(source, listing, reader = read) {
         v.availability = live.available;
       }
     }
+    await require("./pageMrp").verifyLive(product, source, listing, reader);
     product.fulfillmentReady = source.dispatchConfirmed === true;
     return product;
   }
@@ -423,6 +455,11 @@ async function detect(source, reader = read) {
   if (/woocommerce|wp-content\/plugins\/woocommerce/i.test(html))
     return { platform: "woocommerce" };
   if (/Magento_|mage\/cookies/i.test(html)) return { platform: "magento" };
+  if (
+    /cdn\d*\.bigcommerce\.com|\bBigCommerce\.Stencil\b/i.test(html) ||
+    /\.mybigcommerce\.com$/.test(new URL(source.origin).hostname)
+  )
+    return { platform: "bigcommerce" };
   return { platform: "sitemap" };
 }
 function structured(html, url) {
@@ -469,10 +506,14 @@ function structured(html, url) {
 async function page(source, cursor, reader = read, etag) {
   if (source.platform === "shopify-admin")
     return require("./shopifyAdmin").page(source, cursor, reader);
-  if (source.platform === "sitemap") {
+  if (source.platform === "sitemap" || source.platform === "bigcommerce") {
     const state = cursor
       ? JSON.parse(cursor)
-      : { maps: ["/sitemap.xml"], pages: [], seen: [] };
+      : {
+          maps: [source.platform === "bigcommerce" ? "/xmlsitemap.php" : "/sitemap.xml"],
+          pages: [],
+          seen: [],
+        };
     if (state.pending)
       return require("./collectionPages").collectionPage(
         source,
@@ -497,6 +538,8 @@ async function page(source, cursor, reader = read, etag) {
         );
       } catch (error) {
         if (cursor || error.httpStatus !== 404) throw error;
+        if (source.platform === "bigcommerce")
+          return page({ origin: source.origin, platform: "sitemap" }, null, reader);
         return require("./collectionPages").collectionPage(
           source,
           { pending: [source.origin + "/"], seen: [] },
@@ -541,7 +584,7 @@ async function page(source, cursor, reader = read, etag) {
       { etag },
     );
     if (result.notModified) return { rows: [], next: null, etag: result.etag };
-    const data = decodeRows(result.buffer, result.type);
+    const data = decodeRows(result.buffer, result.type, source, url);
     if (data.rows.length > 2000)
       throw Error("Split large feeds into pages of 2,000 products or fewer.");
     return {

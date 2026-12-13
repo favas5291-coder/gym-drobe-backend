@@ -210,6 +210,7 @@ function resolve(raw, c, now = Date.now()) {
     const value = label(raw.description);
     if (value) common.push(value);
   }
+  const checked = raw.pageMrp && require("./pageMrp").readCache(raw, c, now);
   const prices = options.map((v) => {
     const evidence = [];
     function add(value, method) {
@@ -245,6 +246,7 @@ function resolve(raw, c, now = Date.now()) {
         "Supplier feed",
       );
     }
+    if (checked) add(checked.get(String(v.id)), "Official variant page");
     // Enforce the strictest supplied ceiling. Do not allow an upload to
     // increase an explicit manufacturer limit.
     evidence.sort((a, b) => a.amount - b.amount);

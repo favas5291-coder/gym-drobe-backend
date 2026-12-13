@@ -4,7 +4,7 @@
 // MongoDB, the supplier's store, third party OCR services or live listings.
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { execFile, spawnSync } = require("node:child_process");
 const Papa = require("papaparse");
 const sharp = require("sharp");
 const { label } = require("../utils/partner/mrp");
@@ -65,20 +65,24 @@ function candidate(text, keys) {
   return price ? { row, price } : null;
 }
 function recognize(bytes, mode) {
-  const result = spawnSync(
-    "tesseract",
-    ["stdin", "stdout", "-l", "eng", "--psm", String(mode)],
-    {
-      input: bytes,
-      encoding: "utf8",
-      timeout: 15000,
-      maxBuffer: 100000,
-      env: { ...process.env, OMP_THREAD_LIMIT: "1" },
-    },
-  );
-  if (result.status !== 0)
-    throw Error("Check Tesseract with English language support.");
-  return result.stdout;
+  // Tesseract waits for EOF on stdin. Explicitly close the binary input
+  // while draining stdout and stderr so neither pipe can block recognition.
+  return new Promise((resolve, reject) => {
+    const fail = () => reject(Error("Package text recognition failed."));
+    const child = execFile(
+      "tesseract",
+      ["stdin", "stdout", "-l", "eng", "--psm", String(mode)],
+      {
+        encoding: "utf8",
+        timeout: 15000,
+        maxBuffer: 100000,
+        env: { ...process.env, OMP_THREAD_LIMIT: "1" },
+      },
+      (error, text) => (error ? fail() : resolve(text)),
+    );
+    child.stdin.on("error", fail);
+    child.stdin.end(bytes);
+  });
 }
 async function extract(file, keys, read = recognize) {
   const info = await fs.lstat(file);
@@ -95,8 +99,8 @@ async function extract(file, keys, read = recognize) {
     .normalize()
     .png()
     .toBuffer();
-  const first = candidate(read(picture, 6), keys);
-  const second = first && candidate(read(picture, 11), keys);
+  const first = candidate(await read(picture, 6), keys);
+  const second = first && candidate(await read(picture, 11), keys);
   return second && first.row === second.row && first.price === second.price
     ? first
     : null;
@@ -133,10 +137,12 @@ async function main([csv, dir, out]) {
       "MRP",
     ],
   ];
+  let failed = 0;
   for (const filename of files) {
-    const result = await extract(path.join(dir, filename), keys).catch(
-      () => null,
-    );
+    const result = await extract(path.join(dir, filename), keys).catch(() => {
+      failed++;
+      return null;
+    });
     const r = result?.row;
     rows.push([
       r?.["Product ID"],
@@ -161,6 +167,8 @@ async function main([csv, dir, out]) {
     files.length,
     "Suggestions",
     rows.filter((r) => typeof r[6] === "number").length,
+    "Failed checks",
+    failed,
   );
 }
 if (require.main === module)

@@ -65,3 +65,16 @@ test("same-row matches across ID, URL and option SKU are safe, conflicting rows 
     /overlapping/,
   );
 });
+
+test("compact pages coalesce without absorbing a heavy row into an oversized batch", () => {
+  const rows = Array.from({ length: 75 }, (_, id) => ({
+    id, url: "/item/" + id, variants: [{ sku: "s" + id }],
+  }));
+  assert.equal(batchEnd(rows, 0, rows.length), 50);
+  rows[30].description = "x".repeat(96 * 1024);
+  assert.equal(batchEnd(rows, 0, rows.length), 30);
+  assert.equal(batchEnd(rows, 30, rows.length), 55);
+  rows[3].variants = Array(12).fill({});
+  assert.equal(batchEnd(rows, 0, rows.length), 25);
+  assert.equal(batchEnd(rows, 65, rows.length), 75);
+});

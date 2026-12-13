@@ -1,6 +1,7 @@
 "use strict";
 const { offerQuote } = require("./pricing");
 const { secureUrl } = require("./access");
+const { listingCopy } = require("./listingCopy");
 function plain(value, max = 200) {
   if (value == null) return "";
   if (!["string", "number"].includes(typeof value))
@@ -57,6 +58,19 @@ function normalized(raw, source, overrides = {}) {
         raw.category ||
         source.defaultCategory,
       100,
+    );
+  if (
+    source.repairEnabled &&
+    [name, brand, category, raw.subcategory].some(
+      (value) =>
+        value &&
+        /https?:|www\.|[<>@]|\b(?:ignore (?:all|the|previous)|system prompt|api key|password|supplier cost|commission amount|click here|coupon code|buy now|shop now)\b/i.test(
+          value,
+        ),
+    )
+  )
+    throw Error(
+      "Check the source title, brand or category for non-product text.",
     );
   if (!name) throw Error("The source product name is missing.");
   if (!brand) throw Error("Set the brand name on this connection.");
@@ -148,6 +162,10 @@ function normalized(raw, source, overrides = {}) {
     )
   )
     throw Error("Incomplete variant options.");
+  const list = (values) =>
+    (Array.isArray(values) ? values : values ? [values] : []).map((s) =>
+      plain(s, 500),
+    );
   const fields = {
     name,
     ...(source.repairEnabled
@@ -161,10 +179,16 @@ function normalized(raw, source, overrides = {}) {
     images,
     image: images[0],
     videoUrl: raw.videoUrl ? mediaUrl(raw.videoUrl, source) : "",
-    highlights: (raw.features || []).map((s) => plain(s, 500)),
-    careInstructions: (raw.careInstructions || []).map((s) => plain(s, 500)),
+    highlights: list(raw.features || raw.highlights),
+    careInstructions: list(raw.careInstructions || raw.care_instructions),
     specifications: Object.fromEntries(
-      Object.entries(raw.specifications || {})
+      Object.entries(
+        raw.specifications &&
+          typeof raw.specifications === "object" &&
+          !Array.isArray(raw.specifications)
+          ? raw.specifications
+          : {},
+      )
         .filter(
           ([k]) =>
             /^[\w -]{1,60}$/.test(k) &&
@@ -183,6 +207,39 @@ function normalized(raw, source, overrides = {}) {
   };
   if (raw.sizeChart)
     fields.specifications["Size chart"] = plain(raw.sizeChart, 1500);
+  if (source.repairEnabled) {
+    Object.assign(fields, listingCopy(raw, fields));
+    if (raw.labels && typeof raw.labels === "object") {
+      const { size, color } = raw.labels;
+      fields.optionLabels = {
+        size: [
+          "Size",
+          "Option",
+          "Pack size",
+          "Capacity",
+          "Weight",
+          "Length",
+        ].includes(size)
+          ? size
+          : "Size",
+        color: ["Colour", "Flavour", "Option", "Style", "Material"].includes(
+          color,
+        )
+          ? color
+          : "Colour",
+      };
+    }
+    // Use the source launch date, not first discovery, and roll off the New
+    // flag after the initial window. The worker protects existing curation.
+    if (
+      typeof raw.launchedAt === "string" &&
+      /^\d{4}-\d{2}-\d{2}T/.test(raw.launchedAt)
+    ) {
+      const age = Date.now() - Date.parse(raw.launchedAt);
+      if (Number.isFinite(age))
+        fields.isNewArrival = age >= 0 && age < 30 * 86400000;
+    }
+  }
   const groups = raw.colorImages ?? require("./media").galleries(offers);
   if (raw.colorImages || groups.length)
     fields.colorImages = require("../productImages").normalizeColorImages(

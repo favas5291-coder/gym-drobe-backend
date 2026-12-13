@@ -164,10 +164,11 @@ async function enrich(source, rows, reader, Listing) {
     externalId: { $in: candidates.map((row) => String(row.id)) },
   })
     .select(
-      "externalId source.mediaRevision source.colorImages source.videoUrl",
+      "externalId source.mediaRevision source.colorImages source.videoUrl source.pageMrp",
     )
     .lean();
   const cache = new Map(prior.map((r) => [r.externalId, r.source]));
+  await require("./pageMrp").enrichPrices(source, candidates, reader, cache);
   const pending = [];
   for (const row of candidates) {
     const saved = cache.get(String(row.id));

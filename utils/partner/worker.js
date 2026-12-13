@@ -26,10 +26,19 @@ const STOCK = [
 ];
 const PRICE = ["price", "discount", "variantPrices"];
 const same = (a, b) =>
+  a === b || (a == null && b == null) ||
   isDeepStrictEqual(
     JSON.parse(JSON.stringify(a ?? null)),
     JSON.parse(JSON.stringify(b ?? null)),
   );
+// Page cache timestamps and failed evidence probes are operational metadata.
+// Continue saving the cache, but only audit changed product or MRP values.
+function comparableSource(source) {
+  if (!source?.pageMrp) return source;
+  const { pageMrp, ...rest } = source;
+  if (pageMrp.values?.length) rest.pageMrp = { values: pageMrp.values };
+  return rest;
+}
 const fieldsOf = (doc, keys) =>
   Object.fromEntries(keys.map((k) => [k, doc.get(k)]));
 async function enqueue(connection, mode = "sync", actor) {
@@ -174,7 +183,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
   if (row.lastSeen?.equals(job._id)) {
     if (
       row.canonical !== canonical ||
-      !same({ ...row.source, url: canonical }, { ...raw, url: canonical })
+      !same({ ...comparableSource(row.source), url: canonical }, { ...comparableSource(raw), url: canonical })
     )
       throw Error(
         "Conflicting entries identify the same product on this traversal.",
@@ -355,6 +364,12 @@ async function applyItem(raw, source, job, session, batch, entry) {
       // empty array once, preserving populated or deliberately cleared groups.
       !(key === "colorImages" && row.applied.fields.colorImages == null &&
         !product.colorImages?.length) &&
+      // Earlier versions left the schema defaults on linked product records.
+      // Adopt only untouched defaults. Once tracked, an edit or clearing a
+      // field is an override and must survive later refreshes.
+      !(key === "optionLabels" && row.applied.fields.optionLabels == null &&
+        product.optionLabels?.size === "Size" && product.optionLabels?.color === "Colour") &&
+      !(key === "whatsIncluded" && row.applied.fields.whatsIncluded == null && !product.whatsIncluded) &&
       !same(product.get(key), row.applied.fields[key]) &&
       !(PRICE.includes(key) && row.overrides?.price != null)
     )
@@ -566,7 +581,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
       type: "negative-margin",
       message: plain(raw.name),
     });
-  if (first || changed || !same(prior, raw))
+  if (first || changed || !same(comparableSource(prior), comparableSource(raw)))
     batch.events.push({
       connection: source._id,
       listing: row._id,
@@ -826,7 +841,7 @@ async function processJob(job, reader) {
       });
     }
   }
-  // Keep the lease for up to four small transactions from the same page.
+  // Keep the lease for a bounded group of transactions from one page.
   // Yield between commits and re-check the lease each time. Stop early for
   // expensive pages so the next brand and reservation checks get their turn.
   const until = Date.now() + 1200;

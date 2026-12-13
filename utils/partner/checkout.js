@@ -1,6 +1,6 @@
 const { Listing, Connection, Failure } = require("../../models/PartnerImport");
 const { read } = require("./access");
-const { normalized } = require("./product");
+const { normalized, plain } = require("./product");
 const { getDiscountedPrice } = require("../orderPricing");
 const { readySupplier } = require("./worker");
 function unavailable(soldOut = false) {
@@ -12,6 +12,34 @@ function unavailable(soldOut = false) {
     ),
     { status: 409, code: "SUPPLIER_RECHECK_REQUIRED", gymdrobe: true },
   );
+}
+// A fresh variant with the same labels and price can be a different item.
+// Bind the saved option and supplier identity before accepting its stock.
+function verifyVariantIdentity(source, saved, current, size, color, status) {
+  if (status && !source.statusSales) throw unavailable();
+  if (
+    !status &&
+    (!source.repairEnabled ||
+      !["shopify", "shopify-admin", "woocommerce"].includes(source.platform) ||
+      (!saved.variants && !current.variants))
+  )
+    return;
+  if (
+    saved.optionNames &&
+    JSON.stringify(saved.optionNames) !== JSON.stringify(current.optionNames)
+  )
+    throw unavailable();
+  const matches = (v) =>
+    plain(v.size, 50) === size && plain(v.color, 80) === color;
+  const expected = saved.variants?.find(matches);
+  const live = current.variants?.find(matches);
+  if (
+    !expected?.id ||
+    live?.id !== expected.id ||
+    (expected.sku &&
+      String(expected.sku).trim() !== String(live.sku ?? "").trim())
+  )
+    throw unavailable();
 }
 async function verifyPartnerItems(
   items,
@@ -86,17 +114,14 @@ async function verifyPartnerItems(
         const status = live.availabilityOptions?.find(
           (v) => v.size === size && v.color === color,
         );
-        if (status) {
-          const matches = (v) =>
-            (v.size || "") === size && (v.color || "") === color;
-          const expected = listing.source.variants?.find(matches);
-          if (
-            !source.statusSales ||
-            !expected?.id ||
-            current.variants.find(matches)?.id !== expected.id
-          )
-            throw unavailable();
-        }
+        verifyVariantIdentity(
+          source,
+          listing.source,
+          current,
+          size,
+          color,
+          status,
+        );
         const quantity = status
           ? status.remaining
           : live.colors.length
