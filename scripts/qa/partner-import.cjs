@@ -310,6 +310,7 @@ const item = (id, stock = 3, price = 1000) => ({
     assert.equal(totals.missingListing,0);
     await checkPhoto(Date.now(),async()=>{ throw Error("Unsupported image host"); });
     console.log("PASS two approved pages published without reimport or verification timestamp changes.");
+    await require("./partner-reconsider.cjs")(supplier);
   } finally {
     await mongoose.connection.dropDatabase();
     await mongoose.disconnect();

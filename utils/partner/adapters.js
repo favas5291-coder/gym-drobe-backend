@@ -309,6 +309,7 @@ async function wooDetails(p, source, reader) {
       variants.push({
         id: v.id,
         sku: v.sku,
+        ...(v.description ? { description: v.description } : {}),
         ...metadata(v),...(v.global_unique_id?{barcode:v.global_unique_id}:{}),
         size: pick(/^size$/i),
         color: pick(/^colou?r$/i),

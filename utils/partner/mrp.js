@@ -64,6 +64,20 @@ function amounts(record) {
   ]) {
     if (m?.value != null && m.value !== "") found.push(money(m));
   }
+  // WooCommerce product attributes can be shared specs or variant choices.
+  // Only a single, explicitly non-varying MRP is product-wide.
+  if (Array.isArray(record?.attributes)) {
+    for (const a of record.attributes) {
+      if (
+        a?.variation === false &&
+        field.test(key(a.name)) &&
+        Array.isArray(a.options) &&
+        a.options.length === 1
+      ) {
+        found.push(money({ ...a, value: a.options[0] }));
+      }
+    }
+  }
   // An Offer can contain several figures (selling price, list price, fees).
   // Only an unqualified, explicitly named maximum in INR is a ceiling.
   for (const spec of [record?.priceSpecification].flat()) {
@@ -155,8 +169,32 @@ function exempt(c, raw, now = Date.now()) {
     covers(rule, raw, raw, now)
   );
 }
-function lookup(c, id) {
-  return c.verifiedMrps?.get?.(id) ?? c.verifiedMrps?.[id];
+// A Shopify Admin global ID and its public numeric ID identify one resource
+// within the same connection. Do not alias different stores, kinds or platforms.
+function shopifyId(id, kind, platform) {
+  const value = String(id ?? "");
+  if (!["shopify", "shopify-admin"].includes(platform)) return value;
+  const gid = /^gid:\/\/shopify\/(Product|ProductVariant)\/([1-9][0-9]*)$/.exec(
+    value,
+  );
+  return gid && gid[1] === kind ? gid[2] : value;
+}
+function lookup(c, id, variant) {
+  if (id == null || id === "") return;
+  const kind = variant ? "ProductVariant" : "Product";
+  const prefix = variant ? "v_" : "p_";
+  const read = (value) =>
+    c.verifiedMrps?.get?.(prefix + value) ?? c.verifiedMrps?.[prefix + value];
+  const exact = read(id);
+  if (!["shopify", "shopify-admin"].includes(c.platform)) return exact;
+  const numeric = shopifyId(id, kind, c.platform);
+  if (!/^[1-9][0-9]*$/.test(numeric)) return exact;
+  const alias = read(
+    numeric === String(id) ? "gid://shopify/" + kind + "/" + numeric : numeric,
+  );
+  if (exact != null && alias != null && amount(exact) !== amount(alias))
+    throw Error("Conflicting supplier MRPs for one Shopify identifier.");
+  return exact ?? alias;
 }
 function resolve(raw, c, now = Date.now()) {
   const policy = c.mrpPolicy;
@@ -180,11 +218,20 @@ function resolve(raw, c, now = Date.now()) {
     }
     if (v.currency && v.currency !== "INR") throw Error("Confirm INR pricing");
     const local = v === raw ? [] : amounts(v).concat(v.mrpEvidence || []);
+    if (
+      v !== raw &&
+      !local.length &&
+      v.description &&
+      v.description !== raw.description
+    ) {
+      const value = label(v.description);
+      if (value) local.push(value);
+    }
     for (const val of local.length ? local : common)
       add(val, local.length ? "Variant MRP" : "Product MRP");
     if (v !== raw && v.id != null)
-      add(lookup(c, "v_" + v.id), "Uploaded variant");
-    add(lookup(c, "p_" + raw.id), "Uploaded product");
+      add(lookup(c, v.id, true), "Uploaded variant");
+    add(lookup(c, raw.id, false), "Uploaded product");
     if (
       policy?.mode === "compare" &&
       covers(policy, raw, v, now) &&
@@ -194,7 +241,7 @@ function resolve(raw, c, now = Date.now()) {
     }
     if (policy?.mode === "feed" && covers(policy, raw, v, now) && c.mrpBook) {
       add(
-        require("./mrpFeed").match(c.mrpBook, raw, v, c.origin),
+        require("./mrpFeed").match(c.mrpBook, raw, v, c.origin, c.platform),
         "Supplier feed",
       );
     }
@@ -225,6 +272,7 @@ function stats(raw, c) {
   };
 }
 module.exports = {
+  shopifyId,
   metadata,
   amount,
   amounts,

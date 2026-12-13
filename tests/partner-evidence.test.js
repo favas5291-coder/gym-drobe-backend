@@ -225,3 +225,130 @@ test("package OCR requires an exact unique variant identifier and agreement acro
     null,
   );
 });
+test("reuse a Shopify resource ID within its existing connection, preserving variant and platform scope", () => {
+  const gid = "gid://shopify/ProductVariant/101";
+  const global = {
+    ...raw,
+    id: "gid://shopify/Product/21",
+    variants: [{ id: gid, sku: "BLACK-XS" }],
+  };
+  const c = { ...source, verifiedMrps: { ["v_" + gid]: 899 } };
+  assert.deepEqual(
+    resolve(raw, c).variants.map((v) => v.mrp),
+    [899, undefined],
+  );
+  assert.equal(
+    resolve(raw, { ...c, platform: "feed" }).variants[0].mrp,
+    undefined,
+  );
+  assert.equal(
+    resolve(global, { ...source, verifiedMrps: { v_101: 999 } }).variants[0]
+      .mrp,
+    999,
+  );
+  assert.equal(
+    resolve(raw, {
+      ...source,
+      verifiedMrps: { "v_gid://shopify/Product/101": 999 },
+    }).variants[0].mrp,
+    undefined,
+  );
+  assert.throws(
+    () =>
+      resolve(raw, { ...c, verifiedMrps: { ...c.verifiedMrps, v_101: 799 } }),
+    /Conflicting/,
+  );
+  const supplier = normalize(
+    { variant_id: gid, product_id: global.id, mrp: 899 },
+    source.origin,
+  );
+  const book = index([supplier], [], source.platform);
+  assert.equal(
+    match(book, raw, raw.variants[0], source.origin, source.platform),
+    899,
+  );
+  assert.equal(
+    match(book, global, global.variants[0], source.origin, "shopify-admin"),
+    899,
+  );
+  assert.equal(
+    match(book, raw, raw.variants[1], source.origin, source.platform),
+    undefined,
+  );
+  const duplicates = index(
+    [supplier, normalize({ variant_id: 101, mrp: 999 }, source.origin)],
+    [],
+    source.platform,
+  );
+  assert.throws(
+    () =>
+      match(duplicates, raw, raw.variants[0], source.origin, source.platform),
+    /ambiguous/,
+  );
+});
+test("explicit variant label is isolated and a varying attribute cannot certify all options", () => {
+  const v = resolve(
+    {
+      ...raw,
+      variants: [
+        { ...raw.variants[0], description: "<p>MRP: ₹899</p>" },
+        raw.variants[1],
+      ],
+    },
+    source,
+  );
+  assert.deepEqual(
+    v.variants.map((r) => r.mrp),
+    [899, undefined],
+  );
+  const woo = (variation, options) =>
+    resolve(
+      metadata({ attributes: [{ name: "MRP", variation, options }] }),
+      source,
+    ).mrp;
+  assert.equal(woo(false, ["₹999"]), 999);
+  assert.equal(woo(true, ["₹999"]), undefined);
+  assert.equal(woo(false, ["₹999", "₹1499"]), undefined);
+});
+test("partial supplier exports and conflicting identifiers cannot silently qualify a product", () => {
+  for (const extra of [
+    { pageInfo: { hasNextPage: true } },
+    { total: 2 },
+    { next_cursor: "additional" },
+    { links: { next: "/next" } },
+  ]) {
+    assert.throws(
+      () =>
+        decode(
+          Buffer.from(
+            JSON.stringify({
+              ...extra,
+              prices: [{ sku: "BLACK-XS", mrp: 999 }],
+            }),
+          ),
+          "application/json",
+        ),
+      /complete/,
+    );
+  }
+  assert.throws(
+    () =>
+      decode(
+        Buffer.from(
+          '<feed><entry><sku>BLACK-XS</sku><mrp>999</mrp></entry><link rel="next" href="/p2"/></feed>',
+        ),
+        "application/xml",
+      ),
+    /complete/,
+  );
+  assert.throws(
+    () =>
+      normalize({ product_id: 21, product_key: 22, mrp: 999 }, source.origin),
+    /Conflicting/,
+  );
+  const row = normalize(
+    { product_id: 21, sku: "", variant_sku: "BLACK-XS", mrp: 899 },
+    source.origin,
+  );
+  assert.deepEqual(read([row]), [899, undefined]);
+});

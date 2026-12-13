@@ -103,6 +103,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
     return "duplicate";
 
   const row = listing || new Listing({ connection: source._id, externalId: id });
+  entry.record = row;
   if (!listing && job.mode === "sync" && !source.importNew)
     return "skipped";
 
@@ -141,7 +142,22 @@ async function applyItem(raw, source, job, session, batch, entry) {
   if (job.mode === "publish" && !listing) return "duplicate";
   const prior = row.source;
   let product = row.product ? batch.products.get(String(row.product)) : null;
-  if ((job.remaining && product?.isActive) || (job.activeOnly && !product?.isActive)) return "skipped";
+  if (!product && listing && (row.applied || row.product)) {
+    // Only restore the private pointer from an exact reciprocal link, matching
+    // supplier and canonical source. Never recreate a deleted or manual item.
+    product = await Product.findOne({ partnerListing: row._id, supplier: source.supplier })
+      .select("+supplier +partnerListing +partnerArchived +meeshoProductLink +marketplaceAccount +marketplaceListing +marketplaceCommercial +fulfillment")
+      .session(session);
+    if (!product || !canonical || product.meeshoProductLink !== canonical)
+      throw Error("Confirm the missing link to the original product.");
+    row.product = product._id;
+  }
+  if ((job.remaining && product?.isActive) || (job.activeOnly && !product?.isActive))
+    return "outOfScope";
+  if (product && (!product.partnerListing?.equals(row._id) ||
+      !product.supplier?.equals(source.supplier))) {
+    throw Error("Confirm the supplier and product link before changing this listing.");
+  }
   if (job.existingOnly && (row.verificationError || !row.lastVerified ||
       Date.now() - Number(row.lastVerified) > 300000))
     throw Error("Stock verification expired. Refresh this product before publishing.");
@@ -412,6 +428,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
   const decision = require("./publication").decide(row,product,source,job,reason);
   row.publicationState = decision.state;
   product.isActive = decision.active;
+  if (decision.active && row.publicationHold) row.publicationHold = false;
   if (row.problem && decision.active) job.repaired = (job.repaired || 0) + 1;
   if (first || product.isModified()) {
     await product.validate();
@@ -640,7 +657,8 @@ async function processJob(job, reader) {
       source,
       job.cursor,
       reader,
-      job.mode === "sync" && !job.page && !source.autoOffers && !source.mrpPolicy
+      job.mode === "sync" && !job.page && !source.autoOffers && !source.mrpPolicy &&
+      !source.releaseWhenReady && !source.pendingSync
         ? source.feedEtag
         : null,
     );
@@ -670,6 +688,7 @@ async function processJob(job, reader) {
       $set: {
         ...(Number.isSafeInteger(data.total) ? { expected: data.total } : {}),
         scanError: "",
+        attempts: 0,
         staged: data,
         offset: 0,
         sourceEtag: !job.page && !data.next ? data.etag : null,
@@ -696,15 +715,20 @@ async function processJob(job, reader) {
           const entry = batch.entries[index];
           const outcome = await applyItem(item, source, locked, session, batch, entry);
           if (outcome === "duplicate") continue;
-          if (outcome !== "review") batch.successful.push(entry.id);
           locked[outcome]++;
           locked.discovered++;
+          if (outcome === "outOfScope") continue;
+          if (outcome !== "review") batch.successful.push(entry.id);
+          let evidence;
           try {
-            if (require("./mrp").stats(item, source).verified) locked.mrpVerified++;
-            else locked.mrpMissing++;
+            evidence = require("./mrp").stats(item, source);
           } catch {
-            locked.mrpMissing++;
+            // An invalid declaration cannot support an MRP claim.
           }
+          if (evidence?.verified) locked.mrpVerified++;
+          else if (source.mrpRequired && !evidence?.exempt) locked.mrpMissing++;
+          if (entry.record && locked.mode !== "prepare")
+            entry.record.mrpMissing = Boolean(source.mrpRequired && !evidence?.verified && !evidence?.exempt);
         }
         await batch.flush();
         if (locked.leaseUntil <= Date.now()) throw Error("Lease expired.");
@@ -837,13 +861,19 @@ async function processJob(job, reader) {
       !current.sourceEtag &&
       current.expected !== 0);
   await mongoose.connection.transaction(async (session) => {
+    const catalogue = ["publish","import"].includes(current.mode)
+      ? await require("./publication").snapshot(source._id, session)
+      : null;
+    const stillWaiting = current.mode === "publish" && !current.published &&
+      catalogue?.waiting > 0;
     const done = await Job.updateOne(
       fence(job),
       {
         $set: {
+          ...(catalogue ? { catalogue } : {}),
           status: partial
             ? "partial"
-            : current.failed || current.review
+            : current.failed || current.review || stillWaiting
               ? "needs-review"
               : "completed",
           ...(partial
@@ -944,7 +974,7 @@ async function processJob(job, reader) {
   if (!current.remaining && !current.activeOnly && source.syncStock && !["retry", "prepare"].includes(current.mode)) {
     try {
       const c = await Connection.findById(source._id)
-        .select("lastStockSync nextRun interval")
+        .select("lastStockSync lastPriceSync nextRun interval")
         .lean();
       const totals = await Listing.aggregate([
         { $match: { connection: source._id, discontinued: { $ne: true } } },
@@ -964,6 +994,11 @@ async function processJob(job, reader) {
           review: current.review,
           discovered: current.discovered,
           last: c.lastStockSync,
+          price: c.lastPriceSync,
+          newlyPublished: current.published || 0,
+          repaired: current.repaired || 0,
+          verified: current.mrpVerified || 0,
+          missing: current.mrpMissing || 0,
           next: c.nextRun,
           interval: c.interval,
           totals,
@@ -1013,15 +1048,21 @@ async function tick(reader) {
       const held = await Job.findOne(fence(job)).session(session);
       if (!held) return;
       const source = await Connection.findById(job.connection).session(session);
-      if (job.mode==="prepare"){
-        // A private source test cannot mark the active connection stale.
-        const retry=(held.__v||0)<3 && e.retryAfterMs;
-        held.scanError=plain(e.message,200);
-        held.status=retry?"queued":"needs-review";
-        held.active=!!retry; held.due=new Date(Date.now()+Math.max(30000,e.retryAfterMs||0));
-        held.lease=null;held.leaseUntil=null;
-        if(source.mrpDraft)await Connection.updateOne({_id:source._id},{$set:{"mrpDraft.check":"failed"}},{session});
-        await held.save({session});return;
+      held.attempts = (held.attempts || 0) + 1;
+      if (!source || job.mode === "prepare") {
+        // A private source test cannot mark the active connection stale. Count
+        // retries per page, not by document version (which includes progress).
+        const retry = Boolean(source && held.attempts < 3 && e.retryAfterMs);
+        held.scanError = plain(e.message,200);
+        held.status = retry ? "queued" : "needs-review";
+        held.active = retry;
+        held.due = new Date(Date.now() + Math.max(30000,e.retryAfterMs || 0));
+        held.lease = null;
+        held.leaseUntil = null;
+        if (!retry && source?.mrpDraft)
+          await Connection.updateOne({_id:source._id},{$set:{"mrpDraft.check":"failed"}},{session});
+        await held.save({session});
+        return;
       }
       source.failures++;
       source.lastError =
@@ -1042,9 +1083,13 @@ async function tick(reader) {
           : needsAccess
             ? "connection-required"
             : "queued";
-      if (needsAccess) {
+      if (needsAccess || held.attempts >= 4) {
+        // Do not lock the admin out of a broken supplier connection forever.
         held.active = false;
-        source.nextRun = nextRun(source.interval);
+        held.status = needsAccess ? "connection-required" : "needs-review";
+        const next = nextRun(source.interval);
+        source.nextRun = !next || source.paused ? null :
+          new Date(Math.max(next.getTime(), Date.now() + delay));
       }
       held.scanError = source.lastError;
       held.due = new Date(Date.now() + delay);
