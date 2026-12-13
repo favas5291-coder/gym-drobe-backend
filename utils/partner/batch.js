@@ -55,6 +55,35 @@ function indexRows(rows, origin) {
   });
 }
 
+// Each incoming identity belongs to one row (checked by indexRows).
+// Walk the persisted keys once, including variant SKUs, and reject ambiguous
+// matches in either direction so the worker can retry those rows in order.
+function matchListings(entries, listings) {
+  const wanted = new Map();
+  for (const entry of entries) {
+    wanted.set("id:" + entry.id, entry);
+    if (entry.canonical) wanted.set("url:" + entry.canonical, entry);
+    for (const key of entry.identityKeys) wanted.set(key, entry);
+  }
+  for (const listing of listings) {
+    let matched;
+    for (const key of [
+      "id:" + listing.externalId,
+      ...(listing.canonical ? ["url:" + listing.canonical] : []),
+      ...(listing.identityKeys || []),
+    ]) {
+      const entry = wanted.get(key);
+      if (!entry) continue;
+      if (matched && matched !== entry)
+        throw Error("Process overlapping identities in order.");
+      if (entry.listing && entry.listing !== listing)
+        throw Error("Conflicting source identity and canonical URL.");
+      entry.listing = listing;
+      matched = entry;
+    }
+  }
+}
+
 async function loadBatch(rows, source, mode, session) {
   const entries = indexRows(rows, source.origin);
   const urls = entries.map((v) => v.canonical).filter(Boolean);
@@ -74,23 +103,7 @@ async function loadBatch(rows, source, mode, session) {
     .session(session);
   if (listings.length > entries.length)
     throw Error("Conflicting source identity and canonical URL.");
-  const seen = new Set();
-  for (const entry of entries) {
-    const keys = new Set(entry.identityKeys);
-    const hits = listings.filter(
-      (v) =>
-        v.externalId === entry.id ||
-        (entry.canonical && v.canonical === entry.canonical) ||
-        v.identityKeys?.some((k) => keys.has(k)),
-    );
-    if (hits.length > 1)
-      throw Error("Conflicting source identity and canonical URL.");
-    entry.listing = hits[0];
-    if (!entry.listing) continue;
-    if (seen.has(entry.listing))
-      throw Error("Process overlapping identities in order.");
-    seen.add(entry.listing);
-  }
+  matchListings(entries, listings);
   const linked = listings.map((v) => v.product).filter(Boolean);
   const products = new Map();
   const pending = [],
@@ -151,4 +164,4 @@ async function loadBatch(rows, source, mode, session) {
     },
   };
 }
-module.exports = { batchEnd, indexRows, loadBatch };
+module.exports = { batchEnd, indexRows, matchListings, loadBatch };

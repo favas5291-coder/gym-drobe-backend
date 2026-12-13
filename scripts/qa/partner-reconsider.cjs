@@ -22,6 +22,22 @@ module.exports = async function reconsider(supplier) {
     autoPublish: true,
     releaseWhenReady: false,
   });
+  // A staged page has an empty error string. Do not count that as a
+  // failed scan in the digest or during a rolling worker restart.
+  const { summary } = require("../../utils/partner/inventory");
+  const failures = (await summary()).failed;
+  const clean = await Job.create({
+    connection: brand._id,
+    active: true,
+    scanError: "",
+  });
+  assert.equal((await summary()).failed, failures);
+  await Job.updateOne(
+    { _id: clean._id },
+    { $set: { scanError: "Temporary supplier error" } },
+  );
+  assert.equal((await summary()).failed, failures + 1);
+  await Job.deleteOne({ _id: clean._id });
   const item = (i) => ({
     id: "fixture-" + i,
     name: "Fixture Shirt " + i,

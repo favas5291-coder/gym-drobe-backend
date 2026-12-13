@@ -376,9 +376,14 @@ async function applyItem(raw, source, job, session, batch, entry) {
   }
   product.meeshoProductLink = canonical;
   if (raw.inventoryUrl) secureUrl(raw.inventoryUrl, source.origin);
-  const mrpVerified =
-    !source.mrpRequired || require("./mrp").exempt(source,raw) ||
-    fields.variantPrices.every((v) => v.mrpUnitAmount != null);
+  // Reuse the same verified price ceilings used to build this listing in
+  // progress counters. Preparation and invalid items still use a separate check.
+  entry.evidence = {
+    verified: fields.variantPrices.length > 0 &&
+      fields.variantPrices.every((v) => v.mrpUnitAmount > 0),
+    exempt: require("./mrp").exempt(source, raw),
+  };
+  const mrpVerified = !source.mrpRequired || entry.evidence.exempt || entry.evidence.verified;
   const statusBlocked =
     fields.availabilityOptions?.length && !source.statusSales;
   const eligible = Boolean(
@@ -721,7 +726,7 @@ async function processJob(job, reader) {
           if (outcome !== "review") batch.successful.push(entry.id);
           let evidence;
           try {
-            evidence = require("./mrp").stats(item, source);
+            evidence = entry.evidence || require("./mrp").stats(item, source);
           } catch {
             // An invalid declaration cannot support an MRP claim.
           }
@@ -821,11 +826,17 @@ async function processJob(job, reader) {
       });
     }
   }
-  const limit = Math.min(job.staged.rows.length, job.offset + 25);
+  // Keep the lease for up to four small transactions from the same page.
+  // Yield between commits and re-check the lease each time. Stop early for
+  // expensive pages so the next brand and reservation checks get their turn.
+  const until = Date.now() + 1200;
+  const limit = Math.min(job.staged.rows.length, job.offset + 100);
   for (let i = job.offset; i < limit;) {
     const end = batchEnd(job.staged.rows, i, limit);
     await processRange(i, end);
     i = end;
+    if (Date.now() >= until) break;
+    if (i < limit) await new Promise((resolve) => setImmediate(resolve));
   }
   const current = await Job.findOne(fence(job)).select("-staged -visited").lean();
   if (!current) return;

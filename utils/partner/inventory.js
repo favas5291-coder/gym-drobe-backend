@@ -169,7 +169,7 @@ async function summary(now = Date.now()) {
       $or: [
         { failed: { $gt: 0 } },
         { status: { $in: ["partial", "connection-required"] } },
-        { active: true, scanError: { $type: "string" } },
+        { active: true, scanError: { $gt: "" } },
       ],
     }),
     Audit.countDocuments({ type: "sold-out", createdAt: { $gte: since } }),
