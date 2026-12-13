@@ -46,7 +46,7 @@ async function overview(now = Date.now()) {
     ]}),
     Listing.aggregate([
       { $lookup: { from: Product.collection.name, localField:"product", foreignField:"_id", as:"items",
-        pipeline:[{$project:{ partnerListing:1, partnerArchived:1, isActive:1, catalogueOnly:1, stockStatus:1, offerUntil:1, price:1 }}] } },
+        pipeline:[{$project:{ partnerListing:1, partnerArchived:1, isActive:1, catalogueOnly:1, "previewStatus.estimateUntil":1, stockStatus:1, offerUntil:1, price:1 }}] } },
       { $set: { p: { $arrayElemAt: ["$items",0] } } },
       { $set: {
         linked: { $and: [{$eq:["$p.partnerListing","$_id"]},{$ne:["$p.partnerArchived",true]}] },
@@ -59,6 +59,8 @@ async function overview(now = Date.now()) {
         sold:sum({$eq:["$state","out"]}), unknown:sum({$eq:["$state","unknown"]}),
         discontinued:sum("$discontinued"), restocked:sum({$gte:["$inventory.restockedAt",since]}),
         visible:sum({$or:["$live",{$and:["$linked","$p.catalogueOnly",{$eq:["$p.isActive",false]}]}]}),
+        estimated:sum({$and:["$linked","$p.catalogueOnly",{$gt:["$p.previewStatus.estimateUntil",now]}]}),
+        finalPrices:sum({$and:["$live",{$gt:["$p.price",0]}]}),
         purchasable:sum({$and:["$live",{$in:["$p.stockStatus",["in-stock","low-stock"]]},{$gt:["$p.price",0]}]}),
         offers:sum({$and:["$live",{$gt:["$p.offerUntil",now]}]}),
         awaiting:sum({$and:["$linked","$p.catalogueOnly"]}),

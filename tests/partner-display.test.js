@@ -107,3 +107,21 @@ test("Shopify and WooCommerce deferred offers never grant a status-only purchase
   }));
   assert.equal(live.variants[0].availability,false);
 });
+
+test("public estimate has its own deadline, variant and ceiling and cannot authorize a sale", () => {
+  const {syncPreview}=require("../utils/partner/storeVisibility");
+  const product={catalogueOnly:true,price:777};
+  const fields={variantPrices:[{color:"Sky",size:"M",customerUnitAmount:69900,mrpUnitAmount:null}]};
+  const input={product,fields,source:{...source,syncStock:true},display:true,allowEstimate:true,
+    raw:{variants:[{availability:true,saleEnd:new Date(Date.now()+60000).toISOString()}]},row:{},job:{}};
+  syncPreview(input);
+  const card=customerView(product);
+  assert.equal(card.price,null);
+  assert.equal(card.purchasable,false);
+  assert.equal(card.previewStatus.options[0].estimatePaise,69900);
+  product.previewStatus.estimateUntil=1;
+  assert.equal(customerView(product).previewStatus.options[0].estimatePaise,undefined);
+  fields.variantPrices[0].mrpUnitAmount=65000;
+  syncPreview(input);
+  assert.equal(customerView(product).previewStatus.options[0].estimatePaise,undefined);
+});
