@@ -1,0 +1,154 @@
+"use strict";
+const { Listing, Failure, Audit } = require("../../models/PartnerImport");
+const Product = require("../../models/Product");
+const Supplier = require("../../models/Supplier");
+const { plain } = require("./product");
+const { canonicalUrl, manualMatches } = require("./identity");
+
+// Keep transactions short even for unusually large item payloads.
+function batchEnd(rows, start, end) {
+  let n = start,
+    bytes = 0;
+  for (; n < end && n - start < 25; n++) {
+    bytes += Buffer.byteLength(JSON.stringify(rows[n] ?? null));
+    if (bytes > 512 * 1024 && n > start) break;
+  }
+  return n;
+}
+
+function identity(raw, origin) {
+  const canonical = raw.url ? canonicalUrl(raw.url, origin) : undefined;
+  const key = raw.id ?? canonical ?? raw.sku;
+  if (typeof key !== "string" && !Number.isSafeInteger(key))
+    throw Error("Missing stable source identity.");
+  const id = String(key).trim();
+  if (!id || id.length > 2048) throw Error("Missing stable source identity.");
+  const identityKeys = [
+    ...new Set(
+      [
+        raw.sku,
+        ...(Array.isArray(raw.variants) ? raw.variants.map((v) => v?.sku) : []),
+      ]
+        .filter(Boolean)
+        .map((v) => "sku:" + plain(v, 100).toUpperCase()),
+    ),
+  ];
+  return { id, canonical, identityKeys };
+}
+
+// Identity changes can overlap within a batch. In that case the caller splits
+// the transaction, preserving the exact result of processing in source order.
+function indexRows(rows, origin) {
+  const keys = new Set();
+  return rows.map((raw) => {
+    const info = identity(raw, origin);
+    for (const key of [
+      "id:" + info.id,
+      ...(info.canonical ? ["url:" + info.canonical] : []),
+      ...info.identityKeys,
+    ]) {
+      if (keys.has(key))
+        throw Error("Process overlapping identities in order.");
+      keys.add(key);
+    }
+    return info;
+  });
+}
+
+async function loadBatch(rows, source, mode, session) {
+  const entries = indexRows(rows, source.origin);
+  const urls = entries.map((v) => v.canonical).filter(Boolean);
+  const skus = entries.flatMap((v) => v.identityKeys);
+  const listings = await Listing.find({
+    // Keep the compound indexes usable for each branch. A leading
+    // connection filter alone can turn this into a scan of every listing.
+    $or: [
+      { externalId: { $in: entries.map((v) => v.id) } },
+      ...(urls.length ? [{ canonical: { $in: urls, $type: "string" } }] : []),
+      ...(skus.length
+        ? [{ identityKeys: { $in: skus }, "identityKeys.0": { $exists: true } }]
+        : []),
+    ].map((key) => ({ connection: source._id, ...key })),
+  })
+    .limit(entries.length + 1)
+    .session(session);
+  if (listings.length > entries.length)
+    throw Error("Conflicting source identity and canonical URL.");
+  const seen = new Set();
+  for (const entry of entries) {
+    const keys = new Set(entry.identityKeys);
+    const hits = listings.filter(
+      (v) =>
+        v.externalId === entry.id ||
+        (entry.canonical && v.canonical === entry.canonical) ||
+        v.identityKeys?.some((k) => keys.has(k)),
+    );
+    if (hits.length > 1)
+      throw Error("Conflicting source identity and canonical URL.");
+    entry.listing = hits[0];
+    if (!entry.listing) continue;
+    if (seen.has(entry.listing))
+      throw Error("Process overlapping identities in order.");
+    seen.add(entry.listing);
+  }
+  const linked = listings.map((v) => v.product).filter(Boolean);
+  const products = new Map();
+  const pending = [],
+    changed = [],
+    events = [],
+    successful = [];
+  let supplier = null,
+    manual = new Map();
+  if (mode !== "prepare") {
+    if (linked.length) {
+      for (const product of await Product.find({ _id: { $in: linked } })
+        .select(
+          "+supplier +partnerListing +partnerArchived +meeshoProductLink +marketplaceAccount +marketplaceListing +marketplaceCommercial +fulfillment",
+        )
+        .session(session))
+        products.set(product.id, product);
+    }
+    const fresh = entries.filter(
+      (entry) =>
+        !entry.listing?.product &&
+        entry.canonical &&
+        (entry.listing ||
+          !(mode === "publish" || (mode === "sync" && !source.importNew))),
+    );
+    if (fresh.length)
+      manual = await manualMatches(
+        Product,
+        fresh.map((v) => v.canonical),
+        session,
+      );
+    supplier = await Supplier.findById(source.supplier)
+      .select("+verification +fulfillment +marketplaceAccount")
+      .session(session)
+      .lean();
+  }
+  return {
+    entries,
+    products,
+    supplier,
+    manual,
+    pending,
+    changed,
+    events,
+    successful,
+    async flush() {
+      // Validation for Product runs before calculating inventory, history and
+      // protected fields. bulkSave retains pre-save hooks and version checks.
+      if (changed.length)
+        await Product.bulkSave(changed, { session, validateBeforeSave: false });
+      if (pending.length) await Listing.bulkSave(pending, { session });
+      if (events.length) await Audit.insertMany(events, { session });
+      if (successful.length)
+        await Failure.updateMany(
+          { connection: source._id, identity: { $in: successful }, open: true },
+          { $set: { open: false } },
+          { session },
+        );
+    },
+  };
+}
+module.exports = { batchEnd, indexRows, loadBatch };

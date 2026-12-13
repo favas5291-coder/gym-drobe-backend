@@ -107,6 +107,45 @@ function matrix(rows) {
     return Object.fromEntries(header.map((h, i) => [h, row[i]]));
   });
 }
+// Supplier exports can put several offers underneath a product. Never turn an
+// unidentified child row into a price that applies to all of its siblings.
+function variants(product) {
+  if (!Array.isArray(product.variants)) return [product];
+  const parent = product.productId ?? product.product_id ?? product.id;
+  return product.variants.map((v) => {
+    const variant = v.variantId ?? v.variant_id ?? v.id;
+    const productId = v.productId ?? v.product_id ?? parent;
+    if (
+      ![variant, v.sku, v.gtin, v.ean, v.barcode].some((id) => text(id)) ||
+      (parent != null && String(productId) !== String(parent))
+    )
+      throw Error("Include a matching product and variant identity.");
+    const out = { ...v };
+    if (product.currency && product.currency !== "INR")
+      out.currency = product.currency;
+    if (v.variantId == null && v.variant_id == null && variant != null)
+      out.variantId = variant;
+    if (v.productId == null && v.product_id == null && productId != null)
+      out.productId = productId;
+    return out;
+  });
+}
+function xmlRecord(node) {
+  const row = Object.create(null);
+  const children = [];
+  for (const c of node.children) {
+    if (c.name === "variants")
+      children.push(...c.children.filter((v) => v.name === "variant"));
+    else if (c.name === "variant") children.push(c);
+    else {
+      if (Object.hasOwn(row, c.name))
+        throw Error("Duplicate price list field.");
+      row[c.name] = c.text.trim();
+    }
+  }
+  if (children.length) row.variants = children.map(xmlRecord);
+  return row;
+}
 function decode(buffer, type) {
   const text = buffer.toString("utf8");
   if (type.includes("csv")) {
@@ -122,7 +161,8 @@ function decode(buffer, type) {
     if (data.next || data.hasMore)
       throw Error("Connect a complete price list export.");
     if (Array.isArray(data.values)) return matrix(data.values);
-    return data.prices || data.products || data;
+    const rows = data.prices || data.products || data;
+    return Array.isArray(rows) ? rows.flatMap(variants) : rows;
   }
   const root = require("./adapters").xmlTree(text);
   const parent =
@@ -133,27 +173,38 @@ function decode(buffer, type) {
     .filter((r) =>
       ["product", "item", "row", "variant", "entry"].includes(r.name),
     )
-    .map((r) =>
-      Object.fromEntries(r.children.map((c) => [c.name, c.text.trim()])),
-    );
+    .flatMap((r) => variants(xmlRecord(r)));
 }
 const text = (v) => String(v ?? "").trim();
 const fields = ["variant", "sku", "barcode", "product", "url"];
-function normalize(record, origin) {
+function normalize(record, origin, isolatePriceErrors = false) {
   const row = Object.create(null);
   for (const [k, v] of Object.entries(record)) {
-    if (row[key(k)] != null) throw Error("Duplicate price list column.");
+    if (Object.hasOwn(row, key(k))) throw Error("Duplicate price list column.");
     row[key(k)] = v;
   }
-  const value =
-    row.mrp ??
-    row.mrpinr ??
-    row.manufacturermrp ??
-    row.maximumretailprice ??
-    row.verifiedmrp;
-  if (!text(value)) return null;
-  if (row.currency && row.currency !== "INR")
-    throw Error("Check price list currency.");
+  const values = [
+    row.mrp,
+    row.mrpinr,
+    row.manufacturermrp,
+    row.maximumretailprice,
+    row.maxretailprice,
+    row.verifiedmrp,
+  ].filter((v) => text(v));
+  if (!values.length) return null;
+  for (const id of [
+    row.productid,
+    row.productkey,
+    row.variantid,
+    row.sku,
+    row.variantsku,
+    row.barcode,
+    row.gtin,
+    row.ean,
+  ]) {
+    if (id != null && typeof id !== "string" && !Number.isSafeInteger(id))
+      throw Error("Use plain text for supplier identifiers.");
+  }
   const info = {
     product: text(row.productid ?? row.productkey).replace(/^p_/, ""),
     variant: text(row.variantid).replace(/^v_/, ""),
@@ -163,12 +214,41 @@ function normalize(record, origin) {
       row.url || row.producturl
         ? canonicalUrl(row.url || row.producturl, origin)
         : "",
-    mrp: amount(value),
   };
   const primary = fields.find((f) => info[f]);
   if (!primary || fields.some((f) => info[f].length > 2048))
     throw Error("Use stable supplier identifiers.");
-  return { ...info, primary };
+  try {
+    if (
+      ["product", "url"].includes(primary) &&
+      [
+        row.option,
+        row.size,
+        row.color,
+        row.colour,
+        row.flavour,
+        row.weight,
+        row.volume,
+        row.packsize,
+      ].some((v) => text(v))
+    )
+      throw Error("Include a variant ID, SKU or barcode for each option.");
+    const prices = values.map(amount);
+    if (new Set(prices).size > 1)
+      throw Error("Conflicting supplier MRPs for one row.");
+    if (
+      [row.currency, row.currencycode, row.pricecurrency].some(
+        (c) => c && c !== "INR",
+      )
+    )
+      throw Error("Check price list currency.");
+    return { ...info, primary, mrp: prices[0] };
+  } catch (error) {
+    if (!isolatePriceErrors) throw error;
+    // Keep the identifier in the index. Dropping the row would let a
+    // conflicting product-wide value override this variant's failed check.
+    return { ...info, primary, invalid: true };
+  }
 }
 function index(rows, ambiguous = []) {
   const data = new Map(),
@@ -193,6 +273,10 @@ function match(book, raw, v, origin) {
     const id = f + ":" + ids[f];
     if (!book.has(id)) continue;
     const row = book.get(id);
+    if (row?.invalid)
+      throw Error(
+        "Check this supplier row for an invalid MRP, currency or missing variant identifier.",
+      );
     if (!row || fields.some((k) => row[k] && row[k] !== ids[k]))
       throw Error("Conflicting or ambiguous supplier MRP identifiers.");
     matches.push(row.mrp);
@@ -257,8 +341,11 @@ async function fetchList(
   const records = decode(data.buffer, data.type);
   if (!Array.isArray(records) || !records.length || records.length > 50000)
     throw Error("Supply a complete price list of up to 50,000 rows.");
-  const rows = records.map((r) => normalize(r, c.origin)).filter(Boolean);
-  if (!rows.length || Buffer.byteLength(JSON.stringify(rows)) > 10000000)
+  const rows = records.map((r) => normalize(r, c.origin, true)).filter(Boolean);
+  if (
+    !rows.some((r) => !r.invalid) ||
+    Buffer.byteLength(JSON.stringify(rows)) > 10000000
+  )
     throw Error("Supply a valid MRP list.");
   return rows;
 }

@@ -205,7 +205,7 @@ async function digest(
   if (now - start < 3600000) return;
   const key = new Date(start + 19800000).toISOString().slice(0, 10);
   if (await Digest.exists({ _id: key })) return;
-  const stats = await summary(now);
+  const stats = {...await summary(now), ...await require("./health").health(now)};
   const to = process.env.INVENTORY_REPORT_EMAIL?.trim();
   try {
     await Digest.create({

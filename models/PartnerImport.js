@@ -43,6 +43,8 @@ const connection = new Schema(
     defaultCategory: String,
     categoryMap: { type: Map, of: String },
     autoPublish: Boolean,
+    releaseWhenReady: Boolean,
+    ceilingProfit: {type:Number,min:0},
     syncStock: { type: Boolean, default: true },
     syncPrice: { type: Boolean, default: true },
     importNew: { type: Boolean, default: true },
@@ -73,6 +75,11 @@ const job = new Schema(
     visited: { type: [String], select: false },
     cursor: String,
     staged: mixed,
+    remaining:Boolean,
+    activeOnly:Boolean,
+    existingOnly:Boolean,
+    scope: {type:[id], select:false},
+    repaired:{ type: Number, default: 0 },
     mrpVerified: {type:Number, default:0},
     mrpMissing: {type:Number,default:0},
     offset: { type: Number, default: 0 },
@@ -114,10 +121,12 @@ const listing = new Schema(
     identityKeys: [String],
     lastSeen: id,
     publicationHold: Boolean,
+    publicationState: {type:String,enum:["approval","approved","protected","excluded","blocked","published"]},
     prepared: mixed,
     lastVerified: Date,
     inventory: mixed,
     verificationError: String,
+    mediaHealth: mixed,
     problem: String,
     discontinued: Boolean,
   },
@@ -135,6 +144,7 @@ listing.index(
     partialFilterExpression: { "identityKeys.0": { $exists: true } },
   },
 );
+listing.index({ publicationState:1,"mediaHealth.due":1 });
 listing.index({ "inventory.state": 1, _id: 1 });
 listing.index({ "inventory.restockedAt": -1 });
 listing.index({ product: 1 }, { unique: true, sparse: true });

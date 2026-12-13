@@ -72,6 +72,12 @@ function offerQuote(raw, v, source, overrides = {}) {
   if (source.pricingBasis === "supplierCost" && supplierCost == null)
     throw Error("Supply the agreed supplier cost for every variant.");
   const retail = v.sourcePrice ?? raw.sourcePrice;
+  const ceiling = v.mrp ?? raw.mrp;
+  const canLimit =
+    ceiling != null &&
+    source.ceilingProfit != null &&
+    source.priceMode === "smart99" &&
+    overrides?.price == null;
   const amount = quote({
     sourcePrice: source.pricingBasis === "supplierCost" ? supplierCost : retail,
     currency: v.currency || raw.currency || source.currency,
@@ -80,12 +86,35 @@ function offerQuote(raw, v, source, overrides = {}) {
     markup: source.markup,
     rounding: source.rounding,
     override: overrides?.price,
-    mrp: v.mrp ?? raw.mrp,
+    mrp: canLimit ? undefined : ceiling,
   });
+  // An explicit supplier-level exception can lower the automated price only.
+  // Never make the exception when cost or any component of the margin is unknown.
+  if (canLimit && amount.sellingPaise > hundredths(ceiling, "MRP", 1e10)) {
+    const limit = hundredths(ceiling, "MRP", 1e10);
+    if (!limit || limit < amount.sourcePaise)
+      throw Error(
+        "Price exceeds MRP and the source price is above the ceiling.",
+      );
+    Object.assign(amount, {
+      sellingPaise: limit,
+      markupPaise: limit - amount.sourcePaise,
+      adjustmentPaise: limit - amount.sourcePaise - amount.baseMarkupPaise,
+      ceilingApplied: true,
+    });
+  }
   const profit = estimateProfit(amount.sellingPaise, {
     ...overrides?.expenses,
     supplierCost: overrides?.expenses?.supplierCost ?? supplierCost,
   });
+  if (
+    amount.ceilingApplied &&
+    (profit == null ||
+      profit < hundredths(source.ceilingProfit, "minimum profit", 1e10))
+  )
+    throw Error(
+      "Price exceeds MRP. Verify all supplier costs and minimum profit before selling at the ceiling.",
+    );
   return {
     ...amount,
     profitPaise: profit,

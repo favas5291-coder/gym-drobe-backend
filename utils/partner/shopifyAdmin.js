@@ -1,11 +1,16 @@
 "use strict";
 const endpoint = "/admin/api/2026-10/graphql.json";
-const mrpField = 'mrpField:metafield(namespace:"custom",key:"mrp"){value type}';
-const {metadata}=require("./mrp");
+const mrpField = `
+ mrpField:metafield(namespace:"custom",key:"mrp"){value type}
+ maxRetailField:metafield(namespace:"custom",key:"maximum_retail_price"){value type}
+ manufacturerField:metafield(namespace:"custom",key:"manufacturer_mrp"){value type}
+`;
+const { metadata } = require("./mrp");
+// Keep the requested GraphQL cost bounded, including image and MRP fields.
 const fields = `id title ${mrpField} descriptionHtml vendor productType onlineStoreUrl status
  options { name }
- images(first:20){nodes{url} pageInfo{hasNextPage}}
- variants(first:100){nodes{id sku barcode ${mrpField} price compareAtPrice inventoryQuantity selectedOptions{name value}} pageInfo{hasNextPage endCursor}}`;
+ images(first:20){nodes{id url altText} pageInfo{hasNextPage endCursor}}
+ variants(first:5){nodes{id image{id url altText} sku barcode ${mrpField} price compareAtPrice inventoryQuantity selectedOptions{name value}} pageInfo{hasNextPage endCursor}}`;
 async function query(source, reader, document, variables) {
   const response = await reader(source, endpoint, ["application/json"], {
     graphql: { query: document, variables },
@@ -19,13 +24,33 @@ async function query(source, reader, document, variables) {
 }
 async function product(source, reader, p, currency) {
   if (!p) throw Error("Shopify product is no longer available.");
+  const photos = [...p.images.nodes];
+  let imagePage = p.images.pageInfo;
+  while (imagePage.hasNextPage) {
+    const result = await query(
+      source,
+      reader,
+      `query($id:ID!,$cursor:String!){product(id:$id){images(first:100,after:$cursor){nodes{id url altText} pageInfo{hasNextPage endCursor}}}}`,
+      { id: p.id, cursor: imagePage.endCursor },
+    );
+    const next = result.product?.images;
+    if (
+      !next ||
+      !imagePage.endCursor ||
+      next.pageInfo.endCursor === imagePage.endCursor ||
+      photos.length + next.nodes.length > 500
+    )
+      throw Error("Shopify image pagination is incomplete.");
+    photos.push(...next.nodes);
+    imagePage = next.pageInfo;
+  }
   const offers = [...p.variants.nodes];
   let cursor = p.variants.pageInfo;
   while (cursor.hasNextPage) {
     const data = await query(
       source,
       reader,
-      `query($id:ID!,$cursor:String!){product(id:$id){variants(first:100,after:$cursor){nodes{id sku barcode ${mrpField} price compareAtPrice inventoryQuantity selectedOptions{name value}} pageInfo{hasNextPage endCursor}}}}`,
+      `query($id:ID!,$cursor:String!){product(id:$id){variants(first:100,after:$cursor){nodes{id image{id url altText} sku barcode ${mrpField} price compareAtPrice inventoryQuantity selectedOptions{name value}} pageInfo{hasNextPage endCursor}}}}`,
       { id: p.id, cursor: cursor.endCursor },
     );
     const next = data.product?.variants;
@@ -40,24 +65,37 @@ async function product(source, reader, p, currency) {
   }
   return {
     id: p.id,
-    name: p.title,...metadata(p),
+    name: p.title,
+    ...metadata(p),
     brand: p.vendor,
     category: p.productType,
     url: p.onlineStoreUrl,
     description: p.descriptionHtml,
-    images: p.images.nodes.map((i) => i.url),
+    images: photos.map((i) => i.url),
+    colorImages: require("./media").galleries(
+      offers.map((v) => ({
+        id: v.id,
+        color: v.selectedOptions.find((o) => /^colou?r$/i.test(o.name))?.value,
+        image: v.image,
+      })),
+      photos,
+      p.id,
+    ),
     currency,
     inventoryUrl: endpoint,
     fulfillmentReady:
       p.status === "ACTIVE" &&
       Boolean(p.onlineStoreUrl) &&
       source.dispatchConfirmed === true,
-    unsupported:
-      p.images.pageInfo.hasNextPage ||
-      p.options.some((o) => !/^size$|^colou?r$|^title$/i.test(o.name)),
+    unsupported: p.options.some(
+      (o) => !/^size$|^colou?r$|^title$/i.test(o.name),
+    ),
     variants: offers.map((v) => ({
       id: v.id,
-      sku: v.sku,barcode:v.barcode,...metadata(v),compareAtPrice:v.compareAtPrice,
+      sku: v.sku,
+      barcode: v.barcode,
+      ...metadata(v),
+      compareAtPrice: v.compareAtPrice,
       sourcePrice: v.price,
       regularPrice: v.compareAtPrice,
       stock: v.inventoryQuantity,
@@ -71,7 +109,7 @@ async function page(source, cursor, reader) {
   const data = await query(
     source,
     reader,
-    `query($cursor:String){shop{currencyCode} products(first:20,after:$cursor,sortKey:ID){nodes{${fields}} pageInfo{hasNextPage endCursor}}}`,
+    `query($cursor:String){shop{currencyCode} products(first:10,after:$cursor,sortKey:ID){nodes{${fields}} pageInfo{hasNextPage endCursor}}}`,
     { cursor: cursor || null },
   );
   const rows = [];

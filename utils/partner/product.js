@@ -183,11 +183,15 @@ function normalized(raw, source, overrides = {}) {
   };
   if (raw.sizeChart)
     fields.specifications["Size chart"] = plain(raw.sizeChart, 1500);
-  if (raw.colorImages)
-    fields.colorImages = raw.colorImages.map((row) => ({
-      color: plain(row.color, 80),
-      images: row.images.map((url) => mediaUrl(url, source)),
-    }));
+  const groups = raw.colorImages ?? require("./media").galleries(offers);
+  if (raw.colorImages || groups.length)
+    fields.colorImages = require("../productImages").normalizeColorImages(
+      groups.map((row) => ({
+        color: plain(row.color, 80),
+        images: row.images.map((url) => mediaUrl(url, source)),
+      })),
+      fields.colors,
+    );
   return { canonical, fields, pricingDetails };
 }
 module.exports = { normalized, stock, plain };

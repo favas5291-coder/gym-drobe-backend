@@ -1,13 +1,17 @@
 "use strict";
 const { hundredths } = require("./pricing");
-const field = /^(?:mrp|maximumretailprice|manufacturermrp)$/i;
+const field = /^(?:mrp|mrpinr|max(?:imum)?retailprice|manufacturermrp)$/i;
 const key = (s) =>
   String(s)
     .toLowerCase()
     .replace(/[\s._-]/g, "");
 function amount(v) {
   if (v && typeof v === "object") {
-    if ((v.currencyCode || v.currency || "INR") !== "INR")
+    if (
+      [v.currencyCode, v.currency, v.priceCurrency].some(
+        (c) => c && c !== "INR",
+      )
+    )
       throw Error("Check MRP currency");
     v = v.amount ?? v.value;
   }
@@ -23,29 +27,67 @@ function amount(v) {
   if (!value) throw Error("Check MRP amount");
   return value / 100;
 }
+function money(m) {
+  if (m.type === "money" && typeof m.value === "string") {
+    try {
+      return JSON.parse(m.value);
+    } catch {
+      // Reject at product validation, without aborting the whole source page.
+      return "invalid";
+    }
+  }
+  const currency = m.priceCurrency || m.currency || m.currencyCode;
+  return currency ? { amount: m.value, currency } : m.value;
+}
 function amounts(record) {
   const found = [];
   for (const [k, v] of Object.entries(record || {})) {
     if (field.test(key(k)) && v != null && v !== "") found.push(v);
   }
   for (const m of [
-    record?.metafields,
+    record?.metafields?.nodes ?? record?.metafields,
     record?.meta_data,
     record?.additionalProperty,
     record?.custom_attributes,
+    record?.extension_attributes?.custom_attributes,
   ].flat()) {
-    if (m && field.test(key(m.key || m.name || m.attribute_code)))
-      found.push(m.value);
+    if (
+      m &&
+      field.test(key(m.key || m.name || m.attribute_code || m.propertyID))
+    )
+      found.push(money(m));
   }
-  if (record?.mrpField?.value) {
-    let val = record.mrpField.value;
-    if (record.mrpField.type === "money")
-      try {
-        val = JSON.parse(val);
-      } catch {
-        val = "invalid";
-      }
-    found.push(val);
+  for (const m of [
+    record?.mrpField,
+    record?.maxRetailField,
+    record?.manufacturerField,
+  ]) {
+    if (m?.value != null && m.value !== "") found.push(money(m));
+  }
+  // An Offer can contain several figures (selling price, list price, fees).
+  // Only an unqualified, explicitly named maximum in INR is a ceiling.
+  for (const spec of [record?.priceSpecification].flat()) {
+    if (
+      !spec ||
+      spec.price == null ||
+      spec.validFrom ||
+      spec.validThrough ||
+      spec.eligibleQuantity ||
+      spec.referenceQuantity ||
+      spec.priceValidUntil
+    )
+      continue;
+    const type = String(spec.priceType || spec.name || "").replace(
+      /^https?:\/\/schema\.org\//i,
+      "",
+    );
+    if (field.test(key(type)))
+      found.push({
+        amount: spec.price,
+        ...(spec.priceCurrency || record.priceCurrency
+          ? { currency: spec.priceCurrency || record.priceCurrency }
+          : {}),
+      });
   }
   return found;
 }
@@ -56,22 +98,33 @@ function metadata(obj) {
 // Only standalone, explicitly labelled declarations. Exclude crossed-out text,
 // scripts, unlabelled prices, ranges, alternative sizes and ambiguous prose.
 function label(html) {
-  if (typeof html !== "string" || !html) return null;
+  if (typeof html !== "string" || !html || html.length > 200000) return null;
   const text = html
-    .slice(0, 200000)
-    .replace(/<(script|style|s|del|strike)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ")
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(
+      /<(script|style|template|noscript|s|del|strike)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,
+      " ",
+    )
+    .replace(
+      /<([a-z][\w:-]{0,50})\b[^<>]{0,2048}(?:\shidden\b|line-through|display\s*:\s*none)[^<>]*>[\s\S]*?<\/\1\s*>/gi,
+      " ",
+    )
     .replace(/<\/?(?:p|li|div|br|tr|section)\b[^>]*>/gi, "\n")
     .replace(/<[^>]*>/g, " ")
     .replace(/&nbsp;|&#160;/gi, " ")
-    .replace(/&#8377;/gi, "₹");
+    .replace(/&#(?:8377|x20b9);/gi, "₹");
   const lines = text
     .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => /^(?:M\.?R\.?P\.?\b|maximum retail price\b)/i.test(l));
+    .map((l) => l.trim().replace(/\s+/g, " "))
+    .filter((l) => /^(?:M\.? ?R\.? ?P\b|max(?:imum)? retail price\b)/i.test(l));
   if (lines.length !== 1) return null;
+  const declaration = lines[0]
+    .replace(/\(\s*(?:incl\.?|inclusive) (?:of )?(?:all )?taxes\.?\s*\)/gi, " ")
+    .replace(/ +/g, " ")
+    .trim();
   const m =
-    /^(?:M\.?R\.?P\.?|maximum retail price)\s*[:–-]?\s*(?:INR|₹|Rs\.?)\s*([\d,]+(?:\.\d{1,2})?)\s*(?:\/-)?\s*(?:(?:incl\.?|inclusive)\s+(?:of\s+)?(?:all\s+)?taxes\.?)?$/i.exec(
-      lines[0],
+    /^(?:M\.? ?R\.? ?P\.?|max(?:imum)? retail price) ?[:–-]? ?(?:INR|₹|Rs\.?) ?([\d,]+(?:\.\d{1,2})?) ?(?:\/-)? ?(?:(?:incl\.?|inclusive) (?:of )?(?:all )?taxes\.?)?$/i.exec(
+      declaration,
     );
   return m ? amount(m[1]) : null;
 }

@@ -129,6 +129,7 @@ app.use("/api/reminders",reminders.router);
 app.use("/api/products", productRoutes);
 if (process.env.PARTNER_IMPORT_ENABLED === "true") {
   app.use("/api/admin/partner-imports", require("./routes/partnerRoutes").router());
+  app.use("/api/supplier-prices", require("./routes/supplierPriceRoutes").supplier());
 }
 app.use("/api/brands", require("./routes/brandRoutes")());
 app.use("/api/auth", authRoutes);
@@ -331,7 +332,7 @@ async function boot() {
   await initializeIndexes([
     ...Object.values(require("./models/ShoppingReminder")),
     Brand,
-    ...(process.env.PARTNER_IMPORT_ENABLED === "true" ? Object.values(require("./models/PartnerImport")) : []),
+    ...(process.env.PARTNER_IMPORT_ENABLED === "true" ? [...Object.values(require("./models/PartnerImport")), require("./models/SupplierPriceRequest")] : []),
     SupportTicket,
     Supplier,
     KitTemplate,

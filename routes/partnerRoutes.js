@@ -80,6 +80,8 @@ const publicConfig = (s) => ({
   interval: s.interval,
   rounding: s.rounding,
   autoPublish: s.autoPublish,
+  releaseWhenReady: !!s.releaseWhenReady,
+  ceilingProfit: s.ceilingProfit,
   importNew: s.importNew,
   syncStock: s.syncStock,
   syncPrice: s.syncPrice,
@@ -196,6 +198,7 @@ function router() {
   require("./inventoryRoutes")(r, handle, bad);
   require("./pricingRoutes")(r, handle, bad);
   require("./repairRoutes")(r,handle,bad);
+  require("./supplierPriceRoutes").admin(r, handle, bad);
   r.get(
     "/",
     handle(async () => ({
@@ -233,6 +236,7 @@ function router() {
         { origin, supplier: input.supplier },
         {
           $setOnInsert: {
+            releaseWhenReady: values.autoPublish === true,
             repairEnabled:true,statusSales:input.statusSales===true && values.dispatchConfirmed===true,
             autoOffers: true, offerCollection:true, minBadge:1,
             priceMode: "smart99",

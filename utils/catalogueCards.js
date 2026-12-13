@@ -5,7 +5,7 @@ const { reviewSummaryLookup, publicReviewSummary } = require("./publicReviewSumm
 const { caps, homePlacementPipeline, placedRows } = require("./homeCardPlacements");
 
 const genders = new Set(["men", "women", "unisex"]);
-const accepted = new Set(["view", "limit", "after", "category", "gender", "placement"]);
+const accepted = new Set(["view", "limit", "after", "category", "gender", "brand", "placement"]);
 
 function invalidRequest() {
   return Object.assign(new Error("Invalid catalogue card filters or cursor."), { status: 400 });
@@ -14,19 +14,23 @@ function invalidRequest() {
 function cardPage(query) {
   const { placement, after } = query;
   if (placement !== undefined && (typeof placement !== "string" || !Object.hasOwn(caps, placement) ||
-      after !== undefined || query.gender !== undefined || query.category !== undefined)) throw invalidRequest();
+      after !== undefined || query.gender !== undefined || query.category !== undefined || query.brand !== undefined)) throw invalidRequest();
   const limit = query.limit ?? String(placement ? caps[placement] : 8);
   const category = query.category;
+  const brand = query.brand;
   const gender = typeof query.gender === "string" ? query.gender.toLowerCase() : query.gender;
   if (Object.keys(query).some(key => !accepted.has(key)) ||
       typeof limit !== "string" || !/^[1-9]\d?$/.test(limit) || Number(limit) > (placement ? caps[placement] : 24) ||
       (category !== undefined && (typeof category !== "string" || !category.trim() ||
         category.length > 100 || /[,\x00-\x1f\x7f]/.test(category))) ||
+      (brand !== undefined && (typeof brand !== "string" || !brand.trim() ||
+        brand.length > 100 || /[\x00-\x1f\x7f]/.test(brand))) ||
       (gender !== undefined && !genders.has(gender))) throw invalidRequest();
   const match = { isActive: true };
   // Literal equality only. Department aliases, multi-select and fuzzy search
   // continue through the full catalogue's existing client filtering.
   if (category) match.category = category.trim();
+  if (brand) match.brand = brand.trim().normalize("NFC");
   if (gender) match.gender = gender;
   let cursor = null;
   if (after !== undefined) {

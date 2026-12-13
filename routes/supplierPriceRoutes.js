@@ -1,0 +1,348 @@
+"use strict";
+const express = require("express");
+const { createHash, randomBytes, randomUUID } = require("node:crypto");
+const Request = require("../models/SupplierPriceRequest");
+const { Listing, Connection, Audit } = require("../models/PartnerImport");
+const { plain } = require("../utils/partner/product");
+const { secureUrl } = require("../utils/partner/access");
+const mrp = require("../utils/partner/mrp");
+const feed = require("../utils/partner/mrpFeed");
+
+const hash = (token) => createHash("sha256").update(token).digest("hex");
+const day = 86400000;
+const keyPattern = /^[pv]_[A-Za-z0-9_:/-]{1,180}$/;
+const clean = (v) =>
+  typeof v === "string" || typeof v === "number" ? plain(v) : "";
+
+function link(value, source, photo = false) {
+  if (typeof value !== "string" || !value) return "";
+  try {
+    const url = new URL(secureUrl(new URL(value, source.origin)));
+    if (
+      url.origin !== new URL(source.origin).origin &&
+      !(
+        photo &&
+        url.hostname === "cdn.shopify.com" &&
+        /^shopify/.test(source.platform)
+      )
+    )
+      return "";
+    // Do not forward private feed paths, signed query parameters or credentials.
+    if (
+      source.feed &&
+      new URL(source.feed, source.origin).pathname === url.pathname
+    )
+      return "";
+    url.search = "";
+    return url.href;
+  } catch {
+    return "";
+  }
+}
+
+// Allowlist public product attributes only. Refuse repeated variant IDs even
+// when one holder of that ID is already priced.
+async function missing(source, listings) {
+  const rows = [],
+    seen = new Set(),
+    duplicates = new Set();
+  for await (const listing of listings) {
+    const raw = listing.prepared?.raw || listing.source;
+    if (!raw) continue;
+    if (raw.variants && !Array.isArray(raw.variants)) continue;
+    for (const v of raw.variants || []) {
+      if (!v?.id) continue;
+      const key = "v_" + v.id;
+      if (seen.has(key)) duplicates.add(key);
+      seen.add(key);
+    }
+    if (
+      listing.discontinued ||
+      listing.overrides?.unpublish ||
+      raw.discontinued ||
+      !source.mrpRequired ||
+      mrp.exempt(source, raw)
+    )
+      continue;
+    const key = "p_" + listing.externalId;
+    if (!keyPattern.test(key)) continue;
+    let resolved;
+    try {
+      resolved = mrp.resolve(raw, source);
+    } catch {
+      continue;
+    }
+    const photos = new Map();
+    if (Array.isArray(raw.colorImages)) {
+      for (const group of raw.colorImages) {
+        const color = clean(group?.color);
+        const image = link(group?.images?.[0], source, true);
+        if (color && image) photos.set(color, photos.has(color) ? null : image);
+      }
+    }
+    const variants = [];
+    for (const v of resolved.variants || [resolved]) {
+      if (v.mrp > 0 || (resolved.variants && !v.id)) continue;
+      const id = resolved.variants ? "v_" + v.id : key;
+      if (!keyPattern.test(id) || id === "v_undefined") continue;
+      const size = clean(v.size),
+        color = clean(v.color);
+      variants.push({
+        key: resolved.variants ? id : "v_undefined",
+        sku: clean(v.sku),
+        color,
+        ...(photos.get(color) ? { image: photos.get(color) } : {}),
+        size,
+        option: [color, size].filter(Boolean).join(" "),
+      });
+    }
+    if (variants.length)
+      rows.push({
+        key,
+        name: clean(raw.name),
+        url: link(listing.canonical || raw.url, source),
+        image: link(raw.images?.[0] || raw.image, source, true),
+        variants,
+      });
+  }
+  for (const row of rows)
+    row.variants = row.variants.filter((v) => !duplicates.has(v.key));
+  return rows.filter((row) => row.variants.length);
+}
+
+function answers(rows, text) {
+  if (typeof text !== "string" || !text || text.length > 800000) return null;
+  const available = new Set(
+    rows.flatMap((r) =>
+      r.variants.map((v) => (v.key === "v_undefined" ? r.key : v.key)),
+    ),
+  );
+  for (const line of text.split("\n")) {
+    const parts = line.split(",");
+    if (
+      parts.length !== 2 ||
+      !available.delete(parts[0]) ||
+      !/^\d{1,8}(?:\.\d{1,2})?$/.test(parts[1]) ||
+      Number(parts[1]) <= 0
+    )
+      return null;
+  }
+  return text;
+}
+
+async function requestedRows(source, bad) {
+  source.mrpPolicy = source.mrpDraft || source.mrpPolicy;
+  await feed.attach(source);
+  const cursor = Listing.find({ connection: source._id })
+    .select(
+      "externalId canonical prepared.raw source discontinued overrides.unpublish",
+    )
+    .lean()
+    .cursor({ batchSize: 100 });
+  const rows = await missing(source, cursor);
+  if (!rows.length)
+    throw bad("No missing MRPs with unique item IDs were found.");
+  return rows;
+}
+const active = () => ({ expires: { $gt: new Date() }, submittedAt: null });
+function admin(router, handle, bad) {
+  const path = "/supplier-request/:source";
+  router.get(
+    path + "/template",
+    handle(async (req) => {
+      const source = await Connection.findById(req.params.source).lean();
+      if (!source) throw bad("Choose a connected brand.");
+      return { rows: await requestedRows(source, bad) };
+    }),
+  );
+  router.post(
+    path,
+    handle(async (req) => {
+      const source = await Connection.findById(req.params.source).lean();
+      if (!source) throw bad("Choose a connected brand.");
+      const eligible = {
+        _id: source._id,
+        $or: [
+          { expires: { $lte: new Date() }, submittedAt: null },
+          { purgeAt: { $lte: new Date() } },
+        ],
+      };
+      const existing = await Request.exists({
+        _id: source._id,
+        $nor: [eligible],
+      });
+      if (existing)
+        throw bad("Refresh the request and close it before creating another.");
+      const rows = await requestedRows(source, bad);
+      const count = rows.reduce((total, r) => total + r.variants.length, 0);
+      if (Buffer.byteLength(JSON.stringify(rows)) > 11000000 || count > 25000)
+        throw bad(
+          "Use a connected supplier feed for a catalogue of this size.",
+        );
+      const token = randomBytes(32).toString("hex");
+      const issuedAt = new Date(),
+        expires = new Date(+issuedAt + 7 * day);
+      const requestId = randomUUID();
+      await Request.findOneAndReplace(
+        eligible,
+        {
+          _id: source._id,
+          actor: req.user._id,
+          supplier: source.supplier,
+          requestId,
+          digest: hash(token),
+          brand: clean(source.brand || source.name),
+          rows,
+          count,
+          issuedAt,
+          expires,
+          purgeAt: new Date(+issuedAt + 30 * day),
+        },
+        { upsert: true, runValidators: true },
+      );
+      await Audit.create({
+        actor: req.user._id,
+        connection: source._id,
+        type: "supplier-request",
+        message: "Created a private MRP request for " + count + " options.",
+      });
+      return { token, requestId, expires, count, issuedAt };
+    }),
+  );
+  router.get(
+    path,
+    handle(async (req) => {
+      const source = await Connection.findById(req.params.source)
+        .select("supplier")
+        .lean();
+      if (!source) throw bad("Choose a connected brand.");
+      const record = await Request.findOne({
+        _id: req.params.source,
+        purgeAt: { $gt: new Date() },
+        $or: [active(), { submittedAt: { $ne: null } }],
+      })
+        .select(req.query.reply === "1" ? "" : "-answers -rows -attestedBy")
+        .lean();
+      if (!record) return { request: null };
+      if (String(record.supplier) !== String(source.supplier))
+        return {
+          request: {
+            requestId: record.requestId,
+            submittedAt: record.submittedAt,
+            changed: true,
+          },
+        };
+      const {
+        requestId,
+        issuedAt,
+        expires,
+        count,
+        submittedAt,
+        answers,
+        attestedBy,
+      } = record;
+      return {
+        request: {
+          requestId,
+          issuedAt,
+          expires,
+          count,
+          submittedAt,
+          answers,
+          attestedBy,
+          ...(submittedAt ? { rows: record.rows } : {}),
+        },
+      };
+    }),
+  );
+  router.delete(
+    path,
+    handle(async (req) => {
+      if (typeof req.body?.requestId !== "string")
+        throw bad("Refresh this request.");
+      const record = await Request.findOneAndDelete({
+        _id: req.params.source,
+        requestId: req.body.requestId,
+        ...(req.body.closeReply === true
+          ? { submittedAt: { $ne: null } }
+          : { submittedAt: null }),
+      }).select("_id");
+      if (!record)
+        throw bad("The request changed. Refresh to check for a reply.");
+      await Audit.create({
+        actor: req.user._id,
+        connection: record._id,
+        type: "supplier-request",
+        message: req.body.closeReply
+          ? "Closed supplier price reply."
+          : "Revoked supplier price link.",
+      });
+      return { closed: true };
+    }),
+  );
+}
+
+function supplier() {
+  const router = express.Router();
+  const attempts = new Map();
+  router.post(["/open", "/submit"], async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    const unavailable = () =>
+      res.status(410).json({
+        message:
+          "This link is invalid, expired or already used. Please request a new link from GymDrobe.",
+      });
+    const now = Date.now();
+    if (attempts.size >= 4096) {
+      for (const [key, slot] of attempts)
+        if (slot.until <= now) attempts.delete(key);
+    }
+    const key = req.ip;
+    let slot = attempts.get(key);
+    if (!slot || slot.until <= now) {
+      if (attempts.size >= 4096) return res.sendStatus(429);
+      attempts.set(key, (slot = { count: 0, until: now + 60000 }));
+    }
+    if (++slot.count > 90)
+      return res.status(429).json({ message: "Please retry in a minute." });
+    const token = req.body?.token;
+    if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token))
+      return unavailable();
+    try {
+      const digest = hash(token);
+      const record = await Request.findOne({ digest, ...active() }).lean();
+      if (
+        !record ||
+        !(await Connection.exists({
+          _id: record._id,
+          supplier: record.supplier,
+        }))
+      )
+        return unavailable();
+      if (req.path === "/open")
+        return res.json({
+          brand: record.brand,
+          rows: record.rows,
+          expires: record.expires,
+        });
+      const who = clean(req.body.name);
+      const values = answers(record.rows, req.body.mrps);
+      if (!values || who.length < 2 || req.body.confirm !== true)
+        return res.status(400).json({
+          message:
+            "Provide your name, confirm the source and enter positive INR MRPs only for the requested options.",
+        });
+      // Atomic consumption. Replies are private proposals, never live prices.
+      const result = await Request.updateOne(
+        { digest, ...active() },
+        { $set: { submittedAt: new Date(), answers: values, attestedBy: who } },
+      );
+      if (result.modifiedCount !== 1) return unavailable();
+      return res.json({ received: true });
+    } catch {
+      return res.status(503).json({ message: "Please try again shortly." });
+    }
+  });
+  return router;
+}
+module.exports = { admin, supplier, answers, missing };
