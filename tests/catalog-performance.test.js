@@ -13,7 +13,8 @@ test("public catalogue uses lean read and excludes confidential product fields",
   let response = null;
   let cacheHeader = "";
   Product.find = query => {
-    assert.deepEqual(query, {isActive:true});
+    assert.deepEqual(query.$or[0], {isActive:true,catalogueOnly:{$ne:true}});
+    assert.deepEqual(query.$or[1], {isActive:false,catalogueOnly:true,partnerArchived:{$ne:true},partnerListing:{$type:"objectId"}});
     return { lean: async () => {
       leanCalls++;
       return [{_id:id,name:"Gym T-Shirt",isActive:true,stock:5,price:950,

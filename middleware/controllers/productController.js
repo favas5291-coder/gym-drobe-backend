@@ -15,6 +15,7 @@ const {
 } = require("../../utils/productVideo");
 
 const Product = require("../../models/Product");
+const { visible, customerView } = require("../../utils/partner/storeVisibility");
 const { readCatalogueCards } = require("../../utils/catalogueCards");
 const { reviewSummaryLookup, publicReviewSummary } = require("../../utils/publicReviewSummary");
 
@@ -1174,7 +1175,7 @@ function serializeProduct(
     delete data.meeshoProductLink;
   }
 
-  return data;
+  return admin ? data : customerView(data);
 }
 
 function productFilter(identifier, activeOnly) {
@@ -1217,7 +1218,7 @@ function productFilter(identifier, activeOnly) {
   };
 
   if (activeOnly) {
-    filter.isActive = true;
+    filter.$and = [visible];
   }
 
   return filter;
@@ -1808,9 +1809,7 @@ async function getProducts(req, res) {
     // hydration to reduce CPU and memory on every cold/large listing request.
     // serializeProduct still removes supplier and purchase-cost fields.
     const products =
-      await Product.find({
-        isActive: true,
-      }).lean();
+      await Product.find(visible).lean();
 
     const productsRead = performance.now();
 
@@ -2446,7 +2445,11 @@ async function updateProduct(
       payload
     );
 
-    if (own(payload, "isActive")) product.partnerArchived = !payload.isActive;
+    if (own(payload, "isActive")) {
+      if (product.catalogueOnly && payload.isActive) throw httpError(409,"Complete verification in Brand Importer first.");
+      product.partnerArchived = !payload.isActive;
+      product.catalogueOnly = false;
+    }
 
     // Video and private bookmark changes do not republish
     // the product or change inventory.
@@ -2638,6 +2641,8 @@ async function setVisibility(
 
     protectSave(product);
 
+    if (product.catalogueOnly && isActive) throw httpError(409,"Complete verification in Brand Importer first.");
+    product.catalogueOnly = false;
     product.isActive = isActive;
     product.partnerArchived = !isActive;
 

@@ -81,6 +81,8 @@ const publicConfig = (s) => ({
   rounding: s.rounding,
   autoPublish: s.autoPublish,
   releaseWhenReady: !!s.releaseWhenReady,
+  awaitingPublication: !!s.awaitingPublication,
+  showPending: require("../utils/partner/storeVisibility").authorized(s),
   contentApproved: Boolean(s.cataloguePermission?.approvedAt &&
     s.cataloguePermission.origin === s.origin &&
     String(s.cataloguePermission.supplier) === String(s.supplier)),
@@ -239,7 +241,8 @@ function router() {
         { origin, supplier: input.supplier },
         {
           $setOnInsert: {
-            releaseWhenReady: values.autoPublish === true,
+            awaitingPublication: input.importOnly === true,
+            releaseWhenReady: input.importOnly !== true && values.autoPublish === true,
             repairEnabled:true,statusSales:input.statusSales===true && values.dispatchConfirmed===true,
             autoOffers: true, offerCollection:true, minBadge:1,
             priceMode: "smart99",
@@ -574,6 +577,8 @@ function router() {
         row.overrides,
       );
       await row.save();
+      if (unpublish === true && row.product)
+        await Product.updateOne({_id:row.product,partnerListing:row._id},{$set:{isActive:false,catalogueOnly:false}});
       await Audit.create({
         connection: s._id,
         listing: row._id,
@@ -601,7 +606,7 @@ function router() {
         for await (const row of cursor)
           await Product.updateOne(
             { _id: row.product, partnerListing: row._id },
-            { $set: { isActive: false } },
+            { $set: { isActive: false, catalogueOnly: false } },
             { session },
           );
         await Listing.updateMany(
@@ -640,7 +645,7 @@ function router() {
               "Product changed subsequently. Review the later revision.",
             );
         if (event.before) p.set(event.before);
-        else p.isActive = false;
+        else { p.isActive = false; p.catalogueOnly = false; }
         await p.save({ session });
         await Audit.create(
           [

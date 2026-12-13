@@ -45,7 +45,7 @@ function mediaUrl(value, source) {
     throw Error("Approve the partner media host: " + url.hostname);
   return url.href;
 }
-function normalized(raw, source, overrides = {}) {
+function normalized(raw, source, overrides = {}, { preview = false } = {}) {
   if (!raw || raw.unsupported)
     throw Error("A complete variant and current-price feed is required.");
   const { prepare, statusOnly } = require("./repair");
@@ -95,7 +95,7 @@ function normalized(raw, source, overrides = {}) {
     variantPrices = [],
     variantSkus = [],
     variants = Object.create(null);
-  let total = 0;
+  let total = 0, stockPending = false;
   for (const v of offers) {
     const size = plain(v.size, 50),
       color = plain(v.color, 80);
@@ -114,7 +114,12 @@ function normalized(raw, source, overrides = {}) {
     const status = statusOnly(v, source);
     // Zero in the numeric ledger means no counted inventory. Permission to order
     // one is a separate, locally consumable allowance, never a supplier quantity.
-    const count = status ? 0 : stock(v);
+    // Missing quantities can produce a display-only draft. Keep the source
+    // unknown and allocate no sellable stock. Checkout never uses preview mode.
+    const pending = preview && !status && v.stock == null &&
+      v.availability !== false && v.availability !== "out_of_stock";
+    if (pending) stockPending = true;
+    const count = status || pending ? 0 : stock(v);
     if (status)
       allowances.push({
         size,
@@ -249,6 +254,6 @@ function normalized(raw, source, overrides = {}) {
       })),
       fields.colors,
     );
-  return { canonical, fields, pricingDetails };
+  return { canonical, fields, pricingDetails, ...(stockPending ? {stockPending} : {}) };
 }
 module.exports = { normalized, stock, plain };

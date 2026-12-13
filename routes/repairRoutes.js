@@ -130,7 +130,7 @@ async function plan(req, bad, session = null) {
     .populate({
       path: "product",
       select:
-        "price isActive variantPrices.size variantPrices.color variantPrices.customerUnitAmount +partnerListing +partnerArchived",
+        "price isActive catalogueOnly stockStatus variantPrices.size variantPrices.color variantPrices.customerUnitAmount +partnerListing +partnerArchived",
       options: { session },
       retainNullValues: true,
       transform: (doc, id) => doc || { _id: id, missing: true },
@@ -171,6 +171,8 @@ async function plan(req, bad, session = null) {
         row.product?.isActive === true &&
         !row.product.partnerArchived &&
         String(row.product.partnerListing) === String(row._id),
+      catalogueOnly: row.product?.catalogueOnly === true && row.product.isActive === false &&
+        !row.product.partnerArchived && String(row.product.partnerListing) === String(row._id),
       excluded: row.publicationState === "excluded",
       productId: row.product?._id,
       held: !!row.publicationHold,
@@ -223,6 +225,7 @@ async function plan(req, bad, session = null) {
       if (!result.published)
         issues.push("Refresh stock and price verification");
     }
+    if (raw.publicationRestricted) issues.push("Publication restricted");
     if (result.excluded) issues.push("Excluded from the previous selection");
 
     if (source.platform === "shopify" && !target.currency)
@@ -255,11 +258,13 @@ async function plan(req, bad, session = null) {
     if (supplier?.marketplaceAccount && !raw.commercialDetails)
       issues.push("Supply marketplace agreement and costs");
     try {
-      const { fields } = normalized(
+      const { fields, stockPending } = normalized(
         body.inr && !raw.currency ? { ...raw, currency: "INR" } : raw,
         target,
         row.overrides,
+        { preview: !supplier?.marketplaceAccount },
       );
+      if (stockPending) issues.push("Stock verification pending.");
       result.category = fields.category;
       result.gender = fields.gender;
       result.image = fields.image;
@@ -320,6 +325,9 @@ async function plan(req, bad, session = null) {
     if (source.mrpRequired && !exempt && !result.mrpVerified)
       issues.push("Supply verified MRP");
     result.issues = [...new Set(issues)];
+    result.previewCandidate = !supplier?.marketplaceAccount && result.issues.length > 0 &&
+      result.issues.every(issue => ["Supply verified MRP", "Connect inventory endpoint",
+        "Confirm one-unit fulfilment or provide counts", "Stock verification pending."].includes(issue));
     result.retryable = publication.canRetry(result);
     for (const issue of result.issues)
       reasons[issue] = (reasons[issue] || 0) + 1;
@@ -521,12 +529,20 @@ module.exports = (r, handle, bad) => {
                 supplier: source.supplier, origin: source.origin,
               };
             }
+            settings.awaitingPublication = false;
+            if (req.body.showPending === true) {
+              settings.cataloguePermission = {
+                ...(settings.cataloguePermission || permission),
+                showPending: true, approvedBy: req.user._id, approvedAt: new Date(),
+              };
+            }
             // Only the explicit brand-wide action may opt previously blocked rows
             // into future checks. A supplier request grants no such permission.
             if (req.body.approveWaiting === true && settings.autoPublish)
               settings.releaseWhenReady = true;
           }
-          const release = remaining && !picked && settings.releaseWhenReady;
+          const release = remaining && !picked && (settings.releaseWhenReady ||
+            (all && req.body.showPending === true));
           const configurationOnly =
             req.body.activateOnly === true &&
             source.mrpDraft &&
