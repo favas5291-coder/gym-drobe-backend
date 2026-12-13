@@ -42,14 +42,17 @@ function observation(v) {
   return v.availability === true ? "available" : "unknown";
 }
 
-function syncPreview({ product, source, raw, fields, display, mrpVerified, row, job, first }) {
+function syncPreview({ product, allowEstimate, source, raw, fields, display, mrpVerified, row, job, first }) {
   if (!display) {
     if (product.previewStatus) product.previewStatus = undefined;
     return;
   }
   const pending = mrpVerified ? "stock" : "price";
   if (!first && !source.syncStock) {
-    if (product.previewStatus) product.previewStatus.pending = pending;
+    if (product.previewStatus) {
+      product.previewStatus.pending = pending;
+      product.previewStatus.estimateUntil = undefined;
+    }
     else product.previewStatus = { pending, options: [], expires: 0 };
     return;
   }
@@ -61,18 +64,37 @@ function syncPreview({ product, source, raw, fields, display, mrpVerified, row, 
   const options = fields.variantPrices.map(({ color, size }, index) => ({
     color, size, state: observation(offers[index]),
   }));
-  product.previewStatus = { pending, expires: checked + lifetime, options };
+  // Store only validated customer amounts. Do not turn a quote into an
+  // orderable price, expose a source cost or promote an unverified discount.
+  const prices = fields.variantPrices;
+  const estimates = allowEstimate && authorized(source) && source.currency === "INR" &&
+    prices.length > 0 && prices.length === offers.length &&
+    prices.every(v => Number.isSafeInteger(v.customerUnitAmount) && v.customerUnitAmount > 0 &&
+      (v.mrpUnitAmount == null || v.customerUnitAmount <= v.mrpUnitAmount));
+  let estimateUntil;
+  if (estimates) {
+    estimateUntil = checked + lifetime;
+    options.forEach((option, i) => {
+      const end = offers[i].saleEnd ?? raw.saleEnd;
+      if (end) estimateUntil = Math.min(estimateUntil, Date.parse(end));
+      option.estimatePaise = prices[i].customerUnitAmount;
+    });
+  }
+  product.previewStatus = { pending, expires: checked + lifetime, options, estimateUntil };
 }
 
 function publicPreview(status) {
   if (!["stock", "price"].includes(status?.pending)) return;
   const fresh = Number.isFinite(status.expires) && status.expires > Date.now();
-  const options = fresh && Array.isArray(status.options) ? status.options.map(({size, color, state}) => ({
+  const estimateUntil = fresh && Number.isFinite(status.estimateUntil) &&
+    status.estimateUntil > Date.now() ? status.estimateUntil : 0;
+  const options = fresh && Array.isArray(status.options) ? status.options.map(({size, color, state, estimatePaise}) => ({
+    ...(estimateUntil && Number.isSafeInteger(estimatePaise) && estimatePaise > 0 ? { estimatePaise } : {}),
     size: typeof size === "string" ? size : "",
     color: typeof color === "string" ? color : "",
     state: ["sold", "available", "preorder", "backorder"].includes(state) ? state : "unknown",
   })) : [];
-  return { pending: status.pending, expires: fresh ? status.expires : 0, options };
+  return { ...(estimateUntil ? { estimateUntil } : {}), pending: status.pending, expires: fresh ? status.expires : 0, options };
 }
 
 const displayFields = new Set((

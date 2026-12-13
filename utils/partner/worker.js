@@ -451,7 +451,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
     row, product, source, job, supplier, state:decision.state, reason, raw,
   });
   if (display || product.catalogueOnly) product.catalogueOnly = display;
-  require("./storeVisibility").syncPreview({ product, source, raw, fields, display, mrpVerified, row, job, first });
+  require("./storeVisibility").syncPreview({ product, source, raw, fields, allowEstimate: first || updatePrice, display, mrpVerified, row, job, first });
   if (display) {
     product.offerUntil = undefined;
     product.offerStarted = undefined;
