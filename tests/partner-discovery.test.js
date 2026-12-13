@@ -66,6 +66,7 @@ test("restricted Shopify pagination recovers via nested gzip maps with exact pro
   const last = await page(source, first.next, read);
   assert.equal(last.rows.length, 1);
   assert.equal(last.skipped, 1);
+  assert.deepEqual(last.reasons, { policy: 1 });
   assert.equal(last.next, null);
   assert.equal(last.rows[0].variants[0].availability, true);
   assert.equal(

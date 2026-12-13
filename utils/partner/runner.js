@@ -68,7 +68,7 @@ function startPartnerWorker() {
           const { Audit } = require("../../models/PartnerImport");
           const gates = await Connection.find()
             .select(
-              "supplier platform repairEnabled dispatchConfirmed statusSales mrpRequired currency priceMode autoPublish releaseWhenReady mrpPolicy.mode mrpDraft.mode mrpDraft.check paused",
+              "lastError nextRun awaitingPublication interval supplier platform repairEnabled dispatchConfirmed statusSales mrpRequired currency priceMode autoPublish releaseWhenReady mrpPolicy.mode mrpDraft.mode mrpDraft.check paused",
             )
             .lean();
           const blockers = await Listing.aggregate([
@@ -104,6 +104,7 @@ function startPartnerWorker() {
           // A read-only source audit. Do not apply approvals, call suppliers or log item data.
           for (const c of gates) {
             if (c.platform !== "shopify") continue;
+            await require("./discoveryReport").report(c).catch(()=>console.warn("Discovery audit deferred."));
             const count = {
               products: 0,
               explicit: 0,
