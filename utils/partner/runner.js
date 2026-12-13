@@ -47,7 +47,7 @@ function startPartnerWorker() {
           const { Audit } = require("../../models/PartnerImport");
           const gates = await Connection.find()
             .select(
-              "supplier platform repairEnabled dispatchConfirmed statusSales mrpRequired currency priceMode autoPublish",
+              "supplier platform repairEnabled dispatchConfirmed statusSales mrpRequired currency priceMode autoPublish releaseWhenReady mrpPolicy.mode mrpDraft.mode mrpDraft.check paused",
             )
             .lean();
           const blockers = await Listing.aggregate([
@@ -90,13 +90,31 @@ function startPartnerWorker() {
               verifiedVariants: 0,
               compareCandidates: 0,
               incomplete: 0,
+              held: 0,
+              blocked: 0,
+              protected: 0,
+              excluded: 0,
+              legacyHolds: 0,
+              approvedWaiting: 0,
+              activePolicy: c.mrpPolicy?.mode || "auto",
+              preview: c.mrpDraft?.check || "none",
+              autoRelease: !!(c.autoPublish && c.releaseWhenReady),
+              paused: !!c.paused,
             };
             for await (const item of Listing.find({ connection: c._id })
-              .select("source")
+              .select("source publicationState publicationHold")
               .lean()
               .cursor({ batchSize: 50 })) {
               const raw = item.source;
               count.products++;
+              if (item.publicationHold) count.held++;
+              if (item.publicationHold && !item.publicationState) count.legacyHolds++;
+              if (item.publicationState === "blocked") {
+                count.blocked++;
+                if (count.autoRelease) count.approvedWaiting++;
+              }
+              if (item.publicationState === "protected") count.protected++;
+              if (item.publicationState === "excluded") count.excluded++;
               if (!raw?.variants?.length) {
                 count.incomplete++;
                 continue;

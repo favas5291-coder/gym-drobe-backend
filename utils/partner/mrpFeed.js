@@ -1,6 +1,6 @@
 "use strict";
 const crypto = require("node:crypto");
-const { key, amount, current } = require("./mrp");
+const { key, amount, current, shopifyId } = require("./mrp");
 const { secureUrl, encrypt, decrypt } = require("./access");
 const { canonicalUrl } = require("./identity");
 const { MrpBook, Listing } = require("../../models/PartnerImport");
@@ -158,10 +158,21 @@ function decode(buffer, type) {
   }
   if (type.includes("json")) {
     const data = JSON.parse(text);
-    if (data.next || data.hasMore)
+    const rows = data.prices || data.products || data;
+    const total = data.total ?? data.total_count ?? data.pagination?.total;
+    if (
+      data.next ||
+      data.hasMore ||
+      data.next_cursor ||
+      data.nextCursor ||
+      data.links?.next ||
+      data.pageInfo?.hasNextPage ||
+      data.pagination?.next ||
+      data.pagination?.hasMore ||
+      (Array.isArray(rows) && total != null && Number(total) !== rows.length)
+    )
       throw Error("Connect a complete price list export.");
     if (Array.isArray(data.values)) return matrix(data.values);
-    const rows = data.prices || data.products || data;
     return Array.isArray(rows) ? rows.flatMap(variants) : rows;
   }
   const root = require("./adapters").xmlTree(text);
@@ -169,6 +180,14 @@ function decode(buffer, type) {
     root.name === "rss"
       ? root.children.find((c) => c.name === "channel")
       : root;
+  if (
+    parent.children.some(
+      (r) =>
+        (r.name === "next" && r.text.trim()) ||
+        (r.name === "link" && r.attributes.rel === "next"),
+    )
+  )
+    throw Error("Connect a complete price list export.");
   return parent.children
     .filter((r) =>
       ["product", "item", "row", "variant", "entry"].includes(r.name),
@@ -177,7 +196,7 @@ function decode(buffer, type) {
 }
 const text = (v) => String(v ?? "").trim();
 const fields = ["variant", "sku", "barcode", "product", "url"];
-function normalize(record, origin, isolatePriceErrors = false) {
+function normalize(record, origin, isolatePriceErrors = false, platform) {
   const row = Object.create(null);
   for (const [k, v] of Object.entries(record)) {
     if (Object.hasOwn(row, key(k))) throw Error("Duplicate price list column.");
@@ -205,15 +224,23 @@ function normalize(record, origin, isolatePriceErrors = false) {
     if (id != null && typeof id !== "string" && !Number.isSafeInteger(id))
       throw Error("Use plain text for supplier identifiers.");
   }
+  function single(values, convert) {
+    const distinct = new Set(values.map(text).filter(Boolean).map(convert));
+    if (distinct.size > 1) throw Error("Conflicting supplier identifiers.");
+    return [...distinct][0] || "";
+  }
   const info = {
-    product: text(row.productid ?? row.productkey).replace(/^p_/, ""),
-    variant: text(row.variantid).replace(/^v_/, ""),
-    sku: text(row.sku ?? row.variantsku).toUpperCase(),
-    barcode: text(row.barcode ?? row.gtin ?? row.ean),
-    url:
-      row.url || row.producturl
-        ? canonicalUrl(row.url || row.producturl, origin)
-        : "",
+    product: single([row.productid, row.productkey], (s) =>
+      shopifyId(s.replace(/^p_/, ""), "Product", platform),
+    ),
+    variant: shopifyId(
+      text(row.variantid).replace(/^v_/, ""),
+      "ProductVariant",
+      platform,
+    ),
+    sku: single([row.sku, row.variantsku], (s) => s.toUpperCase()),
+    barcode: single([row.barcode, row.gtin, row.ean], (s) => s),
+    url: single([row.url, row.producturl], (s) => canonicalUrl(s, origin)),
   };
   const primary = fields.find((f) => info[f]);
   if (!primary || fields.some((f) => info[f].length > 2048))
@@ -250,19 +277,33 @@ function normalize(record, origin, isolatePriceErrors = false) {
     return { ...info, primary, invalid: true };
   }
 }
-function index(rows, ambiguous = []) {
+function index(rows, ambiguous = [], platform) {
   const data = new Map(),
-    blocked = new Set(ambiguous);
-  for (const row of rows) {
+    blocked = new Set(
+      ambiguous.map((id) =>
+        id.startsWith("variant:")
+          ? "variant:" + shopifyId(id.slice(8), "ProductVariant", platform)
+          : id,
+      ),
+    );
+  for (const original of rows) {
+    const row =
+      platform === "shopify" || platform === "shopify-admin"
+        ? {
+            ...original,
+            product: shopifyId(original.product, "Product", platform),
+            variant: shopifyId(original.variant, "ProductVariant", platform),
+          }
+        : original;
     const id = row.primary + ":" + row[row.primary];
     data.set(id, data.has(id) || blocked.has(id) ? null : row);
   }
   return data;
 }
-function match(book, raw, v, origin) {
+function match(book, raw, v, origin, platform) {
   const ids = {
-    product: text(raw.id),
-    variant: v === raw ? "" : text(v.id),
+    product: shopifyId(text(raw.id), "Product", platform),
+    variant: v === raw ? "" : shopifyId(text(v.id), "ProductVariant", platform),
     sku: text(v.sku).toUpperCase(),
     barcode: text(v.barcode ?? v.gtin ?? v.ean),
     url: raw.url ? canonicalUrl(raw.url, origin) : "",
@@ -338,10 +379,14 @@ async function fetchList(
       },
     });
   }
+  if (data.link && /\brel\s*=\s*["']?next\b/i.test(data.link))
+    throw Error("Connect a complete price list export.");
   const records = decode(data.buffer, data.type);
   if (!Array.isArray(records) || !records.length || records.length > 50000)
     throw Error("Supply a complete price list of up to 50,000 rows.");
-  const rows = records.map((r) => normalize(r, c.origin, true)).filter(Boolean);
+  const rows = records
+    .map((r) => normalize(r, c.origin, true, c.platform))
+    .filter(Boolean);
   if (
     !rows.some((r) => !r.invalid) ||
     Buffer.byteLength(JSON.stringify(rows)) > 10000000
@@ -365,7 +410,7 @@ async function ambiguous(c, rows) {
     for (const v of item.source?.variants || [item.source || {}]) {
       for (const id of [
         "sku:" + text(v.sku).toUpperCase(),
-        "variant:" + text(v.id),
+        "variant:" + shopifyId(text(v.id), "ProductVariant", c.platform),
         "barcode:" + text(v.barcode ?? v.gtin ?? v.ean),
       ]) {
         if (seen.has(id)) seen.set(id, seen.get(id) + 1);
@@ -428,7 +473,7 @@ async function attach(c, { job, session, failClosed = false } = {}) {
           .lean();
     if (!book) throw Error("Supplier list changed. Refresh verification.");
     if (cache.size >= 4) cache.delete(cache.keys().next().value);
-    cache.set(id, index(book.rows, book.blocked));
+    cache.set(id, index(book.rows, book.blocked, c.platform));
   }
   c.mrpBook = cache.get(id);
   c.mrpCheckedAt = entry.checkedAt;

@@ -15,23 +15,27 @@ async function plan(req, bad, session = null) {
   const body = req.body;
   const source = await Connection.findById(body.source).session(session).lean();
   if (!source) throw bad("Select an existing connection.");
+  const flag = (key, fallback) => {
+    if (body[key] !== undefined && typeof body[key] !== "boolean")
+      throw bad("Choose a valid supplier setting.");
+    return body[key] ?? source[key] ?? fallback;
+  };
+  const autoPublish = flag("autoPublish", false);
   const settings = {
     repairEnabled: true,
     ...(source.mrpDraft || source.mrpPolicy
       ? { mrpPolicy: source.mrpDraft || source.mrpPolicy }
       : {}),
     ...(body.inr === true ? { currency: "INR" } : {}),
-    statusSales: body.statusSales === true,
-    dispatchConfirmed: body.dispatchConfirmed === true,
+    statusSales: flag("statusSales", false),
+    dispatchConfirmed: flag("dispatchConfirmed", false),
 
-    autoPublish: body.autoPublish !== false,
-    releaseWhenReady:
-      body.autoPublish !== false &&
-      (body.releaseWhenReady ?? source.releaseWhenReady) === true,
+    autoPublish,
+    releaseWhenReady: autoPublish && flag("releaseWhenReady", false),
     ceilingProfit: source.ceilingProfit ?? null,
-    importNew: body.importNew !== false,
-    syncStock: body.syncStock !== false,
-    syncPrice: body.syncPrice !== false,
+    importNew: flag("importNew", true),
+    syncStock: flag("syncStock", true),
+    syncPrice: flag("syncPrice", true),
     ...(body.smart99 === true
       ? {
           priceMode: "smart99",
@@ -125,7 +129,8 @@ async function plan(req, bad, session = null) {
     .session(session)
     .populate({
       path: "product",
-      select: "price isActive +partnerListing +partnerArchived",
+      select:
+        "price isActive variantPrices.size variantPrices.color variantPrices.customerUnitAmount +partnerListing +partnerArchived",
       options: { session },
       retainNullValues: true,
       transform: (doc, id) => doc || { _id: id, missing: true },
@@ -162,12 +167,17 @@ async function plan(req, bad, session = null) {
       key,
       listingId: String(row._id),
       brand: plain(raw.brand || source.brand || source.name),
-      published: row.product?.isActive === true,
+      published:
+        row.product?.isActive === true &&
+        !row.product.partnerArchived &&
+        String(row.product.partnerListing) === String(row._id),
+      excluded: row.publicationState === "excluded",
       productId: row.product?._id,
       held: !!row.publicationHold,
       publicationState: row.publicationState,
       protected: publication.protectedListing(row, row.product),
       verifiedAt: row.lastVerified,
+      pendingSource: !!row.prepared,
       variants,
       name: plain(raw.name || row.externalId),
       url: row.canonical || raw.url,
@@ -208,7 +218,12 @@ async function plan(req, bad, session = null) {
     if (product) result.current = product.price;
     if (row.mediaHealth?.broken)
       issues.push("A brand photograph is unavailable. Refresh the gallery.");
-    if (row.verificationError) result.warning = plain(row.verificationError);
+    if (row.verificationError) {
+      result.warning = plain(row.verificationError);
+      if (!result.published)
+        issues.push("Refresh stock and price verification");
+    }
+    if (result.excluded) issues.push("Excluded from the previous selection");
 
     if (source.platform === "shopify" && !target.currency)
       issues.push("Confirm INR pricing");
@@ -250,6 +265,25 @@ async function plan(req, bad, session = null) {
       result.image = fields.image;
       result.price = fields.price;
       totals.priced++;
+      if (result.published) {
+        const prices = new Map(
+          (product.variantPrices || []).map((v) => [
+            JSON.stringify([v.size || "", v.color || ""]),
+            v.customerUnitAmount,
+          ]),
+        );
+        result.variantChange = false;
+        fields.variantPrices.forEach((v, index) => {
+          const prior = prices.get(
+            JSON.stringify([v.size || "", v.color || ""]),
+          );
+          const previous = prior ?? Math.round(result.current * 100);
+          if (previous !== v.customerUnitAmount) {
+            result.variantChange = true;
+            variants[index].current = previous / 100;
+          }
+        });
+      }
       fields.variantPrices.forEach((v, i) => {
         variants[i].price = v.customerUnitAmount / 100;
         variants[i].mrp =
@@ -286,6 +320,7 @@ async function plan(req, bad, session = null) {
     if (source.mrpRequired && !exempt && !result.mrpVerified)
       issues.push("Supply verified MRP");
     result.issues = [...new Set(issues)];
+    result.retryable = publication.canRetry(result);
     for (const issue of result.issues)
       reasons[issue] = (reasons[issue] || 0) + 1;
     rows.push(result);
@@ -318,8 +353,14 @@ async function plan(req, bad, session = null) {
         (r) =>
           r.published &&
           (r.price !== r.current ||
-            uploadMatches.has(r.key) ||
-            r.variants.some((v) => uploadMatches.has(v.key))),
+            r.variantChange ||
+            (uploadMatches.has(r.key) &&
+              source.verifiedMrps?.[r.key] !== settings.verifiedMrps[r.key]) ||
+            r.variants.some(
+              (v) =>
+                uploadMatches.has(v.key) &&
+                source.verifiedMrps?.[v.key] !== settings.verifiedMrps[v.key],
+            )),
       ),
     );
   if (supplied.size) throw bad("Unrecognized MRP key: " + [...supplied][0]);
@@ -328,6 +369,7 @@ async function plan(req, bad, session = null) {
     settings,
     preview: {
       liveChange,
+      catalogue: publication.catalogue(rows, source),
       catalogueAlerts: session
         ? []
         : await publication.catalogueAlerts(source, rows),
@@ -446,11 +488,16 @@ module.exports = (r, handle, bad) => {
           throw bad("Verify the MRP source and confirm eligible products.");
         if (preview.token !== req.body.token)
           throw bad("The catalogue or settings changed. Preview again.");
+        if (preview.liveChange && req.body.applyLive !== true)
+          throw bad("Review and approve changes to active listings first.");
         if (req.body.publish === true) {
-          const eligible = preview.rows.filter(
-            (row) => !row.published && !row.issues.length,
-          );
+          const remaining = req.body.remaining === true;
           const picked = req.body.selected;
+          const eligible = preview.rows.filter(
+            (row) =>
+              !row.published &&
+              (!row.issues.length || (remaining && !picked && row.retryable)),
+          );
           if (
             picked !== undefined &&
             (!Array.isArray(picked) ||
@@ -459,9 +506,6 @@ module.exports = (r, handle, bad) => {
             throw bad("Choose products from the preview.");
           const keys = new Set(picked ?? eligible.map((row) => row.key));
           const chosen = eligible.filter((row) => keys.has(row.key));
-          const remaining = req.body.remaining === true;
-          if (remaining && preview.liveChange && req.body.applyLive !== true)
-            throw bad("Review and approve changes to active listings first.");
           const release = remaining && !picked && settings.releaseWhenReady;
           const configurationOnly =
             req.body.activateOnly === true &&
@@ -495,7 +539,7 @@ module.exports = (r, handle, bad) => {
             ? {}
             : publication.selection(preview.rows, keys, release);
           const onlyUnpublished =
-            remaining && !preview.liveChange && !req.body.applyLive;
+            !configurationOnly && !req.body.applyLive && !preview.liveChange;
           // Existing approvals are scoped to matching records. Legacy holds and explicit
           // selections cannot be lifted by a sync or by simply saving settings.
           for (const [group, ids] of Object.entries(groups)) {
@@ -516,9 +560,15 @@ module.exports = (r, handle, bad) => {
               { session },
             );
           }
+          // Even a first authorization with no ready rows can recheck fresh,
+          // already-stored drafts without downloading the whole brand again.
+          const waitingIds = new Set(groups.waiting || []);
+          const targets = chosen.length
+            ? chosen
+            : preview.rows.filter((r) => waitingIds.has(r.listingId));
           const existingOnly =
             onlyUnpublished &&
-            chosen.length > 0 &&
+            targets.length > 0 &&
             source.repairEnabled &&
             source.dispatchConfirmed === settings.dispatchConfirmed &&
             source.currency === (settings.currency || source.currency) &&
@@ -526,8 +576,11 @@ module.exports = (r, handle, bad) => {
             !source.mrpDraft &&
             !source.lastError &&
             settings.mrpPolicy?.mode !== "feed" &&
-            chosen.every(
-              (r) => !r.warning && Date.now() - Number(r.verifiedAt) <= 300000,
+            targets.every(
+              (r) =>
+                !r.pendingSource && !r.retryable &&
+                !r.warning &&
+                Date.now() - Number(r.verifiedAt) <= 300000,
             );
           const [job] = await Job.create(
             [
@@ -539,8 +592,8 @@ module.exports = (r, handle, bad) => {
                 existingOnly,
                 ...(existingOnly
                   ? {
-                      scope: chosen.map((row) => row.listingId),
-                      expected: chosen.length,
+                      scope: targets.map((row) => row.listingId),
+                      expected: targets.length,
                     }
                   : {}),
                 status: "queued",
@@ -552,6 +605,18 @@ module.exports = (r, handle, bad) => {
             { session },
           );
           jobId = job._id;
+        } else if (!settings.releaseWhenReady) {
+          // A settings-only request cannot accidentally publish drafts when
+          // the next background scan sees the new supplier evidence.
+          const held = preview.rows
+            .filter((r) => !r.published && !r.protected && !r.excluded)
+            .map((r) => r.listingId);
+          if (held.length)
+            await Listing.updateMany(
+              { connection: source._id, _id: { $in: held } },
+              { $set: { publicationHold: true, publicationState: "approval" } },
+              { session },
+            );
         }
         const update = await Connection.updateOne(
           {
@@ -578,7 +643,13 @@ module.exports = (r, handle, bad) => {
               connection: source._id,
               actor: req.user._id,
               type: "repair",
-              message: "Approved rescan · " + preview.eligible + " candidates",
+              message:
+                (jobId ? "Publishing requested" : "Settings saved") +
+                " · " +
+                preview.candidates +
+                " eligible · " +
+                preview.catalogue.waiting +
+                " unpublished",
               before: rules(source),
               after: {
                 ...settings,
