@@ -9,8 +9,14 @@ const { canonicalUrl, manualMatches } = require("./identity");
 function batchEnd(rows, start, end) {
   let n = start,
     bytes = 0;
-  for (; n < end && n - start < 25; n++) {
-    bytes += Buffer.byteLength(JSON.stringify(rows[n] ?? null));
+  // Compact supplier rows can share a larger commit. Keep the smaller
+  // transaction for rich catalogues, missing identities and large option sets.
+  for (; n < end && n - start < 50; n++) {
+    const row = rows[n];
+    bytes += Buffer.byteLength(JSON.stringify(row ?? null));
+    if (bytes > 96 * 1024 || !row?.url || row.variants?.length > 4)
+      end = Math.min(end, start + 25);
+    if (n >= end) break;
     if (bytes > 512 * 1024 && n > start) break;
   }
   return n;

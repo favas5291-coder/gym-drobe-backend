@@ -6,6 +6,7 @@ const {
   Job,
   Digest,
 } = require("../../models/PartnerImport");
+const { reportPeriod, automationReport, reportText } = require("./automationReport");
 const day = 86400000;
 const anchor = 21.5 * 3600000; // 03:00 Asia/Kolkata on the following calendar day
 function nextRun(minutes, now = Date.now()) {
@@ -201,11 +202,17 @@ async function digest(
   now = Date.now(),
   send = require("../sendEmail").sendEmail,
 ) {
-  const start = Math.floor((now - anchor) / day) * day + anchor;
-  if (now - start < 3600000) return;
-  const key = new Date(start + 19800000).toISOString().slice(0, 10);
-  if (await Digest.exists({ _id: key })) return;
-  const stats = {...await summary(now), ...await require("./health").health(now)};
+  const { key } = reportPeriod(now);
+  const prior = await Digest.findById(key).select("_id stats.automation.generated").lean();
+  if (prior?.stats?.automation?.generated) return;
+  const stats = { ...await summary(now), ...await require("./health").health(now) };
+  stats.automation = await automationReport(now, stats);
+  // Upgrade today's legacy record in place without resending an existing alert.
+  if (prior) {
+    await Digest.updateOne({ _id: key, "stats.automation": { $exists: false } },
+      { $set: { "stats.automation": stats.automation } });
+    return;
+  }
   const to = process.env.INVENTORY_REPORT_EMAIL?.trim();
   try {
     await Digest.create({
@@ -222,12 +229,8 @@ async function digest(
   try {
     await send({
       to,
-      subject: "GymDrobe Daily Inventory Report · " + key,
-      text:
-        Object.entries(stats)
-          .map(([k, v]) => k + " — " + v)
-          .join("\n") +
-        "\nView checks and issues at https://www.gymdrobe.com/admin/brands/inventory",
+      subject: "GymDrobe Daily Automation Report · " + key,
+      text: reportText(stats.automation),
     });
   } catch {
     status = "delivery unconfirmed";

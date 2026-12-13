@@ -1,0 +1,252 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { shopify, liveProduct } = require("../utils/partner/adapters");
+const { enrich } = require("../utils/partner/media");
+const { resolve, stats } = require("../utils/partner/mrp");
+const { extract } = require("../utils/partner/pageMrp");
+const { normalized } = require("../utils/partner/product");
+const source = {
+  platform: "shopify",
+  origin: "https://catalogue-mrp.example",
+  currency: "INR",
+  repairEnabled: true,
+  mrpRequired: true,
+  priceMode: "smart99",
+  dispatchConfirmed: true,
+};
+const hoodie = {
+  id: 1,
+  handle: "hoodie",
+  vendor: "Training",
+  product_type: "Hoodies",
+  title: "Training Hoodie",
+  target_gender: "Women",
+  collections: ["New", { title: "Women" }, { invalid: 1 }],
+  published_at: "2026-09-02T00:00:00Z",
+  images: [{ src: source.origin + "/hoodie.webp" }],
+  options: [{ name: "Colour" }, { name: "Size" }],
+  variants: [
+    {
+      id: 21,
+      sku: "BLUE-S",
+      option1: "Blue",
+      option2: "S",
+      price: "1699.00",
+      compare_at_price: "2199",
+      available: true,
+      inventory_quantity: 5,
+    },
+    {
+      id: 22,
+      sku: "BLUE-M",
+      option1: "Blue",
+      option2: "M",
+      price: "1799.00",
+      compare_at_price: "2399",
+      available: true,
+      inventory_quantity: 3,
+    },
+  ],
+};
+const row = () => shopify(hoodie, source);
+function product(i = 0) {
+  const v = hoodie.variants[i];
+  const url = row().url + "?variant=" + v.id;
+  return {
+    "@type": "Product",
+    sku: v.sku,
+    size: v.option2,
+    color: v.option1,
+    url,
+    offers: { "@type": "Offer", url, priceCurrency: "INR", price: +v.price },
+  };
+}
+const html = (...nodes) =>
+  '<script type="application/ld+json">' +
+  JSON.stringify({
+    "@graph": [
+      {
+        "@type": "ProductGroup",
+        productGroupID: "1",
+        url: row().url,
+        hasVariant: nodes,
+      },
+    ],
+  }) +
+  "</script>";
+const evidence = html(
+  { ...product(), description: "Maximum retail price: ₹2199" },
+  { ...product(1), additionalProperty: [{ name: "MRP", value: 2399 }] },
+);
+test("a permitted official page can supply two independently identified ceilings", () => {
+  const raw = row();
+  assert.equal(raw.gender, "Women");
+  assert.deepEqual(raw.collections, ["New", "Women"]);
+  assert.deepEqual(raw.optionNames, ["colour", "size"]);
+  assert.equal(raw.launchedAt, hoodie.published_at);
+  assert.equal(stats(raw, source).verified, false);
+  raw.pageMrp = extract(evidence, raw);
+  assert.equal(stats(raw, source).verified, true);
+  assert.deepEqual(
+    normalized(raw, source).fields.variantPrices.map((v) => [
+      v.mrpUnitAmount,
+      v.customerUnitAmount,
+    ]),
+    [
+      [219900, 179900],
+      [239900, 189900],
+    ],
+  );
+  assert.equal(
+    resolve(raw, source).variants[0].mrpMethod,
+    "Official variant page",
+  );
+  assert.equal(
+    resolve(raw, source, raw.pageMrp.expires).variants[0].mrp,
+    undefined,
+  );
+  raw.variants[0].sku = "different";
+  assert.equal(stats(raw, source).verified, false);
+});
+test("wrong variant, price, product, expiry and comparison data never relax a hold", () => {
+  const p = product();
+  for (const node of [
+    { ...p, sku: "NO-MATCH", mrp: 2199 },
+    { ...p, size: "M", mrp: 2199 },
+    { ...p, url: "https://other.example/sample", mrp: 2199 },
+    { ...p, url: product(1).url, mrp: 2199 },
+    { ...p, offers: { ...p.offers, priceCurrency: "USD", mrp: 2199 } },
+    { ...p, offers: { ...p.offers, price: 1399, mrp: 2199 } },
+    { ...p, offers: { ...p.offers, priceValidUntil: "2020-01-01", mrp: 2199 } },
+    {
+      ...p,
+      offers: {
+        ...p.offers,
+        priceSpecification: { priceType: "ListPrice", price: 2199 },
+      },
+    },
+    {
+      ...p,
+      compare_at_price: "2199",
+      regular_price: 2199,
+      description: "<s>₹2199</s>",
+    },
+  ])
+    assert.deepEqual(extract(html(node), row()).values, []);
+  assert.throws(
+    () => extract(html({ ...p, mrp: 2099 }, { ...p, mrp: 2199 }), row()),
+    /Conflicting/,
+  );
+  const raw = row();
+  raw.pageMrp = extract(html({ ...p, mrp: 1700 }), raw);
+  assert.equal(stats(raw, source).missing, 1);
+  assert.throws(() => normalized(raw, source), /exceeds/);
+});
+test("cold scan, persisted negative/positive cache, and live checkout only for page evidence", async () => {
+  const saved = new Map();
+  let pageReads = 0,
+    response = html(product());
+  const Listing = {
+    find: () => ({
+      select: () => ({
+        lean: async () =>
+          Array.from(saved, ([externalId, source]) => ({ externalId, source })),
+      }),
+    }),
+  };
+  const reader = async (s, url, types, opts) => {
+    if (url.endsWith(".json"))
+      return { buffer: Buffer.from(JSON.stringify({ product: hoodie })) };
+    assert.equal(opts.anonymous, true);
+    if (url.endsWith("robots.txt"))
+      return { buffer: Buffer.from("User-agent: *\nAllow: /\n") };
+    if (url.endsWith(".js")) return { buffer: Buffer.from("{}") };
+    assert.equal(url, row().url);
+    pageReads++;
+    return { url, buffer: Buffer.from(response) };
+  };
+  async function scan() {
+    const item = row();
+    await enrich(source, [item], reader, Listing);
+    saved.set("1", item);
+    return item;
+  }
+  await scan();
+  await scan();
+  assert.equal(pageReads, 1);
+  saved.clear();
+  response = evidence;
+  await scan();
+  const cached = await scan();
+  assert.equal(pageReads, 2);
+  assert.equal(stats(cached, source).verified, true);
+  response = html(product());
+  const live = await liveProduct(source, { source: cached }, reader);
+  assert.equal(pageReads, 3);
+  assert.equal(stats(live, source).verified, false);
+  await liveProduct(source, { source: row() }, reader);
+  assert.equal(pageReads, 3);
+});
+test("robots exclusions, repeated SKU and existing manufacturer labels avoid page reads", async () => {
+  const s = { ...source, origin: "https://robots-mrp.example" };
+  let reads = 0;
+  const reader = async (_, url) => {
+    reads++;
+    assert.ok(url.endsWith("robots.txt"));
+    return { buffer: Buffer.from("User-agent: *\nDisallow: /products/") };
+  };
+  const Listing = {
+    find: () => ({ select: () => ({ lean: async () => [] }) }),
+  };
+  const duplicate = shopify(hoodie, s);
+  duplicate.variants[0].sku = duplicate.variants[1].sku;
+  await enrich(s, [duplicate], reader, Listing);
+  assert.equal(reads, 0);
+  const raw = shopify(hoodie, s);
+  await enrich(s, [raw], reader, Listing);
+  assert.equal(reads, 1);
+  assert.equal(stats(raw, s).verified, false);
+  assert.ok(raw.pageMrp.retryAfter > Date.now());
+  const cap = shopify(
+    {
+      ...hoodie,
+      body_html: "<li>MRP: Rs.999/- incl. of all taxes.</li>",
+      variants: [{ ...hoodie.variants[0], price: 349 }],
+    },
+    s,
+  );
+  assert.equal(stats(cap, s).verified, true);
+  await enrich(s, [cap], reader, Listing);
+  assert.equal(cap.pageMrp, undefined);
+  assert.equal(reads, 1);
+});
+test("inactive markup, incomplete option identity and a source throttle fail closed", async () => {
+  const raw = row();
+  assert.deepEqual(extract("<!-- " + evidence + " -->", raw).values, []);
+  assert.deepEqual(
+    extract("<template>" + evidence + "</template>", raw).values,
+    [],
+  );
+  const s = { ...source, origin: "https://throttled-mrp.example" };
+  const missing = shopify(hoodie, s);
+  const Listing = {
+    find: () => ({ select: () => ({ lean: async () => [] }) }),
+  };
+  await assert.rejects(
+    enrich(
+      s,
+      [missing],
+      async (_, url) => {
+        if (url.endsWith("robots.txt"))
+          return { buffer: Buffer.from("User-agent: *\nAllow: /") };
+        throw Object.assign(Error("Temporarily throttled"), {
+          retryAfterMs: 110000,
+        });
+      },
+      Listing,
+    ),
+    (error) => error.retryAfterMs === 110000,
+  );
+  assert.equal(missing.pageMrp, undefined);
+});

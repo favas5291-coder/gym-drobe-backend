@@ -7,6 +7,7 @@ const {
   Job,
 } = require("../models/PartnerImport");
 const { summary, nextRun } = require("../utils/partner/inventory");
+const { attentionQuery } = require("../utils/partner/automationReport");
 const { enqueue } = require("../utils/partner/worker");
 const Supplier = require("../models/Supplier");
 module.exports = function inventoryRoutes(router, handle, bad) {
@@ -47,6 +48,7 @@ module.exports = function inventoryRoutes(router, handle, bad) {
       const query = { connection: { $in: ids } };
       if (after) query._id = { $gt: after };
       if (status === "discontinued") query.discontinued = true;
+      else if (status === "attention") Object.assign(query, attentionQuery);
       else if (status === "failed")
         query.$or = [
           { verificationError: { $gt: "" } },
@@ -61,7 +63,7 @@ module.exports = function inventoryRoutes(router, handle, bad) {
           $gte: new Date(Date.now() - 86400000),
         };
       else if (status === "unknown") {
-        query["inventory.state"] = null;
+        query["inventory.state"] = { $in: [null, "unknown"] };
         query.discontinued = { $ne: true };
       } else if (["in", "out", "partial"].includes(status)) {
         query["inventory.state"] = status;
@@ -100,7 +102,7 @@ module.exports = function inventoryRoutes(router, handle, bad) {
           .limit(60)
           .select("connection message type createdAt")
           .lean(),
-        Digest.findOne().sort({ _id: -1 }).lean(),
+        Digest.findOne().sort({ _id: -1 }).select("status stats.automation").lean(),
         Job.find({ active: true })
           .select("connection status discovered due")
           .lean(),

@@ -1,0 +1,223 @@
+"use strict";
+const { createHash } = require("node:crypto");
+const { fetchPage } = require("./crawl");
+const { amount, amounts, label, stats, exempt } = require("./mrp");
+const { hundredths } = require("./pricing");
+const day = 86400000;
+
+// Bind evidence to the same public item, variant, SKU, option and selling
+// price across syncs. A stock-only change does not require another download.
+function fingerprint(row) {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        row.id,
+        row.url,
+        row.currency,
+        row.variants.map((v) => [
+          v.id,
+          v.sku,
+          v.size,
+          v.color,
+          hundredths(v.sourcePrice, "source price", 1e10),
+        ]),
+      ]),
+    )
+    .digest("hex");
+}
+function usable(row, source) {
+  if (
+    source.platform !== "shopify" ||
+    source.currency !== "INR" ||
+    row.currency !== "INR" ||
+    !Number.isSafeInteger(row.id) ||
+    !row.variants?.length ||
+    !/^\/products\/[a-z0-9_-]+\.json$/i.test(row.inventoryUrl) ||
+    row.url !== source.origin + row.inventoryUrl.slice(0, -5)
+  )
+    return false;
+  const skus = new Set(),
+    ids = new Set();
+  for (const v of row.variants) {
+    if (
+      typeof v.sku !== "string" ||
+      !v.sku.trim() ||
+      skus.has(v.sku) ||
+      !Number.isSafeInteger(v.id) ||
+      v.id <= 0 ||
+      ids.has(String(v.id))
+    )
+      return false;
+    skus.add(v.sku);
+    ids.add(String(v.id));
+  }
+  return true;
+}
+
+function readCache(row, source, now = Date.now()) {
+  const stamp = row.pageMrp;
+  if (
+    !stamp?.values?.length ||
+    !Number.isFinite(stamp.checkedAt) ||
+    !Number.isFinite(stamp.expires) ||
+    stamp.checkedAt > now ||
+    !(stamp.expires > now) ||
+    stamp.expires - stamp.checkedAt > day ||
+    !usable(row, source) ||
+    stamp.key !== fingerprint(row)
+  )
+    return;
+  return new Map(stamp.values);
+}
+
+function extract(html, row, now = Date.now()) {
+  const values = new Map();
+  const variants = new Map(row.variants.map((v) => [v.sku, v]));
+  let expires = now + day;
+  function inspect(p) {
+    if (p?.["@type"] !== "Product") return;
+    const v = variants.get(p.sku);
+    if (!v) return;
+    const list = [p.offers].flat();
+    if (list.length !== 1 || list[0]?.["@type"] !== "Offer") return;
+    const offer = list[0];
+    // Only recognize a product-scoped declaration by exact public variant
+    // URL AND SKU. Ignore recommendations and the default product's price.
+    const url = row.url + "?variant=" + v.id;
+    if (
+      (p.url || offer.url) !== url ||
+      (offer.url && offer.url !== url) ||
+      (offer.sku && offer.sku !== v.sku) ||
+      (p.color && p.color !== v.color) ||
+      (p.size && p.size !== v.size) ||
+      offer.priceCurrency !== "INR" ||
+      !offer.price ||
+      hundredths(offer.price, "page price", 1e10) !==
+        hundredths(v.sourcePrice, "source price", 1e10)
+    )
+      return;
+    const until = offer.priceValidUntil || offer.validThrough;
+    const end = until ? Date.parse(until) : expires;
+    if (
+      !(end > now) ||
+      (offer.validFrom && !(Date.parse(offer.validFrom) <= now))
+    )
+      return;
+    const found = [...amounts(p), ...amounts(offer)];
+    const explicit = label(p.description);
+    if (explicit) found.push(explicit);
+    for (const value of found) {
+      const id = String(v.id),
+        price = amount(value);
+      if (values.has(id) && values.get(id) !== price)
+        throw Error("Conflicting variant MRP declarations.");
+      values.set(id, price);
+      expires = Math.min(expires, end);
+    }
+  }
+  // Skip examples retained by the merchant in inactive page markup.
+  const active = html
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<(template|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "");
+  for (const script of active.matchAll(
+    /<script\b[^<>]*\stype\s*=\s*["']application\/ld\+json["'][^<>]*>([\s\S]*?)<\/script\s*>/gi,
+  )) {
+    let json;
+    try {
+      json = JSON.parse(script[1]);
+    } catch {
+      continue;
+    }
+    for (const doc of [json].flat()) {
+      for (const node of [doc?.["@graph"] || doc].flat()) {
+        if (node?.["@type"] === "ProductGroup") {
+          if (
+            String(node.productGroupID) !== String(row.id) ||
+            node.url !== row.url ||
+            !Array.isArray(node.hasVariant)
+          )
+            continue;
+          for (const p of node.hasVariant) inspect(p);
+        } else inspect(node);
+      }
+    }
+  }
+  return {
+    key: fingerprint(row),
+    checkedAt: now,
+    expires,
+    values: [...values],
+  };
+}
+async function check(row, source, reader) {
+  const result = await fetchPage(
+    source,
+    row.url,
+    ["text/html", "application/xhtml+xml"],
+    reader,
+  );
+  if (result.url && result.url !== row.url)
+    throw Error("The product page moved.");
+  return extract(result.buffer.toString("utf8"), row);
+}
+// Re-read page-only MRP evidence before accepting an order. Missing or
+// expired evidence fails the existing checkout rules.
+async function verifyLive(row, source, listing, reader) {
+  if (!listing.source?.pageMrp?.values?.length || !usable(row, source)) return;
+  row.pageMrp = await check(row, source, reader);
+}
+async function enrichPrices(source, rows, reader, cache) {
+  if (!source.mrpRequired || source.platform !== "shopify") return;
+  const now = Date.now(),
+    pending = [];
+  for (const row of rows) {
+    try {
+      if (
+        !usable(row, source) ||
+        exempt(source, row) ||
+        stats(row, source).verified
+      )
+        continue;
+      const saved = cache.get(String(row.id))?.pageMrp;
+      if (saved && saved.key === fingerprint(row)) {
+        row.pageMrp = saved;
+        if (
+          saved.retryAfter > now ||
+          (saved.values?.length
+            ? saved.expires > now + day / 4
+            : saved.expires > now)
+        )
+          continue;
+      }
+      pending.push(row);
+    } catch {
+      /* Leave invalid rows to normal validation. */
+    }
+  }
+  // Bound the extra crawl per catalogue page. Prefer expiring evidence,
+  // then unvisited rows, then the oldest negative check. Rotate across
+  // worker restarts even when the run interval exceeds the cache lifetime.
+  const priority = (p) =>
+    p.pageMrp?.values?.length ? -day : p.pageMrp?.checkedAt || 0;
+  pending.sort((a, b) => priority(a) - priority(b));
+  const budget = source.interval >= 60 ? 3 : 1;
+  for (const row of pending.slice(0, budget)) {
+    if (Date.now() - now > 4500) break;
+    try {
+      row.pageMrp = await check(row, source, reader);
+    } catch (error) {
+      // Respect a whole-site throttle before making any further requests.
+      if (error.retryAfterMs != null) throw error;
+      row.pageMrp = {
+        ...(row.pageMrp || {
+          key: fingerprint(row),
+          values: [],
+          checkedAt: now,
+        }),
+        retryAfter: now + 3600000,
+      };
+      break;
+    }
+  }
+}
+module.exports = { extract, readCache, verifyLive, enrichPrices };
