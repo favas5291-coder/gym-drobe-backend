@@ -31,9 +31,7 @@ async function fetchPage(source, address, types, reader = read) {
       entry.policy.isAllowed(secureUrl(destination, source.origin), agent) ===
       false
     )
-      throw Error(
-        "Partner robots policy excludes this page. Configure an authorized feed.",
-      );
+      throw Object.assign(Error("Partner robots policy excludes this page. Configure an authorized feed."), {code:"ROBOTS_DENIED"});
   }
   check(url);
   const delay = Math.max(1000, (entry.policy.getCrawlDelay(agent) || 0) * 1000);

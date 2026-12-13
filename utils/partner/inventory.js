@@ -20,6 +20,13 @@ function nextRun(minutes, now = Date.now()) {
 
 // Existing explicit manual, paused, and shorter intervals are intentional.
 async function migrate(now = Date.now()) {
+  // Wake previously rejected import-only connections once on rollout.
+  // Preserve manual schedules, paused brands and the publication gate.
+  await Connection.collection.updateMany({
+    platform:"shopify", awaitingPublication:true, importNew:true,
+    interval:{$gt:0}, paused:{$ne:true}, discoveryVersion:{$ne:1},
+    lastError:/^Partner robots policy excludes/, lastSuccess:null
+  },{$set:{discoveryVersion:1,nextRun:new Date(now)}});
   await Connection.collection.updateMany(
     {
       syncStock: true,

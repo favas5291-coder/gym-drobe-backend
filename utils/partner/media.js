@@ -171,6 +171,7 @@ async function enrich(source, rows, reader, Listing) {
   await require("./pageMrp").enrichPrices(source, candidates, reader, cache);
   const pending = [];
   for (const row of candidates) {
+    if (row.sitemapProduct && row.mediaRevision) continue;
     const saved = cache.get(String(row.id));
     if (
       saved?.mediaRevision === revision(row) &&

@@ -1,0 +1,215 @@
+"use strict";
+const { gunzipSync } = require("node:zlib");
+const { secureUrl } = require("./access");
+const { fetchPage, rules } = require("./crawl");
+
+const excluded =
+  /\/(?:blogs?|articles?|policies|pages|collections|categories|account|cart|checkout|search)(?:\/|$)/i;
+const mapExcluded =
+  /(?:^|[_/-])(?:agentic_discovery|articles?|blogs?|pages|collections|categories|policies)(?:[._/-]|$)/i;
+const unavailable = (e) =>
+  e.code === "ROBOTS_DENIED" || [404, 410, 405, 200].includes(e.httpStatus);
+const connectionError = () =>
+  Error("No supported catalogue found. Connect an authorized feed.");
+function xml(buffer) {
+  const bytes =
+    buffer[0] === 31 && buffer[1] === 139
+      ? gunzipSync(buffer, { maxOutputLength: 12000000 })
+      : buffer;
+  return require("./adapters").xmlTree(bytes.toString());
+}
+function locations(root, source, state) {
+  const index = root.name === "sitemapindex";
+  if (!index && root.name !== "urlset") throw connectionError();
+  const known = new Set(
+    index ? [...state.seen, ...state.maps] : [...state.done, ...state.pages],
+  );
+  const candidates = [];
+  for (const item of root.children) {
+    const loc = item.children.find((c) => c.name === "loc")?.text.trim();
+    if (!loc) continue;
+    let url;
+    try {
+      url = new URL(secureUrl(loc, source.origin));
+    } catch {
+      continue;
+    }
+    if (index) {
+      if (mapExcluded.test(url.pathname)) continue;
+    } else {
+      if (url.pathname === "/" || excluded.test(url.pathname)) continue;
+      if (source.platform === "shopify" && url.search) continue;
+      if (
+        source.platform === "shopify" &&
+        !/^\/products\/[^/]+\/?$/.test(url.pathname)
+      )
+        continue;
+      url.pathname = url.pathname.replace(/\/$/, "");
+    }
+    if (known.has(url.href)) continue;
+    known.add(url.href);
+    const date = Date.parse(
+      item.children.find((c) => c.name === "lastmod")?.text,
+    );
+    candidates.push({
+      url: url.href,
+      changed: Number.isFinite(date) && date <= Date.now() ? date : 0,
+    });
+  }
+  if (known.size > (index ? 500 : 50000)) throw connectionError();
+  // Prioritize recent changes, never use lastmod as stock or price evidence.
+  if (!index) candidates.sort((a, b) => b.changed - a.changed);
+  for (const entry of candidates)
+    state[index ? "maps" : "pages"].push(entry.url);
+}
+
+async function product(source, url, reader) {
+  const { liveProduct, structured } = require("./adapters");
+  if (source.platform === "shopify") {
+    const path = new URL(url).pathname;
+    const { policy } = await rules(source, reader);
+    if (policy.isAllowed(url, "GymDrobePartnerImporter") === false)
+      throw Object.assign(Error("Excluded product"), { code: "ROBOTS_DENIED" });
+    const guarded = async (s, address, types) => {
+      const result = await fetchPage(s, address, types, reader);
+      if (result.url && result.url !== secureUrl(address, s.origin))
+        throw Error("Moved product");
+      return result;
+    };
+    // Read both official representations. Stock observations grant no sale rights.
+    const row = await liveProduct(
+      source,
+      { source: { inventoryUrl: path + ".json" } },
+      guarded,
+      true,
+    );
+    if (row.url !== url || !row.id || !row.variants?.length)
+      throw Error("Unmatched product");
+    row.sitemapProduct = true;
+    return [row];
+  }
+  const response = await fetchPage(
+    source,
+    url,
+    ["text/html", "application/xhtml+xml"],
+    reader,
+  );
+  return structured(response.buffer.toString(), url);
+}
+
+async function sitemap(source, cursor, reader) {
+  const { structured } = require("./adapters");
+  const state = cursor
+    ? JSON.parse(cursor)
+    : {
+        maps: [
+          secureUrl(
+            source.platform === "bigcommerce"
+              ? "/xmlsitemap.php"
+              : "/sitemap.xml",
+            source.origin,
+          ),
+        ],
+        pages: [],
+        seen: [],
+        done: [],
+        found: 0,
+        skipped: 0,
+      };
+  state.done ??= [];
+  state.found ??= 0;
+  state.skipped ??= 0;
+  if (state.pending)
+    return require("./collectionPages").collectionPage(
+      source,
+      state,
+      reader,
+      structured,
+    );
+  if (state.maps.length) {
+    const url = secureUrl(state.maps.shift(), source.origin);
+    state.seen.push(url);
+    try {
+      const res = await fetchPage(
+        source,
+        url,
+        [
+          "application/xml",
+          "text/xml",
+          "application/rss+xml",
+          "application/atom+xml",
+          "application/gzip",
+          "application/x-gzip",
+        ],
+        reader,
+      );
+      locations(xml(res.buffer), source, state);
+    } catch (e) {
+      if (!unavailable(e)) throw e;
+      if (!cursor && source.platform === "bigcommerce")
+        return sitemap({ ...source, platform: "sitemap" }, null, reader);
+      if (!cursor && source.platform !== "shopify")
+        return require("./collectionPages").collectionPage(
+          source,
+          { pending: [source.origin + "/"], seen: [] },
+          reader,
+          structured,
+        );
+      state.skipped++;
+    }
+  }
+  const rows = [];
+  const start = Date.now();
+  const policy = (await rules(source, reader)).policy;
+  const batch =
+    source.platform === "shopify" &&
+    !policy.getCrawlDelay("GymDrobePartnerImporter")
+      ? 3
+      : 1;
+  for (
+    let i = 0;
+    i < batch &&
+    !state.maps.length &&
+    state.pages.length &&
+    Date.now() - start < 10000;
+    i++
+  ) {
+    const url = state.pages.shift();
+    state.done.push(url);
+    try {
+      const products = await product(source, url, reader);
+      rows.push(...products);
+      state.found += products.length;
+    } catch (e) {
+      // Respect throttling and access errors. Resume this checkpoint on transient failures.
+      if (e.retryAfterMs != null || [401, 403, 429].includes(e.httpStatus))
+        throw e;
+      if (
+        !unavailable(e) &&
+        !(e instanceof SyntaxError) &&
+        !/^(Cannot verify|Conflicting variant|Moved product|Unmatched product)/.test(
+          e.message,
+        )
+      )
+        throw e;
+      state.skipped++;
+    }
+  }
+  const more = state.maps.length || state.pages.length;
+  if (!more && !state.found) throw connectionError();
+  // Once the index is exhausted only a count of completed URLs is needed.
+  if (!state.maps.length) {
+    state.checked = (state.checked || 0) + state.done.length;
+    state.done = [];
+  }
+  return {
+    rows,
+    discoveryMethod: "sitemap",
+    skipped: state.skipped,
+    ...(source.platform === "shopify" && !state.maps.length
+      ? { total: state.checked + state.pages.length }
+      : {}),
+    next: more ? JSON.stringify(state) : null,
+  };
+}
+module.exports = { sitemap, unavailable, locations, xml };

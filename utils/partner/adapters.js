@@ -370,7 +370,7 @@ async function wooDetails(p, source, reader) {
   }
   throw Error("Partner variation list exceeds the 2,500-option product limit.");
 }
-async function liveProduct(source, listing, reader = read) {
+async function liveProduct(source, listing, reader = read, discovery = false) {
   if (source.platform === "shopify-admin")
     return require("./shopifyAdmin").live(source, listing.externalId, reader);
   if (source.platform === "feed" && listing.source.bigCommerce === true) {
@@ -382,39 +382,50 @@ async function liveProduct(source, listing, reader = read) {
       JSON.parse(res.buffer.toString()), listing, source,
     );
   }
-  const res = await reader(source, listing.source.inventoryUrl, JSON_TYPES);
+  const request = listing.source.sitemapProduct && source.platform === "shopify"
+    ? (s,url,types) => require("./crawl").fetchPage(s,url,types,reader) : reader;
+  const res = await request(source, listing.source.inventoryUrl, JSON_TYPES);
   const data = JSON.parse(res.buffer.toString());
   if (source.platform === "woocommerce")
     return wooDetails(data, source, reader);
   if (source.platform === "magento") return magento(data, source);
-  if (source.platform === "shopify" && !source.inventoryTemplate) {
+  if (source.platform === "shopify" && (discovery || !source.inventoryTemplate)) {
+    if (discovery && (!Array.isArray(data?.product?.variants) || !data.product.variants.length ||
+        !Array.isArray(data.product.options) || !Array.isArray(data.product.images)))
+      throw Error("Cannot verify this product.");
     const product = shopify(data.product || data, source);
     // Shopify's product JSON carries currency, while Ajax carries availability in the storefront market.
     if (
-      source.repairEnabled &&
+      discovery || source.repairEnabled &&
       source.statusSales &&
       product.variants?.some((v) => v.stock == null)
     ) {
       const path = listing.source.inventoryUrl.replace(/\.json$/, ".js");
       const ajax = JSON.parse(
         (
-          await reader(source, path, [
+          await request(source, path, [
             ...JSON_TYPES,
             "text/javascript",
             "application/javascript",
           ])
         ).buffer.toString(),
       );
-      if (ajax.id !== product.id || ajax.requires_selling_plan)
+      if (!Array.isArray(ajax?.variants) || ajax.id !== product.id || ajax.requires_selling_plan)
         throw Error("Cannot verify this product.");
       const byId = new Map(ajax.variants.map((v) => [v.id, v]));
       if (byId.size !== ajax.variants.length)
+        throw Error("Conflicting variant identities.");
+      if (discovery && (byId.size !== product.variants.length ||
+          new Set(product.variants.map(v=>v.id)).size !== byId.size ||
+          ajax.handle !== (data.product || data).handle))
         throw Error("Conflicting variant identities.");
       for (const [i, v] of product.variants.entries()) {
         const live = byId.get(v.id),
           original = (data.product || data).variants[i];
         if (
           !live ||
+          (discovery && (!Number.isSafeInteger(v.id) || original.product_id !== product.id ||
+            live.sku !== original.sku || ["option1","option2","option3"].some(k=>(live[k]??"") !== (original[k]??"")))) ||
           original.price_currency !== "INR" ||
           source.currency !== "INR" ||
           live.price !==
@@ -430,6 +441,7 @@ async function liveProduct(source, listing, reader = read) {
         Object.assign(v, restriction);
         v.availability = !v.stockRestriction && ajax.available !== false && (data.product || data).available !== false && live.available;
       }
+      if (discovery) require("./media").complete(product,ajax);
     }
     await require("./pageMrp").verifyLive(product, source, listing, reader);
     product.fulfillmentReady = source.dispatchConfirmed === true;
@@ -520,75 +532,8 @@ function structured(html, url) {
 async function page(source, cursor, reader = read, etag) {
   if (source.platform === "shopify-admin")
     return require("./shopifyAdmin").page(source, cursor, reader);
-  if (source.platform === "sitemap" || source.platform === "bigcommerce") {
-    const state = cursor
-      ? JSON.parse(cursor)
-      : {
-          maps: [source.platform === "bigcommerce" ? "/xmlsitemap.php" : "/sitemap.xml"],
-          pages: [],
-          seen: [],
-        };
-    if (state.pending)
-      return require("./collectionPages").collectionPage(
-        source,
-        state,
-        reader,
-        structured,
-      );
-    if (!state.pages.length) {
-      const url = secureUrl(state.maps.shift(), source.origin);
-      if (state.seen.includes(url) || state.seen.length >= 500)
-        throw Error(
-          "Sitemap cycle or sitemap limit. Supply a paginated partner feed.",
-        );
-      state.seen.push(url);
-      let result;
-      try {
-        result = await require("./crawl").fetchPage(
-          source,
-          url,
-          XML_TYPES,
-          reader,
-        );
-      } catch (error) {
-        if (cursor || error.httpStatus !== 404) throw error;
-        if (source.platform === "bigcommerce")
-          return page({ origin: source.origin, platform: "sitemap" }, null, reader);
-        return require("./collectionPages").collectionPage(
-          source,
-          { pending: [source.origin + "/"], seen: [] },
-          reader,
-          structured,
-        );
-      }
-      const tree = xmlTree(result.buffer.toString());
-      if (!["sitemapindex", "urlset"].includes(tree.name))
-        throw Error("No supported sitemap. Supply an official feed.");
-      const urls = tree.children
-        .map((n) => n.children.find((c) => c.name === "loc")?.text.trim())
-        .filter(Boolean)
-        .map((u) => secureUrl(u, source.origin));
-      if (urls.length > 10000)
-        throw Error("Sitemap page too large. Supply a paginated partner feed.");
-      state[tree.name === "sitemapindex" ? "maps" : "pages"].push(...urls);
-    }
-    const rows = [];
-    if (state.pages.length) {
-      const url = state.pages.shift(),
-        result = await require("./crawl").fetchPage(
-          source,
-          url,
-          HTML_TYPES,
-          reader,
-        );
-      rows.push(...structured(result.buffer.toString(), url));
-    }
-    return {
-      rows,
-      next:
-        state.maps.length || state.pages.length ? JSON.stringify(state) : null,
-    };
-  }
+  if (source.platform === "sitemap" || source.platform === "bigcommerce" || cursor?.[0] === "{")
+    return require("./discovery").sitemap(source,cursor,reader);
   if (source.platform === "feed") {
     const url = secureUrl(cursor || source.feed, source.origin);
     const result = await reader(
@@ -613,17 +558,26 @@ async function page(source, cursor, reader = read, etag) {
   const address = linkedCursor
     ? secureUrl(cursor, source.origin)
     : apiPage(source, n);
-  const result =
-    source.platform === "shopify"
-      ? await require("./crawl").fetchPage(source, address, JSON_TYPES, reader)
-      : await reader(source, address, JSON_TYPES);
-  const body = JSON.parse(result.buffer.toString());
+  let result,body;
+  const publicApi = !source.credential && !source.feed;
+  try {
+    result = source.platform === "shopify" || publicApi
+      ? await require("./crawl").fetchPage(source,address,JSON_TYPES,reader)
+      : await reader(source,address,JSON_TYPES);
+    body = JSON.parse(result.buffer.toString());
+  } catch(error) {
+    const {sitemap,unavailable}=require("./discovery");
+    if (!publicApi || !(unavailable(error) || error instanceof SyntaxError)) throw error;
+    return sitemap(source,null,reader);
+  }
   const items =
     source.platform === "shopify"
       ? body.products
       : source.platform === "magento"
         ? body.items
         : body;
+  if (publicApi && !cursor && (!Array.isArray(items) || !items.length))
+    return require("./discovery").sitemap(source,null,reader);
   if (!Array.isArray(items))
     throw Error(
       "Unexpected partner response. Check catalogue read access or configure an authorized feed.",
