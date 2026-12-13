@@ -382,6 +382,8 @@ async function liveProduct(source, listing, reader = read, discovery = false) {
       JSON.parse(res.buffer.toString()), listing, source,
     );
   }
+  if(source.platform==="shopify" && listing.source.offerPage)
+    return require("./shopifyPage").readPage(source,listing.source.url,reader);
   const request = listing.source.sitemapProduct && source.platform === "shopify"
     ? (s,url,types) => require("./crawl").fetchPage(s,url,types,reader) : reader;
   const res = await request(source, listing.source.inventoryUrl, JSON_TYPES);

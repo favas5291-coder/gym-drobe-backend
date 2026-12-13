@@ -77,15 +77,26 @@ async function product(source, url, reader) {
       return result;
     };
     // Read both official representations. Stock observations grant no sale rights.
-    const row = await liveProduct(
-      source,
-      { source: { inventoryUrl: path + ".json" } },
-      guarded,
-      true,
-    );
+    let row;
+    try {
+      row = await liveProduct(
+        source,
+        { source: { inventoryUrl: path + ".json" } },
+        guarded,
+        true,
+      );
+    } catch (e) {
+      if (e.httpStatus !== 404) throw e;
+      return [await require("./shopifyPage").readPage(source, url, reader)];
+    }
     if (row.url !== url || !row.id || !row.variants?.length)
       throw Error("Unmatched product");
     row.sitemapProduct = true;
+    // A successful two-endpoint match confirms current retail input only.
+    // It cannot supply a missing MRP or turn on checkout.
+    const { usable, fingerprint } = require("./pageMrp");
+    if (usable(row, source))
+      row.offerProof = { key: fingerprint(row), checkedAt: Date.now() };
     return [row];
   }
   const response = await fetchPage(
