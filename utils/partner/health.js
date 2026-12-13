@@ -121,7 +121,7 @@ async function checkPhoto(now = Date.now(), read = readPublic) {
         { "mediaHealth.due": { $lte: new Date(now) } },
       ],
     },
-    { $set: { "mediaHealth.due": new Date(now + 86400000) } },
+    { $set: { "mediaHealth.due": new Date(now + 6 * 3600000) } },
     {
       sort: { "mediaHealth.due": 1 },
       returnDocument: "after",

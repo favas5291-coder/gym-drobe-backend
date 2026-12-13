@@ -205,7 +205,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
     row.discontinued = true;
     row.publicationState = "protected";
     row.verificationError = "";
-    if(!job.existingOnly) row.lastVerified = new Date();
+    if(!job.existingOnly) row.lastVerified = job.observedAt || new Date();
     row.source = raw;
     batch.pending.push(row);
     if (!alreadyDiscontinued)
@@ -237,16 +237,26 @@ async function applyItem(raw, source, job, session, batch, entry) {
       return row.problem ? "review" : "skipped";
     }
   }
+  const first = !product;
+  // Treat a manual change to any price component as one protected price group.
+  const editedPrice =
+    !first &&
+    row.overrides?.price == null &&
+    row.applied?.fields &&
+    PRICE.some((k) => !same(product.get(k), row.applied.fields[k]));
+  const updatePrice = source.syncPrice && !editedPrice;
   let fields, pricingDetails, stockPending;
   try {
     ({ fields, pricingDetails, stockPending } = normalized(raw, source, row.overrides, {
       preview: require("./storeVisibility").authorized(source) && !batch.supplier?.marketplaceAccount,
     }));
+    if (!first && !updatePrice)
+      require("./pricingReview").checkProtectedCeilings(product, fields.variantPrices);
   } catch (error) {
     if (product) {
       // A confirmed lower ceiling immediately withdraws the listing. Transport
       // failures keep the last good snapshot and fail closed at checkout.
-      if (!/exceeds (?:the supplied )?MRP/i.test(error.message)) throw error;
+      if (error.code !== "CONDITIONAL_PRICE" && !/exceeds (?:the supplied )?MRP/i.test(error.message)) throw error;
       const decision = require("./publication").decide(row,product,source,job,error.message);
       row.publicationState = decision.state;
       if (product.isActive || product.catalogueOnly) {
@@ -256,7 +266,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
         await product.validate();
         batch.changed.push(product);
         batch.events.push({ connection: source._id, listing: row._id, job:job._id,
-          type:"price-review",message:"Selling price exceeds verified MRP. Listing withdrawn pending review." });
+          type:"price-review",message:plain(error.message) + " Listing withdrawn pending review." });
       }
     }
     row.source = raw;
@@ -297,13 +307,12 @@ async function applyItem(raw, source, job, session, batch, entry) {
           });
         }
         row.inventory = availability;
-        if(!job.existingOnly) row.lastVerified = new Date();
+        if(!job.existingOnly) row.lastVerified = job.observedAt || new Date();
       }
     }
     batch.pending.push(row);
     return "review";
   }
-  const first = !product;
   if (first) {
     const suffix = row._id.toString();
     product = new Product({
@@ -315,20 +324,6 @@ async function applyItem(raw, source, job, session, batch, entry) {
     });
   }
   const before = fieldsOf(product, [...Object.keys(fields), "isActive", "catalogueOnly"]);
-  // Treat a manual change to any price component as one protected price group.
-  const editedPrice =
-    !first &&
-    row.overrides?.price == null &&
-    row.applied?.fields &&
-    PRICE.some((k) => !same(product.get(k), row.applied.fields[k]));
-  const updatePrice = source.syncPrice && !editedPrice;
-  if (!first && !updatePrice) {
-    for(const offer of fields.variantPrices){
-      const saved=product.variantPrices?.find(x=>x.size===offer.size&&x.color===offer.color);
-      if(offer.mrpUnitAmount!=null && (saved?.customerUnitAmount??Math.round(product.price*100))>offer.mrpUnitAmount)
-        throw Error("Protected price exceeds the current MRP.");
-    }
-  }
   // Stock and prices share variant identities. A disabled sync never changes the other's mapping.
   if (
     !first &&
@@ -456,6 +451,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
     row, product, source, job, supplier, state:decision.state, reason, raw,
   });
   if (display || product.catalogueOnly) product.catalogueOnly = display;
+  require("./storeVisibility").syncPreview({ product, source, raw, fields, display, mrpVerified, row, job, first });
   if (display) {
     product.offerUntil = undefined;
     product.offerStarted = undefined;
@@ -486,7 +482,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
   row.source = raw;
   row.discontinued = false;
   if (first || source.syncStock) {
-    if(!job.existingOnly) row.lastVerified = new Date();
+    if(!job.existingOnly) row.lastVerified = job.observedAt || new Date();
     row.verificationError = "";
     const status =
       fields.availabilityOptions?.length === fields.variantPrices.length &&
@@ -498,6 +494,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
           restocked: status.restock,
         }
       : snapshot(after, row.inventory);
+    if (stockPending) inventory.state = "unknown";
     const priorState = row.inventory?.state;
     row.inventory = inventory;
     const event = async (type, detail) =>
@@ -533,9 +530,20 @@ async function applyItem(raw, source, job, session, batch, entry) {
       );
     }
   }
+  if (!job.existingOnly && job.mode !== "retry")
+    require("./signals").observe(row, source, job, batch.events);
   const tracked = { ...row.applied?.fields };
   for (const key of Object.keys(managed)) tracked[key] = after[key];
+  const assessment = require("./pricingReview").reviewVariants({
+    details: pricingDetails, prior, raw, product, before,
+    overrides: row.overrides, previousRisk: row.applied?.marginRisk,
+  });
+  for (const issue of assessment.issues) batch.events.push({
+    connection: source._id, job: job._id, listing: row._id,
+    type: issue.type, message: plain(raw.name) + " · " + issue.message,
+  });
   row.applied = {
+    marginRisk: assessment.risk,
     fields: tracked,
     statusSales: source.statusSales,
     sourceStock:
@@ -545,15 +553,6 @@ async function applyItem(raw, source, job, session, batch, entry) {
   batch.pending.push(row);
   const changed = !same(before, after);
   if (!first && changed) {
-    const oldPrice = Number(before.price);
-    if (oldPrice > 0 && Math.abs(after.price - oldPrice) / oldPrice >= 0.25)
-      batch.events.push({
-        connection: source._id,
-        job: job._id,
-        listing: row._id,
-        type: "large-price-change",
-        message: plain(raw.name),
-      });
     if (
       before.stock > 0 &&
       (after.stock === 0 ||
@@ -567,35 +566,6 @@ async function applyItem(raw, source, job, session, batch, entry) {
         message: plain(raw.name),
       });
   }
-  if (
-    (first || changed) &&
-    pricingDetails?.some((p) => p.profitPaise != null && p.profitPaise <= 0)
-  ) {
-    batch.events.push({
-      connection: source._id,
-      job: job._id,
-      listing: row._id,
-      type: "margin-warning",
-      message:
-        plain(raw.name) + " · One or more options have no positive net margin.",
-    });
-  }
-  const expenses = row.overrides?.expenses;
-  if (
-    expenses &&
-    (first || changed) &&
-    require("./pricing").estimateProfit(
-      Math.round(after.price * 100),
-      expenses,
-    ) < 0
-  )
-    batch.events.push({
-      connection: source._id,
-      job: job._id,
-      listing: row._id,
-      type: "negative-margin",
-      message: plain(raw.name),
-    });
   if (first || changed || !same(comparableSource(prior), comparableSource(raw)))
     batch.events.push({
       connection: source._id,
@@ -641,7 +611,7 @@ async function checkedPage(job) {
   const next = offset + ids.length;
   return {rows:listings.map(r=>r.source), next:next<job.expected ? String(next) : null};
 }
-async function processJob(job, reader) {
+async function processJob(job, reader, role) {
   const source = await Connection.findById(job.connection).select(
     "+credential",
   );
@@ -657,6 +627,25 @@ async function processJob(job, reader) {
   if (job.mode === "prepare") {
     source.repairEnabled = true;
     if (source.mrpDraft) source.mrpPolicy=source.mrpDraft;
+  }
+  // A staged page may have survived a deploy or a long outage. Never
+  // publish it under changed terms, or use a stale page as a fresh check.
+  if (job.staged && job.observedAt &&
+      (Date.now() - job.observedAt > 300000 ||
+       job.observedRevision !== (source.configurationRevision || 0))) {
+    await mongoose.connection.transaction(async session => {
+      const retired = await Job.updateOne(fence(job), { $set: {
+        active: false, status: "partial", staged: null, lease: null, leaseUntil: null,
+        scanError: "Source check expired or settings changed. Refreshing from the brand.",
+      } }, { session });
+      if (retired.modifiedCount && job.mode !== "prepare") {
+        await Connection.updateOne({_id:source._id,paused:{$ne:true}},
+          {$set:{nextRun:new Date(),lastPartial:new Date()}},{session});
+      } else if (retired.modifiedCount && source.mrpDraft) {
+        await Connection.updateOne({_id:source._id},{$set:{"mrpDraft.check":"partial"}},{session});
+      }
+    });
+    return;
   }
   await require("./mrpFeed").attach(source,{job});
   if (!job.staged) {
@@ -718,6 +707,7 @@ async function processJob(job, reader) {
       throw Error("Pagination did not advance or exceeded the source limit.");
     if (Buffer.byteLength(JSON.stringify(data)) > 8000000)
       throw Error("Partner page too large. Supply smaller pages.");
+    const observedAt = new Date();
     const saved = await Job.updateOne(fence(job), {
       ...(nextDigest ? { $push: { visited: nextDigest } } : {}),
       $set: {
@@ -725,11 +715,18 @@ async function processJob(job, reader) {
         scanError: "",
         attempts: 0,
         staged: data,
+        observedAt,
+        observedRevision: source.configurationRevision || 0,
+        // Atomically pass the durable, validated page to the pricing consumer.
+        ...(role === "inventory" ? {
+          status: "queued", due: observedAt, lease: null, leaseUntil: null,
+        } : {}),
         offset: 0,
         sourceEtag: !job.page && !data.next ? data.etag : null,
       },
     });
     if (!saved.modifiedCount) return;
+    if (role === "inventory") return;
     job.staged = data;
     job.offset = 0;
   }
@@ -1051,15 +1048,17 @@ async function processJob(job, reader) {
     }
   }
 }
-async function tick(reader) {
+// Production uses independent polling loops. The combined mode also supports
+// deterministic one-page CLI runs without changing lease/transaction rules.
+async function tick(reader, role = "combined") {
   const now = new Date();
-  const due = await Connection.findOne({
+  const due = role !== "pricing" && await Connection.findOne({
     paused: { $ne: true },
     nextRun: { $type: "date", $lte: now },
   }).sort({ nextRun: 1 });
   if (due) {
     const scheduled = await enqueue(due._id);
-    if (scheduled.mode !== "prepare" && !scheduled.remaining && !scheduled.activeOnly)
+    if (scheduled && scheduled.mode !== "prepare" && !scheduled.remaining && !scheduled.activeOnly)
       await Connection.updateOne(
         { _id: due._id, nextRun: due.nextRun },
         { $set: { nextRun: null } },
@@ -1068,6 +1067,8 @@ async function tick(reader) {
   const job = await Job.findOneAndUpdate(
     {
       active: true,
+      ...(role === "pricing" ? { staged: { $type: "object" } } :
+        role === "inventory" ? { staged: null } : {}),
       $or: [
         { status: { $in: ["queued", "partial"] }, due: { $lte: new Date() } },
         { status: "running", leaseUntil: { $lt: now } },
@@ -1084,7 +1085,7 @@ async function tick(reader) {
   );
   if (!job) return false;
   try {
-    await processJob(job, reader);
+    await processJob(job, reader, role);
   } catch (e) {
     await mongoose.connection.transaction(async (session) => {
       const held = await Job.findOne(fence(job)).session(session);

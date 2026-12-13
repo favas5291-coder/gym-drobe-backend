@@ -650,6 +650,15 @@ const productSchema = new mongoose.Schema(
     },
 
     catalogueOnly: Boolean,
+    // Informational source observations. Never counted as inventory or reservations.
+    previewStatus: { type: new mongoose.Schema({
+      pending: { type: String, enum: ["price", "stock"] },
+      expires: Number,
+      options: [new mongoose.Schema({
+        color: String, size: String,
+        state: { type: String, enum: ["available", "sold", "unknown", "preorder", "backorder"] },
+      }, { _id: false, strict: "throw" })],
+    }, { _id: false, strict: "throw" }), default: undefined },
     partnerArchived: {type:Boolean, select:false},
     partnerListing: { type: mongoose.Schema.Types.ObjectId, ref: "PartnerListing", select: false },
     marketplaceAccount: { type: mongoose.Schema.Types.ObjectId, ref: "MarketplaceAccount", select: false, index: true },

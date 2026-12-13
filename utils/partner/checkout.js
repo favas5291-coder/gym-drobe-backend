@@ -46,12 +46,16 @@ async function verifyPartnerItems(
   products,
   reader = read,
   afterPayment = false,
+  paymentMethod = "razorpay",
 ) {
+  // Key by the server-created quote item, never by a browser-supplied key.
+  // Keep snapshots in a separate result, outside the public quote.
+  const retailSnapshots = new Map();
   if (products.some(p => p.catalogueOnly)) throw unavailable();
   const byProduct = new Map(
     products.filter((p) => p.partnerListing).map((p) => [String(p._id), p]),
   );
-  if (!byProduct.size) return;
+  if (!byProduct.size) return retailSnapshots;
   try {
     for (const product of byProduct.values()) {
       const listing = await Listing.findById(product.partnerListing).lean();
@@ -75,6 +79,12 @@ async function verifyPartnerItems(
         .lean();
       if (!source || source.paused || !(await readySupplier(source.supplier)))
         throw unavailable();
+      const manualRetail = !product.marketplaceAccount && source.pricingBasis !== "supplierCost";
+      if (manualRetail && !afterPayment && paymentMethod !== "razorpay")
+        throw Object.assign(
+          Error("This bag includes items that require online payment. Choose full payment to continue."),
+          { status: 409, code: "MANUAL_PREPAID_REQUIRED", gymdrobe: true },
+        );
       if (source.mrpPolicy?.mode === "feed" && source.lastError)
         throw unavailable();
       await require("./mrpFeed").attach(source, { failClosed: true });
@@ -91,10 +101,12 @@ async function verifyPartnerItems(
               : current.sku),
         ) !== listing.externalId ||
         current.fulfillmentReady !== true ||
-        current.discontinued
+        current.discontinued ||
+        current.publicationRestricted ||
+        current.deliveryAvailable === false
       )
         throw unavailable();
-      const live = normalized(current, source, listing.overrides).fields;
+      const {fields: live, pricingDetails} = normalized(current, source, listing.overrides);
       if (
         source.mrpRequired &&
         !require("./mrp").exempt(source, current) &&
@@ -146,10 +158,34 @@ async function verifyPartnerItems(
             offer.customerUnitAmount !== Math.round(Number(item.price) * 100))
         )
           throw unavailable();
+        const index = live.variantPrices.indexOf(offer);
+        const variant = current.variants?.[index] || current;
+        if (variant.deliveryAvailable === false) throw unavailable();
+        if (afterPayment && item.sourcing?.manualRetail && !manualRetail) throw unavailable();
+        if (manualRetail) {
+          const variantId = String(variant.id ?? "");
+          const saleEnd = variant.saleEnd ?? current.saleEnd;
+          const snapshot = item.sourcing;
+          if (afterPayment && snapshot?.manualRetail && (
+            String(snapshot.connection) !== String(listing.connection) ||
+            String(snapshot.supplier) !== String(source.supplier) ||
+            snapshot.variantId !== variantId
+          )) throw unavailable();
+          if (!afterPayment) retailSnapshots.set(item, {
+            manualRetail: true,
+            connection: listing.connection,
+            supplier: source.supplier,
+            sourceCheckedAt: new Date(),
+            sourceUnitPaise: pricingDetails[index].sourcePaise,
+            variantId,
+            ...(saleEnd ? { saleEnd: new Date(Date.parse(saleEnd)) } : {}),
+          });
+        }
       }
     }
+    return retailSnapshots;
   } catch (error) {
-    if (error?.code === "SUPPLIER_RECHECK_REQUIRED" && error.gymdrobe)
+    if (["SUPPLIER_RECHECK_REQUIRED", "MANUAL_PREPAID_REQUIRED"].includes(error?.code) && error.gymdrobe)
       throw error;
     throw unavailable();
   }

@@ -91,22 +91,26 @@ function snapshot(fields, previous = {}, now = new Date()) {
 function availabilityOnly(raw, previous = {}, now = new Date()) {
   const offers = Array.isArray(raw.variants) ? raw.variants : [raw];
   if (!offers.length || offers.length > 2500) return;
-  const options = offers.map((v) => ({
-    id: String(v?.id ?? v?.sku ?? JSON.stringify([v?.size, v?.color])).slice(
-      0,
-      250,
-    ),
-    available: v?.availability === true,
-    size: String(v?.size || "").slice(0, 50),
-    color: String(v?.color || "").slice(0, 80),
-    count:
-      v?.availability === false ||
-      v?.availability === "out_of_stock" ||
-      v?.stock === 0 ||
-      v?.stock === "0"
-        ? 0
-        : null,
-  }));
+  const options = offers.map((v) => {
+    const restriction = require("./deferredStock").restriction(v || {});
+    return {
+      ...(restriction ? { restriction } : {}),
+      id: String(v?.id ?? v?.sku ?? JSON.stringify([v?.size, v?.color])).slice(
+        0,
+        250,
+      ),
+      available: !restriction && v?.availability === true,
+      size: String(v?.size || "").slice(0, 50),
+      color: String(v?.color || "").slice(0, 80),
+      count: restriction ? null :
+        v?.availability === false ||
+        v?.availability === "out_of_stock" ||
+        v?.stock === 0 ||
+        v?.stock === "0"
+          ? 0
+          : null,
+    };
+  });
   const sold = options.filter((o) => o.count === 0).length;
   const known = options.every((o) => o.count === 0 || o.available);
   const state = !known
@@ -249,5 +253,5 @@ module.exports = {
 // Anchor subdaily jobs to scan start. Avoid catch-up loops on slow feeds.
 module.exports.afterScan = function (minutes, started, now = Date.now()) {
   if (!minutes || minutes === 1440 || !started) return nextRun(minutes, now);
-  return new Date(Math.max(now + 30000, +new Date(started) + minutes * 60000));
+  return new Date(Math.min(+nextRun(1440, now), Math.max(now + 30000, +new Date(started) + minutes * 60000)));
 };

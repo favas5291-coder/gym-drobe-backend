@@ -200,6 +200,13 @@ const jobSelect = "-staged -lease -cursor";
 function router() {
   const r = express.Router();
   r.use(protect, adminOnly, limit);
+  r.get("/automation", handle(async () => {
+    const [catalogue, orders] = await Promise.all([
+      require("../utils/partner/operators").overview(),
+      require("../utils/partner/manualMonitor").summary(),
+    ]);
+    return { ...catalogue, orders };
+  }));
   require("./inventoryRoutes")(r, handle, bad);
   require("./pricingRoutes")(r, handle, bad);
   require("./repairRoutes")(r,handle,bad);
@@ -246,6 +253,7 @@ function router() {
             repairEnabled:true,statusSales:input.statusSales===true && values.dispatchConfirmed===true,
             autoOffers: true, offerCollection:true, minBadge:1,
             priceMode: "smart99",
+            ...(input.importOnly === true ? { interval: 5 } : {}),
             ...values,
             reservationUrl: input.reservationUrl
               ? secureUrl(input.reservationUrl, origin)

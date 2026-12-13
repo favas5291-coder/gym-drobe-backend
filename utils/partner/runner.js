@@ -6,8 +6,29 @@ const { reconcile } = require("./reservations");
 function startPartnerWorker() {
   const { migrate, digest } = require("./inventory");
   let migrated = false,
-    checkAt = 0, nextPhoto = 0;
+    checkAt = 0, nextPhoto = 0, reportAt = 0;
   let stopped = false;
+  const { pulse } = require("./operators");
+  const stopManual = require("./manualMonitor").start();
+  // Pricing consumes pages from Mongo independently of slow supplier calls,
+  // inventory reconciliation, gallery checks and daily reporting.
+  let priceTimer, pricing;
+  function priceLater(delay) {
+    priceTimer = setTimeout(() => {
+      pricing = (async () => {
+        let worked = false;
+        try {
+          worked = await tick(undefined, "pricing");
+          await pulse("pricing", worked);
+        } catch {
+          console.warn("Price and listing check deferred.");
+          await pulse("pricing", false, true).catch(() => {});
+        }
+        if (!stopped) priceLater(worked ? 100 : 1000);
+      })();
+    }, delay);
+  }
+  priceLater(0);
   let timer;
   let pending;
   async function poll() {
@@ -167,13 +188,20 @@ function startPartnerWorker() {
         );
       }
       await reconcile();
-      if (!stopped) worked = await tick();
+      if (!stopped) worked = await tick(undefined, "inventory");
+      await pulse("inventory", worked);
+      if (!stopped && !worked && Date.now() >= reportAt) {
+        reportAt = Date.now() + 300000;
+        await require("./operators").overview().then(result => console.info("Catalogue managers", JSON.stringify(result)))
+          .catch(() => console.warn("Catalogue overview deferred."));
+      }
       if (!stopped && !worked && Date.now() >= nextPhoto) {
         nextPhoto = Date.now() + 30000;
         await require("./health").checkPhoto().catch(()=>console.warn("Gallery check deferred."));
       }
     } catch {
       console.error("Partner worker unable to complete this tick.");
+      await pulse("inventory", false, true).catch(() => {});
     }
     if (!stopped) schedule(worked ? 100 : 2000);
   }
@@ -183,11 +211,12 @@ function startPartnerWorker() {
     }, delay);
   }
   schedule(0);
-  console.info("Partner catalogue worker started");
+  console.info("Partner catalogue worker started", "inventory + pricing");
   return async () => {
     stopped = true;
     clearTimeout(timer);
-    await pending;
+    clearTimeout(priceTimer);
+    await Promise.all([pending, pricing, stopManual()]);
   };
 }
 module.exports = { startPartnerWorker };
