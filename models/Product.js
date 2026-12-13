@@ -653,10 +653,11 @@ const productSchema = new mongoose.Schema(
     // Informational source observations. Never counted as inventory or reservations.
     previewStatus: { type: new mongoose.Schema({
       pending: { type: String, enum: ["price", "stock"] },
-      estimateUntil: Number,
+      estimateUntil: Number, retailUntil: Number,
       expires: Number,
       options: [new mongoose.Schema({
         color: String, size: String, estimatePaise: Number,
+        retailPaise: Number, referencePaise: Number, badge: Boolean,
         state: { type: String, enum: ["available", "sold", "unknown", "preorder", "backorder"] },
       }, { _id: false, strict: "throw" })],
     }, { _id: false, strict: "throw" }), default: undefined },
