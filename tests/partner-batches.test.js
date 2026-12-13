@@ -32,3 +32,36 @@ test("invalid identifiers cannot merge separate products under a coerced key", (
     assert.throws(() => indexRows([{ id, url: "/a" }], origin), /identity/);
   }
 });
+
+test("same-row matches across ID, URL and option SKU are safe, conflicting rows split", () => {
+  const { matchListings } = require("../utils/partner/batch");
+  const saved = {
+    externalId: "1",
+    canonical: origin + "/one",
+    identityKeys: ["sku:A", "sku:B"],
+  };
+  const incoming = () =>
+    indexRows(
+      [
+        { id: "1", url: "/one", variants: [{ sku: "a" }, { sku: "b" }] },
+        { id: "2", sku: "C" },
+      ],
+      origin,
+    );
+  const rows = incoming();
+  matchListings(rows, [saved]);
+  assert.equal(rows[0].listing, saved);
+  assert.equal(rows[1].listing, undefined);
+  assert.throws(
+    () =>
+      matchListings(incoming(), [
+        saved,
+        { externalId: "3", identityKeys: ["sku:A"] },
+      ]),
+    /Conflicting/,
+  );
+  assert.throws(
+    () => matchListings(incoming(), [{ ...saved, identityKeys: ["sku:C"] }]),
+    /overlapping/,
+  );
+});
