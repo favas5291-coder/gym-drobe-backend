@@ -15,12 +15,33 @@ function problem(message = "") {
   return "review";
 }
 // No supplier credentials, product details, pricing amounts or raw error text.
+function counts(messages) {
+  const buckets = {};
+  for (const { _id, total } of messages) {
+    const label = [
+      [/existing editor/i, "manual"],
+      [/SKU|different source|same product|identity|duplicate key/i, "identity"],
+      [/ambiguous size/i, "ambiguousOptions"],
+      [/variant name/i, "variantLabel"],
+      [/variant|option|size|colour/i, "options"],
+      [/MRP/i, "mrp"],
+      [/photo|image|media/i, "media"],
+      [/stock|quantity|availability/i, "inventory"],
+      [/price|promotion|INR/i, "price"],
+      [/category|gender/i, "classification"],
+      [/brand|supplier/i, "supplier"],
+      [/validation/i, "validation"],
+    ].find(([pattern]) => pattern.test(_id))?.[1] || (_id ? "other" : "noIssue");
+    buckets[label] = (buckets[label] || 0) + total;
+  }
+  return buckets;
+}
 async function report(source) {
   const connection = source._id;
   const job = await Job.findOne({ connection })
     .sort({ createdAt: -1 })
     .select(
-      "page discovered status discoveryMethod expected discoverySkipped discoveryReasons failed createdAt",
+      "issues page discovered status discoveryMethod expected discoverySkipped discoveryReasons failed createdAt",
     )
     .lean();
   const [data] = await Listing.aggregate([
@@ -57,6 +78,11 @@ async function report(source) {
     },
     { $project: { _id: 0 } },
   ]);
+  const unlinked = await Listing.aggregate([
+    { $match: { connection, product: null } },
+    { $group: { _id: "$problem", total: { $sum: 1 } } },
+  ]);
+  const { issues = [], ...summary } = job || {};
   console.info(
     "Discovery health",
     JSON.stringify({
@@ -67,7 +93,9 @@ async function report(source) {
       next: source.nextRun,
       issue: problem(source.lastError),
       ...(data || { records: 0 }),
-      ...job,
+      ...summary,
+      unlinked: counts(unlinked),
+      recentJobIssues: counts(issues.map(_id => ({ _id, total: 1 }))),
       _id: undefined,
     }),
   );
