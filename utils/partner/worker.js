@@ -12,6 +12,7 @@ const {
 const Product = require("../../models/Product");
 const Supplier = require("../../models/Supplier");
 const adapters = require("./adapters");
+const { batchEnd, loadBatch } = require("./batch");
 const { normalized, plain } = require("./product");
 const { secureUrl } = require("./access");
 const { nextRun, snapshot } = require("./inventory");
@@ -54,6 +55,9 @@ async function readySupplier(id, session) {
     .select("+verification +fulfillment")
     .session(session || null)
     .lean();
+  return isReady(supplier);
+}
+function isReady(supplier) {
   return (
     supplier?.status === "active" &&
     supplier.verification?.status === "verified" &&
@@ -81,11 +85,8 @@ function reconcileStock(fields, previous, actual) {
   }
   fields.stock = total;
 }
-async function applyItem(raw, source, job, session) {
-  const { canonicalUrl, manualMatches } = require("./identity");
-  const canonical = raw.url ? canonicalUrl(raw.url, source.origin) : undefined;
-  const id = String(raw?.id ?? canonical ?? raw?.sku ?? "").trim();
-  if (!id || id.length > 2048) throw Error("Missing stable source identity.");
+async function applyItem(raw, source, job, session, batch, entry) {
+  const { id, canonical, identityKeys, listing } = entry;
   if (
     job.mode === "retry" &&
     !(await Listing.exists({
@@ -101,42 +102,22 @@ async function applyItem(raw, source, job, session) {
   )
     return "duplicate";
 
-  const identityKeys = [
-    raw.sku,
-    ...(Array.isArray(raw.variants) ? raw.variants.map((v) => v?.sku) : []),
-  ]
-    .filter(Boolean)
-    .map((v) => "sku:" + plain(v, 100).toUpperCase());
-  const identities = [
-    { externalId: id },
-    ...(canonical ? [{ canonical }] : []),
-    ...(identityKeys.length ? [{ identityKeys: { $in: identityKeys } }] : []),
-  ];
-  const matches = await Listing.find({
-    connection: source._id,
-    $or: identities,
-  })
-    .limit(2)
-    .session(session);
-  if (matches.length > 1)
-    throw Error("Conflicting source identity and canonical URL.");
-  const row =
-    matches[0] || new Listing({ connection: source._id, externalId: id });
-  if (!matches.length && job.mode === "sync" && !source.importNew)
+  const row = listing || new Listing({ connection: source._id, externalId: id });
+  if (!listing && job.mode === "sync" && !source.importNew)
     return "skipped";
 
   // Preparation refreshes the private review snapshot only. Do not change
   // publication, checkout identity, verified inventory or price history.
   if (job.mode === "prepare") {
     if (
-      !matches.length ||
+      !listing ||
       row.externalId !== id ||
       (row.canonical && canonical !== row.canonical)
     )
       return "duplicate";
     if (row.prepared?.job?.equals(job._id)) return "duplicate";
     row.prepared = { job: job._id, raw, at: new Date() };
-    await row.save({ session });
+    batch.pending.push(row);
     return "updated";
   }
   if (source.repairEnabled || job.mode === "publish") row.prepared = undefined;
@@ -157,19 +138,17 @@ async function applyItem(raw, source, job, session) {
       },
     };
   }
-  if (job.mode === "publish" && !matches.length) return "duplicate";
+  if (job.mode === "publish" && !listing) return "duplicate";
   const prior = row.source;
-  let product = row.product
-    ? await Product.findById(row.product)
-        .select(
-          "+supplier +partnerListing +meeshoProductLink +marketplaceAccount +marketplaceListing +marketplaceCommercial +fulfillment",
-        )
-        .session(session)
-    : null;
+  let product = row.product ? batch.products.get(String(row.product)) : null;
+  if ((job.remaining && product?.isActive) || (job.activeOnly && !product?.isActive)) return "skipped";
+  if (job.existingOnly && (row.verificationError || !row.lastVerified ||
+      Date.now() - Number(row.lastVerified) > 300000))
+    throw Error("Stock verification expired. Refresh this product before publishing.");
   if (row.product && !product)
     throw Error("The linked product was removed. Review the listing.");
   if (
-    matches.length &&
+    listing &&
     row.externalId !== id &&
     (!canonical || row.canonical !== canonical)
   )
@@ -193,16 +172,18 @@ async function applyItem(raw, source, job, session) {
   if (raw.discontinued === true) {
     if (product?.isActive) {
       product.isActive = false;
-      await product.save({ session });
+      await product.validate();
+      batch.changed.push(product);
     }
     const alreadyDiscontinued = row.discontinued;
     row.discontinued = true;
+    row.publicationState = "protected";
     row.verificationError = "";
-    row.lastVerified = new Date();
+    if(!job.existingOnly) row.lastVerified = new Date();
     row.source = raw;
-    await row.save({ session });
+    batch.pending.push(row);
     if (!alreadyDiscontinued)
-      await record(session, {
+      batch.events.push({
         connection: source._id,
         listing: row._id,
         job: job._id,
@@ -212,7 +193,7 @@ async function applyItem(raw, source, job, session) {
     return "updated";
   }
   if (!product && canonical) {
-    const candidates = await manualMatches(Product, canonical, session);
+    const candidates = batch.manual.get(canonical) || [];
     if (candidates.length) {
       const match = candidates[0];
       const certain =
@@ -226,7 +207,7 @@ async function applyItem(raw, source, job, session) {
           ? ""
           : "Review the existing editor listing before linking this product.";
       row.source = raw;
-      await row.save({ session });
+      batch.pending.push(row);
       return row.problem ? "review" : "skipped";
     }
   }
@@ -234,7 +215,21 @@ async function applyItem(raw, source, job, session) {
   try {
     ({ fields, pricingDetails } = normalized(raw, source, row.overrides));
   } catch (error) {
-    if (product) throw error;
+    if (product) {
+      // A confirmed lower ceiling immediately withdraws the listing. Transport
+      // failures keep the last good snapshot and fail closed at checkout.
+      if (!/exceeds (?:the supplied )?MRP/i.test(error.message)) throw error;
+      const decision = require("./publication").decide(row,product,source,job,error.message);
+      row.publicationState = decision.state;
+      if (product.isActive) {
+        product.isActive = false;
+        product.offerUntil = 0;
+        await product.validate();
+        batch.changed.push(product);
+        batch.events.push({ connection: source._id, listing: row._id, job:job._id,
+          type:"price-review",message:"Selling price exceeds verified MRP. Listing withdrawn pending review." });
+      }
+    }
     row.source = raw;
     row.problem = plain(error.message, 200);
     if (
@@ -248,7 +243,7 @@ async function applyItem(raw, source, job, session) {
         const { changes, restock, ...availability } = inv;
         const full = inv.state === "out" && row.inventory?.state !== "out";
         if (full || changes.length) {
-          await record(session, {
+          batch.events.push({
             connection: source._id,
             job: job._id,
             listing: row._id,
@@ -273,10 +268,10 @@ async function applyItem(raw, source, job, session) {
           });
         }
         row.inventory = availability;
-        row.lastVerified = new Date();
+        if(!job.existingOnly) row.lastVerified = new Date();
       }
     }
-    await row.save({ session });
+    batch.pending.push(row);
     return "review";
   }
   const first = !product;
@@ -340,11 +335,15 @@ async function applyItem(raw, source, job, session) {
       !first &&
       !STOCK.includes(key) &&
       row.applied?.fields &&
+      // Older imports never managed colour galleries. Fill the original
+      // empty array once, preserving populated or deliberately cleared groups.
+      !(key === "colorImages" && row.applied.fields.colorImages == null &&
+        !product.colorImages?.length) &&
       !same(product.get(key), row.applied.fields[key]) &&
       !(PRICE.includes(key) && row.overrides?.price != null)
     )
       continue;
-    product.set(key, value);
+    if (first || !same(product.get(key), value)) product.set(key, value);
     managed[key] = true;
   }
   // Keep freshness separate from monetary fields and their change history.
@@ -357,7 +356,7 @@ async function applyItem(raw, source, job, session) {
     if (!visible) product.offerStarted = undefined;
     else if (!product.offerStarted || !(product.offerUntil > Date.now()))
       product.offerStarted = Date.now();
-    product.offerUntil = until;
+    product.offerUntil = visible ? until : undefined;
   }
   product.meeshoProductLink = canonical;
   if (raw.inventoryUrl) secureUrl(raw.inventoryUrl, source.origin);
@@ -371,19 +370,9 @@ async function applyItem(raw, source, job, session) {
     mrpVerified &&
     raw.inventoryUrl &&
     raw.fulfillmentReady === true &&
-    (await readySupplier(source.supplier, session)),
+    isReady(batch.supplier),
   );
-  if (!eligible || row.overrides?.unpublish) product.isActive = false;
-  else if (
-    !row.publicationHold &&
-    (source.autoPublish || job.mode === "publish") &&
-    (first || !row.applied?.everPublished)
-  )
-    product.isActive = true;
-  const supplier = await Supplier.findById(source.supplier)
-    .select("+marketplaceAccount")
-    .session(session)
-    .lean();
+  const supplier = batch.supplier;
   let reason = "";
   if (statusBlocked)
     reason = "Confirm single-unit fulfilment or connect a quantity feed.";
@@ -410,6 +399,7 @@ async function applyItem(raw, source, job, session) {
       !(await require("./commercial").applyCommercial({
         supplier,
         product,
+        publish: require("./publication").decide(row,product,source,job,"").active,
         fields: fieldsOf(product, Object.keys(fields)),
         raw,
         source,
@@ -419,8 +409,14 @@ async function applyItem(raw, source, job, session) {
       reason =
         "Check the supplier account, accepted terms, authorized brand and category.";
   }
-  if (reason) product.isActive = false;
-  if (first || product.isModified()) await product.save({ session });
+  const decision = require("./publication").decide(row,product,source,job,reason);
+  row.publicationState = decision.state;
+  product.isActive = decision.active;
+  if (row.problem && decision.active) job.repaired = (job.repaired || 0) + 1;
+  if (first || product.isModified()) {
+    await product.validate();
+    batch.changed.push(product);
+  }
   const after = fieldsOf(product, [...Object.keys(fields), "isActive"]);
   row.product = product._id;
   if (first || updatePrice) row.pricingDetails = pricingDetails;
@@ -432,13 +428,13 @@ async function applyItem(raw, source, job, session) {
   row.problem = product.isActive
     ? ""
     : reason ||
-      (row.overrides?.unpublish
-        ? "Unpublished by administrator."
-        : "Automatic publication is off or the listing was manually unpublished.");
+      (decision.state === "protected"
+        ? "Publication protected by administrator."
+        : decision.state === "excluded" ? "Left out of the approved selection." : "Ready for publication approval.");
   row.source = raw;
   row.discontinued = false;
   if (first || source.syncStock) {
-    row.lastVerified = new Date();
+    if(!job.existingOnly) row.lastVerified = new Date();
     row.verificationError = "";
     const status =
       fields.availabilityOptions?.length === fields.variantPrices.length &&
@@ -453,7 +449,7 @@ async function applyItem(raw, source, job, session) {
     const priorState = row.inventory?.state;
     row.inventory = inventory;
     const event = async (type, detail) =>
-      record(session, {
+      batch.events.push({
         connection: source._id,
         job: job._id,
         listing: row._id,
@@ -494,12 +490,12 @@ async function applyItem(raw, source, job, session) {
       source.syncStock || first ? upstreamStock : row.applied?.sourceStock,
     everPublished: Boolean(product.isActive || row.applied?.everPublished),
   };
-  await row.save({ session });
+  batch.pending.push(row);
   const changed = !same(before, after);
   if (!first && changed) {
     const oldPrice = Number(before.price);
     if (oldPrice > 0 && Math.abs(after.price - oldPrice) / oldPrice >= 0.25)
-      await record(session, {
+      batch.events.push({
         connection: source._id,
         job: job._id,
         listing: row._id,
@@ -511,7 +507,7 @@ async function applyItem(raw, source, job, session) {
       (after.stock === 0 ||
         Math.abs(after.stock - before.stock) > Math.max(10, before.stock * 0.5))
     )
-      await record(session, {
+      batch.events.push({
         connection: source._id,
         job: job._id,
         listing: row._id,
@@ -523,7 +519,7 @@ async function applyItem(raw, source, job, session) {
     (first || changed) &&
     pricingDetails?.some((p) => p.profitPaise != null && p.profitPaise <= 0)
   ) {
-    await record(session, {
+    batch.events.push({
       connection: source._id,
       job: job._id,
       listing: row._id,
@@ -541,7 +537,7 @@ async function applyItem(raw, source, job, session) {
       expenses,
     ) < 0
   )
-    await record(session, {
+    batch.events.push({
       connection: source._id,
       job: job._id,
       listing: row._id,
@@ -549,7 +545,7 @@ async function applyItem(raw, source, job, session) {
       message: plain(raw.name),
     });
   if (first || changed || !same(prior, raw))
-    await record(session, {
+    batch.events.push({
       connection: source._id,
       listing: row._id,
       job: job._id,
@@ -559,7 +555,7 @@ async function applyItem(raw, source, job, session) {
       message: plain(raw.name),
     });
   if (!eligible && first)
-    await record(session, {
+    batch.events.push({
       connection: source._id,
       listing: row._id,
       job: job._id,
@@ -579,6 +575,19 @@ function fence(job) {
     active: true,
     leaseUntil: { $gt: new Date() },
   };
+}
+// Publish a recent, approved snapshot directly. Revalidation still runs in
+// applyItem, and this path must never advance the stock clock for the brand.
+async function checkedPage(job) {
+  const offset = Number(job.cursor || 0);
+  const batch = await Job.findOne(fence(job))
+    .select("+scope").slice("scope",[offset,25]).lean();
+  const ids = batch?.scope || [];
+  if (!ids.length) throw Error("Missing approval scope. Review the publishing request.");
+  const listings = await Listing.find({connection:job.connection,_id:{$in:ids}})
+    .select("source").sort({_id:1}).lean();
+  const next = offset + ids.length;
+  return {rows:listings.map(r=>r.source), next:next<job.expected ? String(next) : null};
 }
 async function processJob(job, reader) {
   const source = await Connection.findById(job.connection).select(
@@ -627,7 +636,7 @@ async function processJob(job, reader) {
         },
       );
     }
-    const data = await adapters.page(
+    const data = job.existingOnly ? await checkedPage(job) : await adapters.page(
       source,
       job.cursor,
       reader,
@@ -635,6 +644,7 @@ async function processJob(job, reader) {
         ? source.feedEtag
         : null,
     );
+    if (!job.existingOnly) await require("./media").enrich(source, data.rows, reader, Listing);
     if (
       !job.page &&
       !source.brand &&
@@ -669,44 +679,36 @@ async function processJob(job, reader) {
     job.staged = data;
     job.offset = 0;
   }
-  // One transaction per row makes publication, history and checkpoint atomic.
-  for (
-    let i = job.offset;
-    i < Math.min(job.staged.rows.length, job.offset + 25);
-    i++
-  ) {
-    const raw = job.staged.rows[i];
+  // Re-evaluate every item, including unchanged drafts. A bounded transaction
+  // commits listings, storefront records, events and progress together. Split a
+  // bad batch until only the genuinely failing row is held for retry.
+  async function processRange(i, end) {
+    const rows = job.staged.rows.slice(i, end);
+    const raw = rows[0];
     try {
       await mongoose.connection.transaction(async (session) => {
-        const locked = await Job.findOne(fence(job))
+        const locked = await Job.findOne({ ...fence(job), offset: i })
           .select("-staged -visited")
           .session(session);
-        if (!locked || locked.offset !== i) throw Error("Lease expired.");
-        const outcome = await applyItem(raw, source, locked, session);
-        if (outcome !== "duplicate" && outcome !== "review")
-          await Failure.updateOne(
-            {
-              connection: source._id,
-              identity: String(
-                raw.id ??
-                  (raw.url
-                    ? require("./identity").canonicalUrl(raw.url, source.origin)
-                    : raw.sku),
-              ),
-              open: true,
-            },
-            { $set: { open: false } },
-            { session },
-          );
-        if (outcome !== "duplicate") {
+        if (!locked) throw Error("Lease expired.");
+        const batch = await loadBatch(rows, source, locked.mode, session);
+        for (const [index, item] of rows.entries()) {
+          const entry = batch.entries[index];
+          const outcome = await applyItem(item, source, locked, session, batch, entry);
+          if (outcome === "duplicate") continue;
+          if (outcome !== "review") batch.successful.push(entry.id);
           locked[outcome]++;
           locked.discovered++;
           try {
-            if (require("./mrp").stats(raw,source).verified) locked.mrpVerified++;
+            if (require("./mrp").stats(item, source).verified) locked.mrpVerified++;
             else locked.mrpMissing++;
-          } catch { locked.mrpMissing++; }
+          } catch {
+            locked.mrpMissing++;
+          }
         }
-        locked.offset++;
+        await batch.flush();
+        if (locked.leaseUntil <= Date.now()) throw Error("Lease expired.");
+        locked.offset = end;
         locked.leaseUntil = new Date(Date.now() + 60000);
         await locked.save({ session });
       });
@@ -717,15 +719,23 @@ async function processJob(job, reader) {
         error.message === "Lease expired."
       )
         throw error;
+      if (end > i + 1) {
+        const middle = i + Math.floor((end - i) / 2);
+        await processRange(i, middle);
+        return processRange(middle, end);
+      }
       await mongoose.connection.transaction(async (session) => {
+        // Invalid nested metadata cannot be allowed to break the error handler
+        // and restart the same malformed row forever.
+        const scalar = (v) => typeof v === "string" || Number.isSafeInteger(v);
         const message =
-          plain(raw?.id || raw?.name || "Product", 80) +
+          plain([raw?.id, raw?.name, "Product"].find(scalar), 80) +
           ": " +
           plain(error.message, 200);
         let identity = String(
-          raw?.id ?? raw?.sku ?? raw?.url ?? "page-" + job.page + "-" + i,
+          [raw?.id, raw?.sku, raw?.url, "page-" + job.page + "-" + i].find(scalar),
         ).slice(0, 2048);
-        if (!raw?.id && raw?.url) {
+        if (!scalar(raw?.id) && typeof raw?.url === "string") {
           try {
             identity = require("./identity").canonicalUrl(
               raw.url,
@@ -787,19 +797,26 @@ async function processJob(job, reader) {
       });
     }
   }
-  const current = await Job.findOne(fence(job)).lean();
+  const limit = Math.min(job.staged.rows.length, job.offset + 25);
+  for (let i = job.offset; i < limit;) {
+    const end = batchEnd(job.staged.rows, i, limit);
+    await processRange(i, end);
+    i = end;
+  }
+  const current = await Job.findOne(fence(job)).select("-staged -visited").lean();
   if (!current) return;
-  if (current.offset < current.staged.rows.length || current.staged.next) {
-    const advance = current.offset === current.staged.rows.length;
+  if (current.offset < job.staged.rows.length || job.staged.next) {
+    const advance = current.offset === job.staged.rows.length;
     await Job.updateOne(fence(job), {
       $set: {
         status: "queued",
         lease: null,
         leaseUntil: null,
-        due: new Date(Date.now() + (advance ? 1000 : 0)),
+        // Only external pagination needs a delay between requests.
+        due: new Date(Date.now() + (advance && !current.existingOnly ? 1000 : 0)),
         ...(advance
           ? {
-              cursor: current.staged.next,
+              cursor: job.staged.next,
               staged: null,
               offset: 0,
               page: current.page + 1,
@@ -851,6 +868,11 @@ async function processJob(job, reader) {
     const latest = await Connection.findById(source._id).session(session);
     if (current.mode === "prepare") {
       if(latest.mrpDraft) await Connection.updateOne({_id:source._id},{"$set":{"mrpDraft.check":partial||current.failed?"partial":"complete"}},{session});
+      return;
+    }
+    if (current.remaining || current.activeOnly) {
+      if (latest.pendingSync || !latest.nextRun && latest.interval)
+        await Connection.updateOne({_id:source._id},{$set:{nextRun:new Date(),pendingSync:false}},{session});
       return;
     }
     // 304 is a fresh verification for this single-page feed.
@@ -919,7 +941,7 @@ async function processJob(job, reader) {
       { session },
     );
   });
-  if (source.syncStock && !["retry", "prepare"].includes(current.mode)) {
+  if (!current.remaining && !current.activeOnly && source.syncStock && !["retry", "prepare"].includes(current.mode)) {
     try {
       const c = await Connection.findById(source._id)
         .select("lastStockSync nextRun interval")
@@ -960,7 +982,7 @@ async function tick(reader) {
   }).sort({ nextRun: 1 });
   if (due) {
     const scheduled = await enqueue(due._id);
-    if (scheduled.mode !== "prepare")
+    if (scheduled.mode !== "prepare" && !scheduled.remaining && !scheduled.activeOnly)
       await Connection.updateOne(
         { _id: due._id, nextRun: due.nextRun },
         { $set: { nextRun: null } },

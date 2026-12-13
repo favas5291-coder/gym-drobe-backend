@@ -6,7 +6,7 @@ const { reconcile } = require("./reservations");
 function startPartnerWorker() {
   const { migrate, digest } = require("./inventory");
   let migrated = false,
-    checkAt = 0;
+    checkAt = 0, nextPhoto = 0;
   let stopped = false;
   let timer;
   let pending;
@@ -132,6 +132,7 @@ function startPartnerWorker() {
           console.info(
             "Publication checks",
             JSON.stringify({
+              health: await require("./health").health(),
               flags,
               blockers,
               approvals: await Audit.countDocuments({ type: "repair" }),
@@ -149,6 +150,10 @@ function startPartnerWorker() {
       }
       await reconcile();
       if (!stopped) worked = await tick();
+      if (!stopped && !worked && Date.now() >= nextPhoto) {
+        nextPhoto = Date.now() + 30000;
+        await require("./health").checkPhoto().catch(()=>console.warn("Gallery check deferred."));
+      }
     } catch {
       console.error("Partner worker unable to complete this tick.");
     }

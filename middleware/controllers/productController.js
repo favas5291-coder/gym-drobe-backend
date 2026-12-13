@@ -2446,6 +2446,8 @@ async function updateProduct(
       payload
     );
 
+    if (own(payload, "isActive")) product.partnerArchived = !payload.isActive;
+
     // Video and private bookmark changes do not republish
     // the product or change inventory.
     // Other edits retain supplier and fulfillment checks.
@@ -2637,6 +2639,7 @@ async function setVisibility(
     protectSave(product);
 
     product.isActive = isActive;
+    product.partnerArchived = !isActive;
 
     if (isActive) {
       await validateSupply(product);

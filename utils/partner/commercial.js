@@ -7,6 +7,7 @@ const { hundredths } = require("./pricing");
 async function applyCommercial({
   supplier,
   product,
+  publish = product.isActive,
   raw,
   fields,
   source,
@@ -88,13 +89,16 @@ async function applyCommercial({
       draft,
       live,
       approvedCandidate: live,
-      status: product.isActive ? "published" : "approved",
+      status: publish ? "published" : "approved",
       sourceUrl: product.meeshoProductLink,
       reviewedBy: source.configuredBy,
       reviewedAt: new Date(),
     });
     await listing.save({ session });
     product.marketplaceCommercial = live;
+  } else if (["approved", "published"].includes(listing.status) && (listing.status === "published") !== publish) {
+    listing.status = publish ? "published" : "approved";
+    await listing.save({session});
   }
   product.marketplaceListing = listing._id;
   product.marketplaceAccount = account._id;

@@ -25,7 +25,7 @@ async function readPublic(input, image = false, policy = {}) {
     if (!records.length || !records.every(r => publicAddress(r.address))) throw Error("Source unavailable.");
     const response = await new Promise((resolve,reject) => {
       const transport = url.protocol === "https:" ? https : http;
-      const request=transport.request(url, {method:policy.payload?(policy.method||"PUT"):"GET",signal, agent:false, family:4, headers:{Accept:types.join(","),...(policy.origin?{"User-Agent":"GymDrobePartnerImporter/1.0"}:{}),...(policy.payload?{"Content-Type":"application/json","Content-Length":Buffer.byteLength(policy.payload)}:{}),...(policy.etag?{"If-None-Match":policy.etag}:{}),...(policy.authorization ? {[policy.authHeader||"Authorization"]:policy.authorization} : {}),"Accept-Encoding":"identity"},
+      const request=transport.request(url, {method:policy.headOnly?"HEAD":policy.payload?(policy.method||"PUT"):"GET",signal, agent:false, family:4, headers:{Accept:types.join(","),...(policy.origin?{"User-Agent":"GymDrobePartnerImporter/1.0"}:{}),...(policy.payload?{"Content-Type":"application/json","Content-Length":Buffer.byteLength(policy.payload)}:{}),...(policy.etag?{"If-None-Match":policy.etag}:{}),...(policy.authorization ? {[policy.authHeader||"Authorization"]:policy.authorization} : {}),"Accept-Encoding":"identity"},
         lookup:(_host,opts,cb)=>opts.all?cb(null,[records[0]]):cb(null,records[0].address,4)}, resolve).on("error",reject);
       request.end(policy.payload);
     });
@@ -48,6 +48,7 @@ async function readPublic(input, image = false, policy = {}) {
     if(response.statusCode!==200 || !types.includes(type)){
       response.destroy();throw Object.assign(Error("Unsupported source."),{httpStatus:response.statusCode});
     }
+    if(policy.headOnly){response.destroy();return {type,url:url.href};}
     const chunks=[];let bytes=0;
     for await(const part of response){bytes+=part.length;if(bytes>maxBytes){response.destroy();throw Error("Source exceeds the download limit.");}chunks.push(part);}
     return {buffer:Buffer.concat(chunks),type,url:url.href,etag:response.headers.etag,link:response.headers.link,total:response.headers["x-wp-total"]};

@@ -33,6 +33,7 @@ async function run() {
       _id, name: "Tee " + i, slug: "tee-" + i, sku: "QA-TEE-" + i, legacyId: 7000 + i, price: 599, stock: stock[i],
       stockStatus: stock[i] ? "in-stock" : "out-of-stock", isFeatured: featured[i], isActive: i !== 5,
       category: i % 2 ? "BAG" : "C++ [gear].*", gender: i % 2 ? "Men" : "Women",
+      brand: ["Atlas", "Atlas X", "ATLAS", "Atlas + X", "atlas", "Atlas"][i],
       description: "Full detail", images: ["a.jpg", "b.jpg", "c.jpg"],
       colorImages: [{color:"Black", images:["black-a.jpg", "black-b.jpg", "black-c.jpg"]}],
       variantPrices: [{size:"M", color:"Black", customerUnitAmount:59900, mrpUnitAmount:69900, supplierAmount:30000}],
@@ -88,9 +89,18 @@ async function run() {
     const category = await read("?" + new URLSearchParams({view:"cards", category:"c++ [GEAR].*", gender:"women"}));
     assert.equal(category.total, 3);
     assert.deepEqual(category.products.map(p => p.id), [2,0,4].map(i => String(ids[i])));
+    const brand = await read("?view=cards&brand=Atlas&limit=2");
+    assert.equal(brand.total, 3);
+    assert.deepEqual(brand.products.map(p => p.id), [2,0].map(i => String(ids[i])));
+    const more = await read("?view=cards&brand=ATLAS&limit=2&after=" + brand.nextCursor);
+    assert.equal(more.total, 3);
+    assert.deepEqual(more.products.map(p => p.id), [String(ids[4])]);
+    assert.equal(more.nextCursor, null);
+    assert.equal((await read("?view=cards&brand=Atlas+%2B+X")).total, 1);
     assert.deepEqual((await read("?view=cards&category=not-present")).products, []);
     assert.equal((await read("?view=cards&category=not-present")).nextCursor, null);
-    for (const q of ["limit=0","limit=25","after=bad","category=a,b","gender=unknown","search=tee","sort=price-low"]) {
+    for (const q of ["limit=0","limit=25","after=bad","category=a,b","gender=unknown","search=tee","sort=price-low",
+        "brand=", "brand=A&brand=B", "brand=%00", "placement=home&brand=A"]) {
       assert.equal((await fetch(base + "?view=cards&" + q)).status, 400, q);
     }
     for (const key of [ids[2], "tee-2", "7002"]) {

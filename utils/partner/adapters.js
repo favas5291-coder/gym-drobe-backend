@@ -113,6 +113,7 @@ function decodeRows(buffer, type) {
         ...typedFeedFields(r),
         variants: r.variants ? JSON.parse(r.variants) : undefined,
         images: r.images ? JSON.parse(r.images) : undefined,
+        colorImages: r.colorImages ? JSON.parse(r.colorImages) : undefined,
       })),
       next: null,
     };
@@ -146,6 +147,7 @@ function decodeRows(buffer, type) {
           )
           .map((c) => c.text.trim()),
         variants: obj.variants ? JSON.parse(obj.variants) : undefined,
+        colorImages: obj.colorImages ? JSON.parse(obj.colorImages) : undefined,
       };
     });
   return {
@@ -165,6 +167,16 @@ function shopify(p, source) {
     id: p.id,
     name: p.title,
     description: p.body_html,
+    colorImages: require("./media").galleries(
+      p.variants?.map((v) => ({
+        id: v.id,
+        color: option(v, /^colou?r$/),
+        featured_image: v.featured_image,
+        image_id: v.image_id,
+      })),
+      p.images,
+      p.id,
+    ),
     brand: p.vendor,
     category: p.product_type,
     mrp: p.mrp,
@@ -300,6 +312,7 @@ async function wooDetails(p, source, reader) {
         ...metadata(v),...(v.global_unique_id?{barcode:v.global_unique_id}:{}),
         size: pick(/^size$/i),
         color: pick(/^colou?r$/i),
+        ...(v.image?.src ? { image: v.image.src } : {}),
         sourcePrice: v.price,
         regularPrice: v.regular_price ?? v.compare_at_price,
         ...(v.on_sale
@@ -318,6 +331,7 @@ async function wooDetails(p, source, reader) {
     }
     if (batch.length < 50) {
       product.variants = variants;
+      product.colorImages = require("./media").galleries(variants);
       return product;
     }
   }

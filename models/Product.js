@@ -649,6 +649,7 @@ const productSchema = new mongoose.Schema(
       index: true,
     },
 
+    partnerArchived: {type:Boolean, select:false},
     partnerListing: { type: mongoose.Schema.Types.ObjectId, ref: "PartnerListing", select: false },
     marketplaceAccount: { type: mongoose.Schema.Types.ObjectId, ref: "MarketplaceAccount", select: false, index: true },
     marketplaceListing: { type: mongoose.Schema.Types.ObjectId, ref: "MarketplaceListing", select: false },
@@ -1370,6 +1371,7 @@ function transformProduct(
   delete result.meeshoProductLink;
   delete result.marketplaceAccount;
   delete result.partnerListing;
+  delete result.partnerArchived;
   delete result.marketplaceListing;
   delete result.marketplaceCommercial;
 
@@ -1424,6 +1426,11 @@ productSchema.index({
   isActive: 1,
   stockStatus: 1,
 });
+
+productSchema.index(
+  { isActive: 1, brand: 1 },
+  { collation: { locale: "en", strength: 2 } },
+);
 
 productSchema.index({
   name: "text",

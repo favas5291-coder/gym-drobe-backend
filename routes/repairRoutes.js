@@ -1,5 +1,6 @@
 "use strict";
 const mrp = require("../utils/partner/mrp");
+const publication = require("../utils/partner/publication");
 const feed = require("../utils/partner/mrpFeed");
 const mongoose = require("mongoose");
 const { createHash } = require("node:crypto");
@@ -24,6 +25,10 @@ async function plan(req, bad, session = null) {
     dispatchConfirmed: body.dispatchConfirmed === true,
 
     autoPublish: body.autoPublish !== false,
+    releaseWhenReady:
+      body.autoPublish !== false &&
+      (body.releaseWhenReady ?? source.releaseWhenReady) === true,
+    ceilingProfit: source.ceilingProfit ?? null,
     importNew: body.importNew !== false,
     syncStock: body.syncStock !== false,
     syncPrice: body.syncPrice !== false,
@@ -37,6 +42,20 @@ async function plan(req, bad, session = null) {
       : {}),
     verifiedMrps: { ...source.verifiedMrps },
   };
+  if (body.ceilingProfit !== undefined) {
+    try {
+      settings.ceilingProfit =
+        body.ceilingProfit === "" || body.ceilingProfit == null
+          ? null
+          : require("../utils/partner/pricing").hundredths(
+              body.ceilingProfit,
+              "minimum profit",
+              1e10,
+            ) / 100;
+    } catch (e) {
+      throw bad(e.message);
+    }
+  }
   if (
     settings.statusSales &&
     (source.platform !== "shopify" || !settings.dispatchConfirmed)
@@ -49,6 +68,7 @@ async function plan(req, bad, session = null) {
     .session(session)
     .lean();
   const ready = await readySupplier(source.supplier, session);
+  const uploadMatches = new Map();
   const supplied = new Set();
   for (const line of String(body.mrps || "")
     .split(/\r?\n/)
@@ -67,6 +87,7 @@ async function plan(req, bad, session = null) {
         "Enter unique product or variant keys with a verified positive MRP in rupees.",
       );
     supplied.add(match[1]);
+    uploadMatches.set(match[1], 0);
     settings.verifiedMrps[match[1]] = Number(match[2]);
   }
   const target = { ...source, ...settings };
@@ -81,6 +102,7 @@ async function plan(req, bad, session = null) {
     verifiedVariants: 0,
     compareVariants: 0,
   };
+
   const pending = source.mrpDraft && source.mrpDraft.check !== "complete";
   const expired =
     target.mrpPolicy?.mode &&
@@ -103,7 +125,7 @@ async function plan(req, bad, session = null) {
     .session(session)
     .populate({
       path: "product",
-      select: "price isActive +partnerListing",
+      select: "price isActive +partnerListing +partnerArchived",
       options: { session },
       retainNullValues: true,
       transform: (doc, id) => doc || { _id: id, missing: true },
@@ -118,7 +140,10 @@ async function plan(req, bad, session = null) {
     const variants = (Array.isArray(raw.variants) ? raw.variants : [raw]).map(
       (v) => {
         const id = "v_" + (raw.variants ? v.id : undefined);
-        supplied.delete(id);
+        if (raw.variants && v.id != null && uploadMatches.has(id)) {
+          supplied.delete(id);
+          uploadMatches.set(id, uploadMatches.get(id) + 1);
+        }
         return {
           key: id,
           sku: plain(v.sku),
@@ -140,6 +165,9 @@ async function plan(req, bad, session = null) {
       published: row.product?.isActive === true,
       productId: row.product?._id,
       held: !!row.publicationHold,
+      publicationState: row.publicationState,
+      protected: publication.protectedListing(row, row.product),
+      verifiedAt: row.lastVerified,
       variants,
       name: plain(raw.name || row.externalId),
       url: row.canonical || raw.url,
@@ -178,6 +206,8 @@ async function plan(req, bad, session = null) {
     else if (!exempt) totals.missing++;
     const product = row.product;
     if (product) result.current = product.price;
+    if (row.mediaHealth?.broken)
+      issues.push("A brand photograph is unavailable. Refresh the gallery.");
     if (row.verificationError) result.warning = plain(row.verificationError);
 
     if (source.platform === "shopify" && !target.currency)
@@ -186,12 +216,7 @@ async function plan(req, bad, session = null) {
       issues.push("Publication protected");
     if (!row.product && !row.problem && row.lastSeen)
       issues.push("Review existing listing");
-    if (
-      row.discontinued ||
-      row.overrides?.unpublish ||
-      (row.applied?.everPublished && !product?.isActive)
-    )
-      issues.push("Publication protected");
+    if (result.protected) issues.push("Publication protected");
     if (
       (row.product && String(product?.partnerListing) !== String(row._id)) ||
       /existing editor listing/.test(row.problem || "")
@@ -265,13 +290,47 @@ async function plan(req, bad, session = null) {
       reasons[issue] = (reasons[issue] || 0) + 1;
     rows.push(result);
     // Routine background scans change __v even if commercial terms are identical.
-    hash.update(JSON.stringify([row._id, product, result, row.overrides, raw]));
+    hash.update(
+      JSON.stringify([
+        row._id,
+        product,
+        { ...result, verifiedAt: undefined },
+        row.overrides,
+        raw,
+      ]),
+    );
   }
+  if ([...uploadMatches.values()].some((n) => n > 1))
+    throw bad(
+      "A variant ID matches more than one option. Check the supplier sheet.",
+    );
+  const liveChange =
+    rows.some((r) => r.published) &&
+    Boolean(
+      (settings.priceMode &&
+        (settings.priceMode !== source.priceMode ||
+          settings.pricingBasis !== source.pricingBasis)) ||
+      (source.ceilingProfit ?? null) !== settings.ceilingProfit ||
+      (source.mrpDraft &&
+        (source.mrpDraft.mode !== "auto" ||
+          (source.mrpPolicy?.mode || "auto") !== "auto")) ||
+      rows.some(
+        (r) =>
+          r.published &&
+          (r.price !== r.current ||
+            uploadMatches.has(r.key) ||
+            r.variants.some((v) => uploadMatches.has(v.key))),
+      ),
+    );
   if (supplied.size) throw bad("Unrecognized MRP key: " + [...supplied][0]);
   return {
     source,
     settings,
     preview: {
+      liveChange,
+      catalogueAlerts: session
+        ? []
+        : await publication.catalogueAlerts(source, rows),
       mrp: totals,
       mrpCheckedAt: target.mrpCheckedAt,
       rows,
@@ -400,6 +459,10 @@ module.exports = (r, handle, bad) => {
             throw bad("Choose products from the preview.");
           const keys = new Set(picked ?? eligible.map((row) => row.key));
           const chosen = eligible.filter((row) => keys.has(row.key));
+          const remaining = req.body.remaining === true;
+          if (remaining && preview.liveChange && req.body.applyLive !== true)
+            throw bad("Review and approve changes to active listings first.");
+          const release = remaining && !picked && settings.releaseWhenReady;
           const configurationOnly =
             req.body.activateOnly === true &&
             source.mrpDraft &&
@@ -410,13 +473,14 @@ module.exports = (r, handle, bad) => {
               .filter((r) => r.published)
               .every((r) => !r.issues.length);
           if (
-            (!chosen.length && !configurationOnly) ||
+            (!chosen.length && !configurationOnly && !release) ||
             chosen.length !== keys.size
           )
             throw bad(
               "No matching eligible products. Review the remaining issues.",
             );
           if (
+            !remaining &&
             picked &&
             preview.published &&
             ((req.body.smart99 &&
@@ -427,33 +491,58 @@ module.exports = (r, handle, bad) => {
             throw bad(
               "Approve brand-wide price changes separately before selecting individual products.",
             );
-          const filter = {
-            connection: source._id,
-            _id: {
-              $in: preview.rows
-                .filter((r) => !r.published)
-                .map((r) => r.listingId),
-            },
-          };
-          await Listing.updateMany(
-            filter,
-            { $set: { publicationHold: true } },
-            { session },
-          );
-          if (chosen.length)
+          const groups = configurationOnly
+            ? {}
+            : publication.selection(preview.rows, keys, release);
+          const onlyUnpublished =
+            remaining && !preview.liveChange && !req.body.applyLive;
+          // Existing approvals are scoped to matching records. Legacy holds and explicit
+          // selections cannot be lifted by a sync or by simply saving settings.
+          for (const [group, ids] of Object.entries(groups)) {
+            if (!ids.length) continue;
             await Listing.updateMany(
+              { connection: source._id, _id: { $in: ids } },
               {
-                connection: source._id,
-                _id: { $in: chosen.map((r) => r.listingId) },
+                $set: {
+                  publicationHold: group === "excluded" || group === "held",
+                  publicationState: {
+                    approved: "approved",
+                    waiting: "blocked",
+                    held: "approval",
+                    excluded: "excluded",
+                  }[group],
+                },
               },
-              { $set: { publicationHold: false } },
               { session },
+            );
+          }
+          const existingOnly =
+            onlyUnpublished &&
+            chosen.length > 0 &&
+            source.repairEnabled &&
+            source.dispatchConfirmed === settings.dispatchConfirmed &&
+            source.currency === (settings.currency || source.currency) &&
+            !(source.lastPartial > source.lastSuccess) &&
+            !source.mrpDraft &&
+            !source.lastError &&
+            settings.mrpPolicy?.mode !== "feed" &&
+            chosen.every(
+              (r) => !r.warning && Date.now() - Number(r.verifiedAt) <= 300000,
             );
           const [job] = await Job.create(
             [
               {
                 connection: source._id,
                 mode: "publish",
+                remaining: onlyUnpublished,
+                activeOnly: !!configurationOnly,
+                existingOnly,
+                ...(existingOnly
+                  ? {
+                      scope: chosen.map((row) => row.listingId),
+                      expected: chosen.length,
+                    }
+                  : {}),
                 status: "queued",
                 active: true,
                 due: new Date(),
@@ -474,7 +563,7 @@ module.exports = (r, handle, bad) => {
               ...settings,
               previousPricing: rules(source),
               feedEtag: null,
-              nextRun: jobId ? null : new Date(),
+              nextRun: jobId ? source.nextRun : new Date(),
             },
             $unset: { mrpDraft: 1 },
             $inc: { configurationRevision: 1 },

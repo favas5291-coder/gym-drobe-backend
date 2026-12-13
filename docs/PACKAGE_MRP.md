@@ -1,0 +1,12 @@
+# MRP evidence from supplier packaging
+
+Use this optional offline fallback for batches of authorized packaging photos. The automatic importer uses explicitly labelled product information and authorized supplier sources first. Public product photography normally shows neither the packaging nor the exact SKU.
+
+1. Download the brand's variant CSV template from the importer. Keep the full template so repeated SKUs remain detectable.
+2. Collect clear JPEG or PNG package label images in a directory. Each must show the variant SKU or barcode and an MRP line with an explicit INR currency marker. Use up to 2,500 images per batch, each at most 8 MB and 20 megapixels.
+3. On a local machine with the backend dependencies and Tesseract with English data installed, run `node scripts/packageMrp.cjs template.csv labels/ review.csv`. Photos stay local. No deployment changes or paid service are needed.
+4. Review the suggested amounts against the authorized labels, SKU, variant and validity period. Copy only confirmed amounts from **Suggested INR** to **MRP**. Leave other MRP cells empty. Upload the CSV in the brand's supplier price list and review the preview before approval.
+
+The tool requires an exact, unique identifier and agreement between two text recognition modes. Different readings, duplicate SKUs, unrecognized labels and missing identifiers leave a blank suggestion. Automated suggestions never write to the catalogue. Keep the source documents with the supplier approval record.
+
+Recurring supplier feeds can supply a JSON products array or XML products containing variants. Include the product ID and stable variant ID or SKU, plus an explicit MRP for each distinct option. An invalid amount blocks the matched item. Ambiguous identities and malformed exports can require a corrected feed.

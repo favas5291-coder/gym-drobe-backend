@@ -69,11 +69,11 @@ const item = (id, stock = 3, price = 1000) => ({
       autoPublish: true,
       interval: 5,
     });
-    async function finish(job) {
+    async function finish(job, expectedFailures = 0) {
       for (let n = 0; n < 200; n++) {
         const state = await models.Job.findById(job._id);
         if (!state.active) {
-          assert.deepEqual(state.issues, []);
+          assert.equal(state.issues.length, expectedFailures, state.issues.join(", "));
           return state;
         }
         await models.Job.updateOne(
@@ -231,6 +231,85 @@ const item = (id, stock = 3, price = 1000) => ({
     console.log(
       "PASS pagination, duplicate jobs, restart, auto-publication, decimal pricing, variant checkout, stock loss, restock, new products, source outage, recovery, discontinuation and isolated brands.",
     );
+    // A product validation error must roll back its own writes only. Check
+    // overlapping identities, a later MRP and deliberate exclusions in one run.
+    rows = Array.from({ length: 31 }, (_, i) => item("batch-" + i));
+    delete rows[3].mrp;
+    delete rows[4].mrp;
+    rows[8].variants[1].stock = 1000000;
+    rows.splice(12, 0, { ...rows[9], url: rows[9].url + "?utm_source=sale" });
+    const firstBatch = await finish(await enqueue(c._id, "import"), 1);
+    assert.equal(firstBatch.discovered, 31);
+    assert.equal(firstBatch.failed, 1);
+    assert.equal(firstBatch.review, 2);
+    assert.equal(firstBatch.published, 28);
+    assert.equal(await Product.countDocuments({ name: /^Product batch-/ }), 30);
+    assert.equal(await models.Audit.countDocuments({ job: firstBatch._id, type: "imported" }), 30);
+    await models.Listing.updateOne(
+      { connection: c._id, externalId: "batch-4" },
+      { $set: { publicationHold: true, publicationState: "excluded" } },
+    );
+    rows[8] = item("batch-8");
+    rows[3].mrp = 2500;
+    rows[4].mrp = 2500;
+    const nextBatch = await finish(await enqueue(c._id));
+    assert.equal(nextBatch.failed, 0);
+    assert.equal(nextBatch.published, 2);
+    assert.equal(nextBatch.repaired, 1);
+    assert.equal(nextBatch.review, 1);
+    assert.equal(await models.Failure.countDocuments({ connection: c._id, open: true }), 0);
+    const stable = await finish(await enqueue(c._id));
+    assert.equal(stable.skipped, 30);
+    assert.equal(stable.published, 0);
+    assert.equal(stable.review, 1);
+    assert.equal(await Product.countDocuments({ name: /^Product batch-/ }), 31);
+    assert.equal(await models.Audit.countDocuments({ job: stable._id }), 0);
+    console.log("PASS batch rollback, duplicate source rows, late MRP, excluded product, recovery and unchanged replay.");
+
+    rows[2].mrp = 700;
+    await finish(await enqueue(c._id));
+    const suppressed = await Product.findOne({name:"Product batch-2"});
+    assert.equal(suppressed.isActive,false);
+    rows[2].mrp = 2500;
+    await finish(await enqueue(c._id));
+    assert.equal((await Product.findById(suppressed._id)).isActive,true);
+    console.log("PASS a new lower MRP withdraws a listing and recovery requires a compliant supplier price.");
+
+    // An approved, still-fresh subset can span pages. Its verification times
+    // must not advance, even when every selected row is fixed and published.
+    rows = Array.from({ length: 28 }, (_, i) => item("held-" + i));
+    for (const row of rows) delete row.mrp;
+    await models.Connection.updateOne({ _id: c._id }, { $set: { repairEnabled: true } });
+    assert.equal((await finish(await enqueue(c._id, "import"))).review, 28);
+    const query = { connection: c._id, externalId: /^held-/ };
+    const heldRows = () => models.Listing.find(query).sort({ _id: 1 }).lean();
+    const drafts = await heldRows();
+    const scope = drafts.slice(0, 27).map((row) => row._id);
+    const verifiedMrps = Object.fromEntries(rows.map((row) => ["p_" + row.id, 2500]));
+    await models.Connection.updateOne({ _id: c._id }, { $set: { verifiedMrps } });
+    offline = true;
+    const approved = await finish(await models.Job.create({
+      connection: c._id,
+      mode: "publish",
+      remaining: true,
+      existingOnly: true,
+      scope,
+      expected: scope.length,
+      status: "queued",
+      active: true,
+      due: new Date(),
+    }));
+    assert.equal(approved.published, scope.length);
+    assert.equal(approved.repaired, scope.length);
+    assert.equal(approved.discovered, scope.length);
+    assert.equal(await Product.countDocuments({ name: /^Product held-/, isActive: true }), scope.length);
+    assert.deepEqual((await heldRows()).map((r) => r.lastVerified), drafts.map((r) => r.lastVerified));
+    const { health,checkPhoto } = require("../../utils/partner/health");
+    const totals = await health();
+    assert.equal(totals.activeImports,await Product.countDocuments({isActive:true,partnerListing:{$exists:true}}));
+    assert.equal(totals.missingListing,0);
+    await checkPhoto(Date.now(),async()=>{ throw Error("Unsupported image host"); });
+    console.log("PASS two approved pages published without reimport or verification timestamp changes.");
   } finally {
     await mongoose.connection.dropDatabase();
     await mongoose.disconnect();
