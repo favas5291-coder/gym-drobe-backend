@@ -75,6 +75,8 @@ function restrictedPrice(raw, v) {
     [row.membersOnly, row.members_only, row.requiresCoupon, row.requires_coupon,
       row.membershipRequired, row.requiresMembership, row.conditionalPrice, row.requires_selling_plan]
       .some(flag => flag === true || flag === 1 || (typeof flag === "string" && /^(?:true|yes|1)$/i.test(flag.trim()))) ||
+    /^(?:emi|instalments?|installments?|down[ _-]?payment|member[ _-]?only|coupon[ _-]?only)$/i
+      .test(String(row.priceType ?? row.price_type ?? "").trim()) ||
     row.validForMemberTier != null ||
     Number(row.eligibleQuantity?.minValue ?? row.minimumQuantity ?? row.quantity_rule?.min) > 1 ||
     Number(row.quantity_rule?.increment) > 1

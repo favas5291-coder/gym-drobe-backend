@@ -2,7 +2,7 @@
 const { createHash } = require("node:crypto");
 const { fetchPage } = require("./crawl");
 const { amount, amounts, label, stats, exempt } = require("./mrp");
-const { hundredths } = require("./pricing");
+const { hundredths, restrictedPrice } = require("./pricing");
 const day = 86400000;
 
 // Bind evidence to the same public item, variant, SKU, option and selling
@@ -71,7 +71,7 @@ function readCache(row, source, now = Date.now()) {
 }
 
 function extract(html, row, now = Date.now()) {
-  const values = new Map();
+  const values = new Map(), matches = new Set(), conflicts = new Set();
   const variants = new Map(row.variants.map((v) => [v.sku, v]));
   let expires = now + day;
   function inspect(p) {
@@ -91,9 +91,8 @@ function extract(html, row, now = Date.now()) {
       (p.color && p.color !== v.color) ||
       (p.size && p.size !== v.size) ||
       offer.priceCurrency !== "INR" ||
-      !offer.price ||
-      hundredths(offer.price, "page price", 1e10) !==
-        hundredths(v.sourcePrice, "source price", 1e10)
+      !offer.price || restrictedPrice(p, offer) || offer.eligibleCustomerType || offer.eligibleQuantity ||
+      offer.membershipPointsEarned || offer.validForMemberTier || offer.priceSpecification?.validForMemberTier
     )
       return;
     const until = offer.priceValidUntil || offer.validThrough;
@@ -103,28 +102,53 @@ function extract(html, row, now = Date.now()) {
       (offer.validFrom && !(Date.parse(offer.validFrom) <= now))
     )
       return;
+    const id = String(v.id);
+    expires = Math.min(expires, end);
+    if (hundredths(offer.price, "page price", 1e10) !==
+        hundredths(v.sourcePrice, "source price", 1e10)) {
+      conflicts.add(id);
+      values.delete(id);
+      matches.delete(id);
+      return;
+    }
+    if (conflicts.has(id)) return;
+    matches.add(id);
     const found = [...amounts(p), ...amounts(offer)];
     const explicit = label(p.description);
     if (explicit) found.push(explicit);
     for (const value of found) {
-      const id = String(v.id),
-        price = amount(value);
+      const price = amount(value);
       if (values.has(id) && values.get(id) !== price)
         throw Error("Conflicting variant MRP declarations.");
       values.set(id, price);
       expires = Math.min(expires, end);
     }
   }
-  // Skip examples retained by the merchant in inactive page markup.
-  const active = html
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<(template|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "");
-  for (const script of active.matchAll(
-    /<script\b[^<>]*\stype\s*=\s*["']application\/ld\+json["'][^<>]*>([\s\S]*?)<\/script\s*>/gi,
-  )) {
+  // Parse HTML boundaries. Shopify scripts can contain a literal "<template"
+  // inside JavaScript which must not swallow the next active product schema.
+  const scripts = [];
+  let depth = 0, content = null;
+  const inactive = new Set(["template","noscript","textarea","title","iframe","xmp"]);
+  const parser = new (require("htmlparser2").Parser)({
+    onopentag(name, attrs) {
+      if (inactive.has(name)) depth++;
+      if (!depth && name === "script" &&
+          attrs.type?.trim().toLowerCase() === "application/ld+json") content = "";
+    },
+    ontext(text) { if (content !== null) content += text; },
+    onclosetag(name) {
+      if (inactive.has(name)) depth--;
+      if (name === "script" && content !== null) {
+        scripts.push(content);
+        content = null;
+      }
+    },
+  });
+  parser.end(html);
+  for (const script of scripts) {
     let json;
     try {
-      json = JSON.parse(script[1]);
+      json = JSON.parse(script);
     } catch {
       continue;
     }
@@ -143,10 +167,13 @@ function extract(html, row, now = Date.now()) {
     }
   }
   return {
+    version: 2,
     key: fingerprint(row),
     checkedAt: now,
     expires,
     values: [...values],
+    matches: [...matches],
+    conflicts: [...conflicts],
   };
 }
 async function check(row, source, reader) {
@@ -165,29 +192,27 @@ async function check(row, source, reader) {
 async function verifyLive(row, source, listing, reader) {
   if (!listing.source?.pageMrp?.values?.length || !usable(row, source)) return;
   row.pageMrp = await check(row, source, reader);
+  if (row.pageMrp.conflicts.length) throw Error("Official variant prices disagree.");
 }
 async function enrichPrices(source, rows, reader, cache) {
-  if (!source.mrpRequired || source.platform !== "shopify") return;
+  if ((!source.mrpRequired && !source.syncPrice) || source.platform !== "shopify") return;
   const now = Date.now(),
     pending = [];
   for (const row of rows) {
     try {
       if (
         !usable(row, source) ||
-        exempt(source, row) ||
-        stats(row, source).verified
+        (!source.syncPrice && (exempt(source, row) || stats(row, source).verified))
       )
         continue;
       const saved = cache.get(String(row.id))?.pageMrp;
       if (saved && saved.key === fingerprint(row)) {
         row.pageMrp = saved;
-        if (
-          saved.retryAfter > now ||
-          (saved.values?.length
-            ? saved.expires > now + day / 4
-            : saved.expires > now)
-        )
-          continue;
+        if (saved.retryAfter > now) continue;
+        const refreshAt = saved.conflicts?.length
+          ? saved.checkedAt + 240000
+          : saved.expires - (saved.values?.length ? day / 4 : 0);
+        if (saved.version === 2 && refreshAt > now) continue;
       }
       pending.push(row);
     } catch {
@@ -200,7 +225,7 @@ async function enrichPrices(source, rows, reader, cache) {
   const priority = (p) =>
     p.pageMrp?.values?.length ? -day : p.pageMrp?.checkedAt || 0;
   pending.sort((a, b) => priority(a) - priority(b));
-  const budget = source.interval >= 60 ? 3 : 1;
+  const budget = source.interval >= 60 ? 3 : source.syncPrice ? 2 : 1;
   for (const row of pending.slice(0, budget)) {
     if (Date.now() - now > 4500) break;
     try {

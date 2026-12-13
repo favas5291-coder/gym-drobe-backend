@@ -250,3 +250,34 @@ test("inactive markup, incomplete option identity and a source throttle fail clo
   );
   assert.equal(missing.pageMrp, undefined);
 });
+test("exact variant page prices corroborate retail independently of MRP and conflicts win", () => {
+  const p = product(), mismatch = {...p, offers:{...p.offers,price:199}};
+  for (const pair of [[p,mismatch],[mismatch,p]]) {
+    const stamp = extract(html(...pair,product(1)),row());
+    assert.deepEqual(stamp.matches,["22"]);
+    assert.deepEqual(stamp.conflicts,["21"]);
+    assert.deepEqual(stamp.values,[]);
+  }
+  const stamp = extract(html({...mismatch,offers:{...mismatch.offers,validForMemberTier:"Gold"}},p),row());
+  assert.deepEqual(stamp.matches,["21"]);
+  assert.deepEqual(stamp.conflicts,[]);
+  assert.deepEqual(stamp.values,[]);
+});
+test("Shopify JavaScript containing a template pattern cannot hide the real variant schema", () => {
+  const raw = row();
+  const page = '<script>const pattern = /<template[ >]/gi;</script>' + evidence +
+    '<template>' + html({...product(),mrp:200}) + '</template>';
+  const result = extract(page,raw);
+  assert.deepEqual(result.matches,["21","22"]);
+  assert.deepEqual(result.values,[["21",2199],["22",2399]]);
+});
+test("EMI, down payments and conditional coupons cannot become a retail quote", () => {
+  for (const priceType of ["EMI","down_payment","installment","coupon-only"]) {
+    const p = product();
+    const offer = {...p.offers, price:1, priceType};
+    assert.deepEqual(extract(html({...p,offers:offer}),row()).conflicts,[]);
+    const raw = row();
+    raw.variants[0].priceType = priceType;
+    assert.throws(()=>normalized(raw,source),/unconditional/);
+  }
+});
