@@ -70,6 +70,16 @@ function readCache(row, source, now = Date.now()) {
   return new Map(stamp.values);
 }
 
+function corroborated(row, source, now) {
+  const stamp = row.pageMrp;
+  if (!usable(row,source) || !Number.isFinite(stamp?.checkedAt) ||
+      !Number.isFinite(stamp.expires) || stamp.checkedAt > now || stamp.expires <= now ||
+      stamp.expires - stamp.checkedAt > day || stamp.key !== fingerprint(row) ||
+      !Array.isArray(stamp.matches) || stamp.conflicts?.length) return false;
+  const ids = new Set(stamp.matches);
+  return row.variants.every(v=>ids.has(String(v.id)));
+}
+
 function extract(html, row, now = Date.now()) {
   const values = new Map(), matches = new Set(), conflicts = new Set();
   const variants = new Map(row.variants.map((v) => [v.sku, v]));
@@ -211,7 +221,7 @@ async function enrichPrices(source, rows, reader, cache) {
         if (saved.retryAfter > now) continue;
         const refreshAt = saved.conflicts?.length
           ? saved.checkedAt + 240000
-          : saved.expires - (saved.values?.length ? day / 4 : 0);
+          : saved.expires - ((saved.values?.length || saved.matches?.length) ? day / 4 : 0);
         if (saved.version === 2 && refreshAt > now) continue;
       }
       pending.push(row);
@@ -225,7 +235,7 @@ async function enrichPrices(source, rows, reader, cache) {
   const priority = (p) =>
     p.pageMrp?.values?.length ? -day : p.pageMrp?.checkedAt || 0;
   pending.sort((a, b) => priority(a) - priority(b));
-  const budget = source.interval >= 60 ? 3 : source.syncPrice ? 2 : 1;
+  const budget = source.interval >= 60 ? 3 : source.syncPrice ? 5 : 1;
   for (const row of pending.slice(0, budget)) {
     if (Date.now() - now > 4500) break;
     try {
@@ -245,4 +255,4 @@ async function enrichPrices(source, rows, reader, cache) {
     }
   }
 }
-module.exports = { extract, readCache, verifyLive, enrichPrices };
+module.exports = { corroborated, extract, readCache, verifyLive, enrichPrices };

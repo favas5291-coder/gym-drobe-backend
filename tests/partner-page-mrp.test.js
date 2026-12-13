@@ -281,3 +281,39 @@ test("EMI, down payments and conditional coupons cannot become a retail quote", 
     assert.throws(()=>normalized(raw,source),/unconditional/);
   }
 });
+test("display commitment requires current exact matches and never authorizes checkout", () => {
+  const { syncPreview, customerView } = require("../utils/partner/storeVisibility");
+  const origin = "https://coitonic.com";
+  const c = {...source,origin,supplier:"s",syncPrice:true,syncStock:true,autoPublish:true,
+    releaseWhenReady:true,autoOffers:true,interval:5,
+    cataloguePermission:{origin,supplier:"s",approvedAt:new Date(),showPending:true}};
+  const raw = shopify({...hoodie,images:[{src:origin+"/hoodie.jpg"}]},c);
+  raw.pageMrp=extract(html(product(),product(1)).replaceAll(source.origin,origin),raw);
+  const productDoc={catalogueOnly:true};
+  const input={raw,source:c,product:productDoc,allowEstimate:true,display:true,job:{},row:{},
+    reason:"A verified MRP is missing.",...normalized(raw,c)};
+  function read(){
+    syncPreview(input);
+    return customerView(productDoc);
+  }
+  const card=read();
+  assert.equal(card.price,null);
+  assert.equal(card.purchasable,false);
+  assert.equal(card.stock,0);
+  assert.deepEqual(card.previewStatus.options.map(o=>o.retailPaise),[179900,189900]);
+  assert.equal(card.previewStatus.options[0].referencePaise,219900);
+  assert.doesNotMatch(JSON.stringify(card),/sourcePrice|estimate|mrp|supplier|markup/i);
+  productDoc.previewStatus.retailUntil=Date.now()-100;
+  assert.equal(customerView(productDoc).previewStatus.options[0].retailPaise,undefined);
+  for(const denied of [{reason:"Official variant prices disagree."},{row:{publicationHold:true}},
+    {source:{...c,syncPrice:false}},{source:{...c,priceMode:"percentage"}},
+    {source:{...c,releaseWhenReady:false}},{job:{existingOnly:true}}]){
+    syncPreview({...input,...denied});
+    assert.equal(customerView(productDoc).previewStatus.options[0]?.retailPaise,undefined);
+  }
+  raw.variants[1].sourcePrice="999";
+  assert.equal(read().previewStatus.options[0].retailPaise,undefined);
+  raw.variants[1].sourcePrice="1799";
+  raw.pageMrp.matches.pop();
+  assert.equal(read().previewStatus.options[0].retailPaise,undefined);
+});

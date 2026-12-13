@@ -42,7 +42,7 @@ function observation(v) {
   return v.availability === true ? "available" : "unknown";
 }
 
-function syncPreview({ product, allowEstimate, source, raw, fields, display, mrpVerified, row, job, first }) {
+function syncPreview({ product, pricingDetails, reason, allowEstimate, source, raw, fields, display, mrpVerified, row, job, first }) {
   if (!display) {
     if (product.previewStatus) product.previewStatus = undefined;
     return;
@@ -52,6 +52,7 @@ function syncPreview({ product, allowEstimate, source, raw, fields, display, mrp
     if (product.previewStatus) {
       product.previewStatus.pending = pending;
       product.previewStatus.estimateUntil = undefined;
+      product.previewStatus.retailUntil = undefined;
     }
     else product.previewStatus = { pending, options: [], expires: 0 };
     return;
@@ -80,19 +81,39 @@ function syncPreview({ product, allowEstimate, source, raw, fields, display, mrp
       option.estimatePaise = prices[i].customerUnitAmount;
     });
   }
-  product.previewStatus = { pending, expires: checked + lifetime, options, estimateUntil };
+  const retailUntil = estimates && require("./retailDisplay").commitment({
+    source, row, raw, prices, pricingDetails, mrpVerified, reason, until:estimateUntil,
+  });
+  if (retailUntil) options.forEach((option,i)=>{
+    const { customerUnitAmount, comparison } = prices[i];
+    option.retailPaise = customerUnitAmount;
+    if (comparison && comparison.reference - comparison.savings === customerUnitAmount &&
+        comparison.reference > customerUnitAmount) {
+      option.referencePaise = comparison.reference;
+      option.badge = comparison.badge;
+    }
+  });
+  product.previewStatus = { pending, expires: checked + lifetime, options, estimateUntil,
+    retailUntil:retailUntil || undefined };
 }
 
 function publicPreview(status) {
   if (!["stock", "price"].includes(status?.pending)) return;
   const fresh = Number.isFinite(status.expires) && status.expires > Date.now();
   // Private research, proposed prices and hold reasons stay in admin.
-  const options = fresh && Array.isArray(status.options) ? status.options.map(({size, color, state}) => ({
+  const retailUntil = fresh && Number.isFinite(status.retailUntil) &&
+    status.retailUntil > Date.now() ? Math.min(status.expires,status.retailUntil) : 0;
+  const options = fresh && Array.isArray(status.options) ? status.options.map(({size, color, state, retailPaise, referencePaise, badge}) => ({
+    ...(retailUntil && Number.isSafeInteger(retailPaise) && retailPaise > 0 ? {
+      retailPaise,
+      ...(Number.isSafeInteger(referencePaise) && referencePaise > retailPaise ?
+        { referencePaise, badge:badge === true } : {}),
+    } : {}),
     size: typeof size === "string" ? size : "",
     color: typeof color === "string" ? color : "",
     state: ["sold", "available", "preorder", "backorder"].includes(state) ? state : "unknown",
   })) : [];
-  return { expires: fresh ? status.expires : 0, options };
+  return { ...(retailUntil ? {retailUntil} : {}), expires: fresh ? status.expires : 0, options };
 }
 
 const displayFields = new Set((

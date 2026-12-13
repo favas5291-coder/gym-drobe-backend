@@ -46,7 +46,7 @@ async function overview(now = Date.now()) {
     ]}),
     Listing.aggregate([
       { $lookup: { from: Product.collection.name, localField:"product", foreignField:"_id", as:"items",
-        pipeline:[{$project:{ partnerListing:1, partnerArchived:1, isActive:1, catalogueOnly:1, "previewStatus.estimateUntil":1, stockStatus:1, offerUntil:1, price:1 }}] } },
+        pipeline:[{$project:{ partnerListing:1, partnerArchived:1, isActive:1, catalogueOnly:1, "previewStatus.retailUntil":1, "previewStatus.estimateUntil":1, stockStatus:1, offerUntil:1, price:1 }}] } },
       { $set: { p: { $arrayElemAt: ["$items",0] } } },
       { $set: {
         linked: { $and: [{$eq:["$p.partnerListing","$_id"]},{$ne:["$p.partnerArchived",true]}] },
@@ -59,6 +59,7 @@ async function overview(now = Date.now()) {
         sold:sum({$eq:["$state","out"]}), unknown:sum({$eq:["$state","unknown"]}),
         discontinued:sum("$discontinued"), restocked:sum({$gte:["$inventory.restockedAt",since]}),
         visible:sum({$or:["$live",{$and:["$linked","$p.catalogueOnly",{$eq:["$p.isActive",false]}]}]}),
+        displayOnly:sum({$and:["$linked","$p.catalogueOnly",{$gt:["$p.previewStatus.retailUntil",now]}]}),
         estimated:sum({$and:["$linked","$p.catalogueOnly",{$gt:["$p.previewStatus.estimateUntil",now]}]}),
         pageMatches:{$sum:{$cond:[{$gt:["$source.pageMrp.expires",now]},
           {$size:{$ifNull:["$source.pageMrp.matches",[]]}},0]}},
