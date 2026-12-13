@@ -81,6 +81,9 @@ const publicConfig = (s) => ({
   rounding: s.rounding,
   autoPublish: s.autoPublish,
   releaseWhenReady: !!s.releaseWhenReady,
+  contentApproved: Boolean(s.cataloguePermission?.approvedAt &&
+    s.cataloguePermission.origin === s.origin &&
+    String(s.cataloguePermission.supplier) === String(s.supplier)),
   ceilingProfit: s.ceilingProfit,
   importNew: s.importNew,
   syncStock: s.syncStock,
@@ -244,6 +247,9 @@ function router() {
             reservationUrl: input.reservationUrl
               ? secureUrl(input.reservationUrl, origin)
               : "",
+            ...(input.confirmContent === true ? {
+              cataloguePermission: { approvedBy:req.user._id, approvedAt:new Date(), supplier:input.supplier, origin }
+            } : {}),
             configuredBy: req.user._id,
             name: plain(input.brand || new URL(origin).hostname),
             brand: plain(input.brand, 100),

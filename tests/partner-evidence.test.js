@@ -352,3 +352,10 @@ test("partial supplier exports and conflicting identifiers cannot silently quali
   );
   assert.deepEqual(read([row]), [899, undefined]);
 });
+
+test("explicit MRP tables with INR headings preserve price meaning", () => {
+  assert.equal(label("<tr><th>MRP (INR)</th><td>2,199</td></tr>"), 2199);
+  assert.equal(label("Maximum Retail Price (₹): 999.50"), 999.5);
+  for (const text of ["MRP (USD) 100", "Sale (INR) 399", "MRP (INR) 400 for XL", "MRP (INR) 399\nMRP (INR) 499"])
+    assert.equal(label(text), null);
+});

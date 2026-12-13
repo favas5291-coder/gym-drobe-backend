@@ -129,13 +129,20 @@ module.exports = async function reconsider(supplier) {
   assert.equal(updated.outOfScope, 89);
   assert.equal(updated.published, 0);
   const before = reads;
-  const approved = await apply({
-    publish: true,
-    remaining: true,
-    releaseWhenReady: true,
-  });
-  assert.equal(approved.existingOnly, true);
-  assert.equal(reads, before);
+  const all = { publish: true, remaining: true, publishAll: true, approveWaiting: true };
+  await assert.rejects(apply(all), /Confirm permission/);
+  await assert.rejects(apply({ ...all, selected: [] }), /approved brand/);
+  const approved = await apply({ ...all, confirmContent: true });
+  assert.equal(approved.existingOnly, false);
+  assert.ok(reads > before);
+  const granted = await Connection.findById(brand._id);
+  assert.equal(granted.releaseWhenReady, true);
+  assert.equal(String(granted.cataloguePermission.approvedBy), String(supplier));
+  assert.equal(granted.cataloguePermission.origin, origin);
+  assert.equal(granted.mrpRequired, true);
+  assert.equal((await apply(all)).published, 0);
+  assert.equal((await Connection.findById(brand._id)).cataloguePermission.approvedAt.getTime(),
+    granted.cataloguePermission.approvedAt.getTime());
   assert.equal(approved.review, 89);
   assert.deepEqual(approved.catalogue, expected);
   // An active-only update and an authorized release are separate decisions.

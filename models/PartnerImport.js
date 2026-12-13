@@ -39,6 +39,13 @@ const connection = new Schema(
     mrpPolicy: mixed,
     mrpDraft: mixed,
     verifiedMrps: {type:Map,of:Number},
+    // Content rights are independent of fulfilment and price evidence.
+    cataloguePermission: {
+      approvedBy: id,
+      approvedAt: Date,
+      supplier: id,
+      origin: String,
+    },
     dispatchConfirmed: Boolean,
     defaultCategory: String,
     categoryMap: { type: Map, of: String },

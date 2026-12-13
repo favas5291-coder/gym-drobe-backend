@@ -506,6 +506,26 @@ module.exports = (r, handle, bad) => {
             throw bad("Choose products from the preview.");
           const keys = new Set(picked ?? eligible.map((row) => row.key));
           const chosen = eligible.filter((row) => keys.has(row.key));
+          const all = req.body.publishAll === true;
+          if (all) {
+            if (!remaining || picked !== undefined || req.body.activateOnly || !preview.ready)
+              throw bad("Use Publish All Products for the approved brand only.");
+            const permission = source.cataloguePermission;
+            const approved = permission?.approvedAt && permission.origin === source.origin &&
+              String(permission.supplier) === String(source.supplier);
+            if (!approved) {
+              if (req.body.confirmContent !== true)
+                throw bad("Confirm permission to list this brand and use its content.");
+              settings.cataloguePermission = {
+                approvedBy: req.user._id, approvedAt: new Date(),
+                supplier: source.supplier, origin: source.origin,
+              };
+            }
+            // Only the explicit brand-wide action may opt previously blocked rows
+            // into future checks. A supplier request grants no such permission.
+            if (req.body.approveWaiting === true && settings.autoPublish)
+              settings.releaseWhenReady = true;
+          }
           const release = remaining && !picked && settings.releaseWhenReady;
           const configurationOnly =
             req.body.activateOnly === true &&
@@ -563,11 +583,13 @@ module.exports = (r, handle, bad) => {
           // Even a first authorization with no ready rows can recheck fresh,
           // already-stored drafts without downloading the whole brand again.
           const waitingIds = new Set(groups.waiting || []);
-          const targets = chosen.length
-            ? chosen
-            : preview.rows.filter((r) => waitingIds.has(r.listingId));
+          const targets = all
+            ? [...chosen, ...preview.rows.filter((r) => waitingIds.has(r.listingId))]
+            : chosen.length ? chosen : preview.rows.filter((r) => waitingIds.has(r.listingId));
           const existingOnly =
             onlyUnpublished &&
+            // A missing price needs a fresh source check even after a recent sync.
+            !(all && preview.catalogue.missingMrp) &&
             targets.length > 0 &&
             source.repairEnabled &&
             source.dispatchConfirmed === settings.dispatchConfirmed &&
