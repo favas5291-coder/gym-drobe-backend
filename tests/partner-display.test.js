@@ -58,14 +58,14 @@ test("display-only source stock is independent from local quantities, expiry and
   syncPreview(values);
   product.previewStatus.options[0].sourcePrice = 999;
   const view = customerView(product);
-  assert.equal(view.previewStatus.pending,"price");
+  assert.equal(view.previewStatus.pending,undefined);
   assert.deepEqual(view.previewStatus.options.map(v=>v.state), ["available","sold","available","unknown"]);
   assert.equal(view.previewStatus.options[0].sourcePrice,undefined);
   assert.equal(view.purchasable,false);
   assert.equal(view.stock,0);
-  assert.equal(view.stockStatus,"verification-pending");
+  assert.equal(view.stockStatus,"unavailable");
   syncPreview({...values, job:{existingOnly:true}, mrpVerified:true});
-  assert.deepEqual(customerView(product).previewStatus,{pending:"stock",expires:0,options:[]});
+  assert.deepEqual(customerView(product).previewStatus,{expires:0,options:[]});
   syncPreview({...values,display:false});
   assert.equal(product.previewStatus,undefined);
 });
@@ -108,7 +108,7 @@ test("Shopify and WooCommerce deferred offers never grant a status-only purchase
   assert.equal(live.variants[0].availability,false);
 });
 
-test("public estimate has its own deadline, variant and ceiling and cannot authorize a sale", () => {
+test("only the private snapshot may contain a proposed amount", () => {
   const {syncPreview}=require("../utils/partner/storeVisibility");
   const product={catalogueOnly:true,price:777};
   const fields={variantPrices:[{color:"Sky",size:"M",customerUnitAmount:69900,mrpUnitAmount:null}]};
@@ -118,7 +118,8 @@ test("public estimate has its own deadline, variant and ceiling and cannot autho
   const card=customerView(product);
   assert.equal(card.price,null);
   assert.equal(card.purchasable,false);
-  assert.equal(card.previewStatus.options[0].estimatePaise,69900);
+  assert.equal(product.previewStatus.options[0].estimatePaise,69900);
+  assert.doesNotMatch(JSON.stringify(card),/estimate|69900|pending/i);
   product.previewStatus.estimateUntil=1;
   assert.equal(customerView(product).previewStatus.options[0].estimatePaise,undefined);
   fields.variantPrices[0].mrpUnitAmount=65000;

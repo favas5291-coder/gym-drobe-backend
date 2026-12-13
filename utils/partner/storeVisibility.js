@@ -25,7 +25,7 @@ function mayDisplay({row, product, source, job, supplier, state, reason, raw}) {
     supplier.fulfillment?.dispatchToCustomer && raw.fulfillmentReady === true &&
     !raw.discontinued && !raw.publicationRestricted &&
     (job.mode === "publish" || product.catalogueOnly || (source.autoPublish && source.releaseWhenReady)) &&
-    ["A verified MRP is missing.", "Connect an authoritative inventory feed.",
+    ["Official variant prices disagree.", "A verified MRP is missing.", "Connect an authoritative inventory feed.",
       "Confirm single-unit fulfilment or connect a quantity feed.", "Stock verification pending."].includes(reason));
 }
 
@@ -86,15 +86,13 @@ function syncPreview({ product, allowEstimate, source, raw, fields, display, mrp
 function publicPreview(status) {
   if (!["stock", "price"].includes(status?.pending)) return;
   const fresh = Number.isFinite(status.expires) && status.expires > Date.now();
-  const estimateUntil = fresh && Number.isFinite(status.estimateUntil) &&
-    status.estimateUntil > Date.now() ? status.estimateUntil : 0;
-  const options = fresh && Array.isArray(status.options) ? status.options.map(({size, color, state, estimatePaise}) => ({
-    ...(estimateUntil && Number.isSafeInteger(estimatePaise) && estimatePaise > 0 ? { estimatePaise } : {}),
+  // Private research, proposed prices and hold reasons stay in admin.
+  const options = fresh && Array.isArray(status.options) ? status.options.map(({size, color, state}) => ({
     size: typeof size === "string" ? size : "",
     color: typeof color === "string" ? color : "",
     state: ["sold", "available", "preorder", "backorder"].includes(state) ? state : "unknown",
   })) : [];
-  return { ...(estimateUntil ? { estimateUntil } : {}), pending: status.pending, expires: fresh ? status.expires : 0, options };
+  return { expires: fresh ? status.expires : 0, options };
 }
 
 const displayFields = new Set((
@@ -111,6 +109,6 @@ function customerView(product) {
   const card = Object.fromEntries(Object.entries(product).filter(([k]) => displayFields.has(k)));
   return { ...card, catalogueOnly: true, purchasable: false, price: null,
     previewStatus: publicPreview(product.previewStatus),
-    stock: 0, stockStatus: "verification-pending", delivery: { available: false } };
+    stock: 0, stockStatus: "unavailable", delivery: { available: false } };
 }
 module.exports = { visible, authorized, mayDisplay, customerView, syncPreview };

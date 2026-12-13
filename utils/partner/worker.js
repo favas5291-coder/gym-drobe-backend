@@ -37,6 +37,7 @@ function comparableSource(source) {
   if (!source?.pageMrp) return source;
   const { pageMrp, ...rest } = source;
   if (pageMrp.values?.length) rest.pageMrp = { values: pageMrp.values };
+  if (pageMrp.conflicts?.length) rest.pageMrp = { ...rest.pageMrp, conflicts: pageMrp.conflicts };
   return rest;
 }
 const fieldsOf = (doc, keys) =>
@@ -445,6 +446,8 @@ async function applyItem(raw, source, job, session, batch, entry) {
       reason =
         "Check the supplier account, accepted terms, authorized brand and category.";
   }
+  if (source.platform === "shopify" && raw.pageMrp?.conflicts?.length)
+    reason = "Official variant prices disagree.";
   if (raw.publicationRestricted === true) reason = "Publication restricted.";
   const decision = require("./publication").decide(row,product,source,job,reason);
   const display = require("./storeVisibility").mayDisplay({
