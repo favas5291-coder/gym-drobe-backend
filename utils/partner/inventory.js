@@ -262,3 +262,14 @@ module.exports.afterScan = function (minutes, started, now = Date.now()) {
   if (!minutes || minutes === 1440 || !started) return nextRun(minutes, now);
   return new Date(Math.min(+nextRun(1440, now), Math.max(now + 30000, +new Date(started) + minutes * 60000)));
 };
+
+// A long first scan would otherwise leave only 30 seconds for review
+// before the next private scan locks publication for another whole run.
+// A publication click triggers a fresh check independently of this timer.
+module.exports.afterCatalogue = function(source, job, now = Date.now()) {
+  const minutes=source.interval;
+  if(source.awaitingPublication && job.discoveryMethod==="sitemap" &&
+      minutes>0 && minutes<30 && now-Number(job.createdAt)>=minutes*60000)
+    return module.exports.afterScan(30,new Date(now),now);
+  return module.exports.afterScan(minutes,job.createdAt,now);
+};

@@ -1017,10 +1017,7 @@ async function processJob(job, reader, role) {
             ? null
             : latest.pendingSync
               ? new Date()
-              : require("./inventory").afterScan(
-                  latest.interval,
-                  current.createdAt,
-                ),
+              : require("./inventory").afterCatalogue(latest,current),
         },
       },
       { session },
