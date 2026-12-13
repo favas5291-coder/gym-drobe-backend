@@ -34,6 +34,18 @@ async function report(source) {
         },
         variants: { $sum: { $size: { $ifNull: ["$source.variants", []] } } },
         priced: { $sum: { $size: { $ifNull: ["$pricingDetails", []] } } },
+        pricedProducts: {
+          $sum: {
+            $cond: [
+              { $gt: [{ $size: { $ifNull: ["$pricingDetails", []] } }, 0] },
+              1,
+              0,
+            ],
+          },
+        },
+        awaitingApproval: {
+          $sum: { $cond: [{ $eq: ["$publicationState", "approval"] }, 1, 0] },
+        },
         mrpMissing: { $sum: { $cond: ["$mrpMissing", 1, 0] } },
         blocked: {
           $sum: { $cond: [{ $eq: ["$publicationState", "blocked"] }, 1, 0] },
