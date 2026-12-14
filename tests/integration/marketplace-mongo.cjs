@@ -77,7 +77,17 @@ async function run(){
   const l=await publish(bob,"Fixture last-unit concurrency shirt"),live=await S.hydratedListing(await M.Listing.findById(l.id));await S.updateStock(bob,l.id,{revision:l.revision,stockDigest:live.stockDigest,variants:[{size:"M",color:"Black",stock:1}]});
   const post=async(route,body)=>{const res=await fetch(base.replace("/marketplace","/payments")+route,{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+token(bob)},body:JSON.stringify(body)});return {status:res.status,data:await res.json()};};const bodies=[1,2].map(()=>({checkoutToken:crypto.randomUUID(),paymentMethod:"razorpay",deliveryMethod:"standard",shippingAddress:fixture.shippingAddress,items:[{id:l.productId,quantity:1,selectedSize:"M",selectedColor:"Black"}]}));const proofs=[];
   for(const body of bodies){const q=await post("/checkout/quote",body);assert.equal(q.status,200,JSON.stringify(q));body.expectedTotal=q.data.quote.pricing.finalTotal;const started=await post("/razorpay/order",body);assert.equal(started.status,200,JSON.stringify(started));proofs.push({...gateway.capture(started.data.razorpayOrderId),checkoutToken:body.checkoutToken});}
-  await Promise.all(proofs.map(proof=>post("/razorpay/verify",proof)));const rows=await Order.find({checkoutToken:{$in:bodies.map(b=>b.checkoutToken)}});assert.equal(rows.filter(o=>o.status==="confirmed"&&o.metadata.inventoryReserved).length,1);assert.equal(rows.filter(o=>o.status==="cancelled").length,1);assert.equal((await Product.findById(l.productId)).variants.Black.M,0);const lost=rows.find(o=>o.status==="cancelled");assert.ok(["pending","manual-required"].includes(lost.refund.status));const earnings=await F.earnings(bob);assert.equal(earnings.earnings.find(e=>e.orderId===String(lost._id)).supplierPayablePaise,50000);assert.equal(earnings.earnings.find(e=>e.orderId===String(lost._id)).eligibleAmount,0);
+  await Promise.all(proofs.map(proof=>post("/razorpay/verify",proof)));const rows=await Order.find({checkoutToken:{$in:bodies.map(b=>b.checkoutToken)}});assert.equal(rows.filter(o=>o.status==="confirmed"&&o.metadata.inventoryReserved).length,1);assert.equal(rows.filter(o=>o.status==="cancelled").length,1);assert.equal((await Product.findById(l.productId)).variants.Black.M,0);const lost=rows.find(o=>o.status==="cancelled");
+  assert.equal(lost.refund.status,"pending");
+  assert.equal(lost.refund.submissionState,"submitted");
+  assert.equal(gateway.refunds.size,1);
+  const refund=gateway.refunds.get(lost.refund.submissionKey);
+  assert.equal(refund.id,lost.refund.reference);
+  const retry=proofs.find(p=>p.checkoutToken===lost.checkoutToken);
+  assert.equal(refund.payment_id,retry.razorpay_payment_id);
+  await post("/razorpay/verify",retry);
+  assert.equal(gateway.refunds.size,1);
+  const earnings=await F.earnings(bob);assert.equal(earnings.earnings.find(e=>e.orderId===String(lost._id)).supplierPayablePaise,50000);assert.equal(earnings.earnings.find(e=>e.orderId===String(lost._id)).eligibleAmount,0);
  });
  let legacyProduct,legacyMixed,legacyFirst;
  const R=require("../../utils/marketplace/resolution");
@@ -147,4 +157,4 @@ async function run(){
  console.log(`Completed ${results.length} real database/HTTP marketplace checks.`);
  await mongoose.connection.db.dropDatabase();
 }
-run().catch(error=>{fs.mkdirSync("test-results",{recursive:true});fs.writeFileSync("test-results/marketplace-failure.json",JSON.stringify({results,error:error.stack},null,2));console.error(error);process.exitCode=1;}).finally(async()=>{if(server)await new Promise(resolve=>server.close(resolve));await mongoose.disconnect();});
+run().catch(error=>{fs.mkdirSync("test-results",{recursive:true});fs.writeFileSync("test-results/marketplace-failure.json",JSON.stringify({results,error:error.stack},null,2));console.error(error);process.exitCode=1;}).finally(async()=>{if(server)await new Promise(resolve=>server.close(resolve));gateway.restoreFetch();await mongoose.disconnect();});

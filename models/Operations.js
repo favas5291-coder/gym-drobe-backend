@@ -1,0 +1,76 @@
+"use strict";
+
+const mongoose = require("mongoose");
+const { Schema } = mongoose;
+
+// Append-only observations of the source order and its purchase references.
+// A revision is a snapshot, never an additional sale or settlement.
+const revision = new Schema(
+  {
+    _id: String,
+    order: { type: Schema.Types.ObjectId, required: true, immutable: true },
+    observedAt: { type: Date, required: true, immutable: true },
+    entry: { type: Schema.Types.Mixed, required: true, immutable: true },
+    refs: { type: Schema.Types.Mixed, required: true, immutable: true },
+  },
+  { versionKey: false, strict: "throw" },
+);
+revision.index({ order: 1, observedAt: -1 });
+
+const daily = new Schema(
+  {
+    _id: String,
+    recordedAt: Date,
+    counts: Schema.Types.Mixed,
+    finance: Schema.Types.Mixed,
+  },
+  { versionKey: false, strict: "throw" },
+);
+
+const lease = new Schema(
+  {
+    _id: String,
+    until: Date,
+    token: String,
+    heartbeat: Date,
+    lastWork: Date,
+    errorAt: Date,
+    watermark: Date,
+    lastDay: String,
+  },
+  { versionKey: false, strict: "throw" },
+);
+
+// Only the latest confirmed breakdown applies. Earlier receipts remain auditable.
+const charge = {
+  type: Number,
+  min: 0,
+  max: 1e10,
+  required: true,
+  validate: Number.isSafeInteger,
+};
+const receipt = new Schema(
+  {
+    order: { type: Schema.Types.ObjectId, required: true },
+    by: { type: Schema.Types.ObjectId, required: true },
+    at: { type: Date, required: true },
+    sequence: { type: Number, required: true, min: 1 },
+    reference: { type: String, required: true, unique: true },
+    source: { type: String, required: true },
+    gatewayPaise: charge,
+    taxPaise: charge,
+    returnShippingPaise: charge,
+    otherPaise: charge,
+    reimbursementPaise: charge,
+  },
+  { versionKey: false, strict: "throw" },
+);
+receipt.index({ order: 1, sequence: -1 }, { unique: true });
+receipt.index({ at: 1 });
+
+module.exports = {
+  Receipt: mongoose.model("OperationsReceipt", receipt),
+  Revision: mongoose.model("OperationsRevision", revision),
+  Daily: mongoose.model("OperationsDaily", daily),
+  Lease: mongoose.model("OperationsLease", lease),
+};

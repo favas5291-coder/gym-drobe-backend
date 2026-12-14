@@ -1,0 +1,457 @@
+"use strict";
+// Isolated replica set and a fake supplier adapter. No live URLs, money or customers.
+const m = require("mongoose");
+const assert = require("node:assert/strict");
+const express = require("express");
+const { randomUUID } = require("node:crypto");
+const jwt = require("jsonwebtoken");
+const { Line } = require("../../models/ManualFulfilment");
+const Order = require("../../models/Order");
+const Supplier = require("../../models/Supplier");
+const PaymentAttempt = require("../../models/PaymentAttempt");
+const { Connection, Listing } = require("../../models/PartnerImport");
+const {
+  Policy,
+  Attempt,
+  Control,
+  Budget,
+  Audit,
+} = require("../../models/Purchasing");
+const policy = require("../../utils/purchasing/policy");
+const vendors = require("../../utils/purchasing/adapter");
+const worker = require("../../utils/purchasing");
+const User = require("../../models/User");
+const id = () => new m.Types.ObjectId();
+const token = id();
+const op = randomUUID();
+const config = {
+  enabled: true,
+  approved: true,
+  perOrderPaise: 100000,
+  dailyPaise: 300000,
+  minContributionPaise: 500,
+  maxShippingPaise: 3000,
+  expensesPaise: 1000,
+};
+const receipts = new Map(),
+  submissions = [],
+  quotes = [];
+let live = false,
+  mode = "success",
+  beforeQuote = async () => {},
+  beforeSend = async () => {},
+  account = "A";
+vendors.liveEnabled = () => live;
+vendors.adapter = () => ({
+  key: account,
+  test: async () => true,
+  quote: async (payload) => {
+    quotes.push(payload);
+    assert.equal(payload.address, undefined);
+    await beforeQuote();
+    return {
+      ...payload,
+      available: true,
+      deliverable: true,
+      expiresAt: Date.now() + 120000,
+      quoteId: "supplier123",
+      purchasePaise: 79900,
+      shippingPaise: 2000,
+      totalPaise: 81900,
+    };
+  },
+  submit: async (payload, guard) => {
+    await beforeSend();
+    assert(await guard());
+    assert(!payload.address.email);
+    submissions.push(payload);
+    const receipt = {
+      supplierOrderNumber: "TEST-" + randomUUID(),
+      status: "accepted",
+      paymentStatus: "paid",
+      reference: payload.reference,
+      items: payload.items,
+      totalPaise: payload.totalPaise,
+      currency: "INR",
+    };
+    receipts.set(payload.reference, receipt);
+    if (mode === "timeout") throw Error("Controlled timeout");
+    return receipt;
+  },
+  lookup: async (reference) => receipts.get(reference),
+});
+async function fixture(name) {
+  const supplier = id(),
+    connection = id(),
+    listing = id(),
+    product = id();
+  await Supplier.collection.insertOne({
+    _id: supplier,
+    name,
+    status: "active",
+    verification: { status: "verified" },
+    fulfillment: { dispatchToCustomer: true },
+  });
+  await Connection.create({
+    _id: connection,
+    supplier,
+    brand: name,
+    origin: "https://fixture.example.org",
+    pricingBasis: "retail",
+    currency: "INR",
+    dispatchConfirmed: true,
+  });
+  await Listing.create({
+    _id: listing,
+    product,
+    connection,
+    externalId: "trousers",
+    canonical: "https://fixture.example.org/trousers",
+    publicationState: "published",
+    mrpMissing: false,
+    source: {
+      variants: [
+        {
+          id: "M1",
+          sourcePrice: 799,
+          size: "M",
+          color: "Blue",
+          stock: 9,
+          sku: "SKU001",
+        },
+      ],
+    },
+    lastVerified: new Date(),
+  });
+  return { supplier, connection, listing, product, name };
+}
+async function order(brands) {
+  const orderId = id(),
+    orderNumber = randomUUID();
+  const total = brands.length * 899,
+    orderProvider = "order_" + orderId;
+  const row = {
+    _id: orderId,
+    user: id(),
+    __v: 0,
+    orderNumber,
+    createdAt: new Date(),
+    status: "confirmed",
+    metadata: { demo: false, inventoryReserved: true },
+    cancellation: { status: "not-cancelled" },
+    returnRequest: { status: "not-requested" },
+    refund: { status: "not-requested", submissionState: "not-started" },
+    shippingAddress: {
+      fullName: "Test Recipient",
+      email: "example@example.test",
+      phone: "9876543210",
+      addressLine: "Sample",
+      city: "Sample",
+      state: "Sample",
+      pincode: "123456",
+    },
+    pricing: { currency: "INR", finalTotal: total, shipping: 0 },
+    payment: {
+      method: "razorpay",
+      gateway: "razorpay",
+      status: "paid",
+      amountDue: 0,
+      amountPaid: total,
+      totalAmount: total,
+      amountsReconciled: true,
+      refundedAmount: 0,
+      grossCollected: total,
+      razorpayPaymentId: "pay_" + orderId,
+      transactionId: "pay_" + orderId,
+      razorpayOrderId: orderProvider,
+      verifiedAt: new Date(),
+    },
+    items: brands.map(({ supplier, connection, listing, product, name }) => ({
+      brand: name,
+      product,
+      quantity: 1,
+      selectedSize: "M",
+      selectedColor: "Blue",
+      sku: "SKU001",
+      price: 899,
+      sourcing: {
+        supplier,
+        connection,
+        partnerListing: listing,
+        manualRetail: true,
+        variantId: "M1",
+        sourceUnitPaise: 79900,
+      },
+    })),
+  };
+  await Order.collection.insertOne(row);
+  await PaymentAttempt.collection.insertOne({
+    _id: orderId,
+    receipt: orderNumber,
+    state: "ready",
+    keyId: "rzp_live_CONTROLLED",
+    razorpayOrderId: orderProvider,
+    currency: "INR",
+    amount: total * 100,
+  });
+  const lines = await Line.create(
+    brands.map((_, index) => ({
+      order: orderId,
+      index,
+      status: "Awaiting purchase",
+      open: true,
+      pending: true,
+    })),
+  );
+  return {
+    id: orderId,
+    ref: orderNumber,
+    lines: lines.map((l) => l._id),
+    line: lines[0]._id,
+  };
+}
+async function approve(b, settings = config) {
+  await policy.test(String(b.connection), token);
+  await policy.configure(String(b.connection), settings, token);
+  await new Promise((r) => setTimeout(r, 5));
+}
+const states = async (o) =>
+  Promise.all(
+    o.lines.map(async (l) => (await Attempt.findById(l).lean())?.status),
+  );
+async function run() {
+  await m.connect(
+    "mongodb://127.0.0.1:" + Number(process.env.PARTNER_TEST_PORT || 27157) + "/purchasing_qa_" +
+      op.replaceAll("-", "") +
+      "?directConnection=true",
+    { serverSelectionTimeoutMS: 5000 },
+  );
+  let server;
+  try {
+    await Promise.all(
+      [
+        Line,
+        Order,
+        Supplier,
+        PaymentAttempt,
+        Connection,
+        Listing,
+        Attempt,
+        Budget,
+        Control,
+        Policy,
+        Audit,
+        User,
+      ].map((r) => r.init()),
+    );
+    process.env.JWT_SECRET = randomUUID() + randomUUID();
+    await User.collection.insertOne({
+      _id: token,
+      role: "admin",
+      isActive: true,
+    });
+    const claim = jwt.sign({ userId: String(token) }, process.env.JWT_SECRET, {
+      expiresIn: "10m",
+    });
+    const app = express();
+    app.use(express.json());
+    app.use("/orders", require("../../routes/purchasing"));
+    app.use("/manual", require("../../routes/manualFulfilment"));
+    server = await new Promise((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    const call = (path, method = "GET", body, admin = true) =>
+      fetch("http://127.0.0.1:" + server.address().port + path, {
+        method,
+        headers: {
+          "Content-Type": "application/json",
+          ...(admin ? { Authorization: "Bearer " + claim } : {}),
+        },
+        body: body && JSON.stringify(body),
+      });
+    const a = await fixture("Brand A"),
+      b = await fixture("Brand B");
+    assert.equal((await call("/orders", "GET", null, false)).status, 401);
+    assert.equal(
+      (await call("/orders/" + a.connection, "PUT", config)).status,
+      409,
+    );
+    assert.equal(
+      (await call("/orders/" + a.connection + "/test", "POST", {})).status,
+      200,
+    );
+    const prior = await order([a]);
+    await worker.tick();
+    assert.deepEqual(await states(prior), [undefined]);
+    live = true;
+    await Policy.updateOne(
+      { _id: a.connection },
+      { $set: { testedAt: new Date(1) } },
+    );
+    await assert.rejects(approveStale(), /Test the ordering/);
+    async function approveStale() {
+      return policy.configure(String(a.connection), config, token);
+    }
+    await approve(a);
+    await approve(b);
+    await worker.tick();
+    assert.deepEqual(await states(prior), [undefined]);
+    console.log(
+      "PASS admin authentication, disabled default, stale integration test and no retroactive purchases",
+    );
+    const first = await order([a, b]);
+    const pending = await (await call("/manual?orderId=" + first.ref)).json();
+    assert.equal(pending.items.length, 2);
+    assert.equal(pending.items[0].sourceUrl, null);
+    assert.deepEqual(pending.items[0].allowedStatuses, []);
+    assert.equal(
+      (
+        await call("/manual/" + first.line, "PATCH", {
+          version: 0,
+          status: "Purchased",
+          supplierOrderNumber: "BAD",
+          purchaseAmount: 10,
+        })
+      ).status,
+      409,
+    );
+    await Promise.all([worker.tick(), worker.tick()]);
+    assert.deepEqual(await states(first), ["purchased", "purchased"]);
+    assert.equal(submissions.length, 2);
+    assert.equal((await Line.findById(first.line)).purchasePaise, 79900);
+    assert.equal((await Line.findById(first.line)).expensesPaise, undefined);
+    assert.equal(
+      (await policy.dashboard()).brands.find(
+        (x) => x.id === String(a.connection),
+      ).spentTodayPaise,
+      81900,
+    );
+    assert(!JSON.stringify(await Attempt.find({})).includes("Test Recipient"));
+    console.log(
+      "PASS concurrent workers, multi-brand payment, one submission per line, blocked manual collision, no receipt PII",
+    );
+    const fixtureTest = await order([a]);
+    await PaymentAttempt.updateOne(
+      { _id: fixtureTest.id },
+      { $set: { keyId: "rzp_test_QA" } },
+    );
+    const withoutPayment = await order([b]);
+    await Order.updateOne(
+      { _id: withoutPayment.id },
+      {
+        $set: {
+          "payment.status": "partially-paid",
+          "payment.method": "cod-partial",
+          "payment.amountPaid": 90,
+          "payment.amountDue": 809,
+        },
+      },
+    );
+    await worker.tick();
+    assert.deepEqual(await states(fixtureTest), ["review"]);
+    assert.deepEqual(await states(withoutPayment), ["review"]);
+    assert.equal(quotes.length, 2);
+    console.log("PASS test gateway and partial COD never request a quote");
+    const interrupted = await order([a]);
+    mode = "timeout";
+    await worker.tick();
+    mode = "success";
+    assert.deepEqual(await states(interrupted), ["uncertain"]);
+    assert.equal(
+      (await Line.findById(interrupted.line)).status,
+      "Purchase reconciliation",
+    );
+    await Attempt.updateOne(
+      { _id: interrupted.line },
+      { $set: { due: new Date(0) } },
+    );
+    await policy.pause(true, token);
+    await worker.tick();
+    assert.deepEqual(await states(interrupted), ["purchased"]);
+    assert.equal(submissions.length, 3);
+    const paused = await order([a]);
+    await worker.tick();
+    await policy.pause(false, token);
+    await worker.tick();
+    assert.deepEqual(await states(paused), [undefined]);
+    console.log(
+      "PASS timeout and restart reconciled by lookup only, no paused-order backlog",
+    );
+    const limit = await order([a, a]);
+    await worker.tick();
+    assert.deepEqual(await states(limit), ["purchased", "review"]);
+    assert.equal(submissions.length, 4);
+    assert.equal(
+      (await policy.dashboard()).brands.find(
+        (x) => x.id === String(a.connection),
+      ).spentTodayPaise,
+      245700,
+    );
+    const over = await order([a]);
+    await worker.tick();
+    assert.deepEqual(await states(over), ["review"]);
+    assert.equal(submissions.length, 4);
+    console.log("PASS atomic per-brand daily and same-order limits");
+    const refund = await order([b]);
+    await Order.updateOne(
+      { _id: refund.id },
+      { $set: { "refund.status": "pending" } },
+    );
+    await worker.tick();
+    assert.deepEqual(await states(refund), ["review"]);
+    const cancel = await order([b]);
+    beforeQuote = async () =>
+      Order.updateOne({ _id: cancel.id }, { $set: { status: "cancelled" } });
+    await worker.tick();
+    beforeQuote = async () => {};
+    assert.deepEqual(await states(cancel), ["review"]);
+    const revoked = await order([b]);
+    beforeQuote = async () =>
+      policy.configure(String(b.connection), { enabled: false }, token);
+    await worker.tick();
+    beforeQuote = async () => {};
+    assert.deepEqual(await states(revoked), ["review"]);
+    assert.equal(submissions.length, 4);
+    const fallback = await order([b]);
+    const manual = await call("/manual/" + fallback.line, "PATCH", {
+      version: 0,
+      status: "Purchased",
+      purchaseAmount: 799,
+      supplierOrderNumber: "TEST-MANUAL",
+    });
+    assert.equal(manual.status, 200, await manual.text());
+    console.log(
+      "PASS refund, mid-quote cancellation and revoked authorization. Manual fallback remains available.",
+    );
+    await approve(b);
+    const suspended = await order([b]);
+    await User.updateOne({ _id: token }, { $set: { isActive: false } });
+    await worker.tick();
+    assert.deepEqual(await states(suspended), ["review"]);
+    await User.updateOne({ _id: token }, { $set: { isActive: true } });
+    const switched = await order([b]);
+    account = "B";
+    await worker.tick();
+    assert.deepEqual(await states(switched), ["review"]);
+    account = "A";
+    const mid = await order([b]);
+    beforeSend = async () => policy.pause(true, token);
+    await worker.tick();
+    assert.deepEqual(await states(mid), ["uncertain"]);
+    await Attempt.updateOne({ _id: mid.line }, { $set: { due: new Date(0) } });
+    await worker.tick();
+    assert.deepEqual(await states(mid), ["uncertain"]);
+    assert.equal(submissions.length, 4);
+    console.log(
+      "PASS removed administrator, account change, last-moment emergency stop and no retry on unknown receipt",
+    );
+  } finally {
+    if (server) server.close();
+    await m.connection.dropDatabase();
+    await m.disconnect();
+  }
+}
+run().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});

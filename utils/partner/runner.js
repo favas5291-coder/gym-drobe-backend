@@ -68,7 +68,7 @@ function startPartnerWorker() {
           const { Audit } = require("../../models/PartnerImport");
           const gates = await Connection.find()
             .select(
-              "lastError nextRun awaitingPublication interval supplier platform repairEnabled dispatchConfirmed statusSales mrpRequired currency priceMode autoPublish releaseWhenReady mrpPolicy.mode mrpDraft.mode mrpDraft.check paused",
+              "lastError nextRun awaitingPublication interval supplier origin platform repairEnabled dispatchConfirmed statusSales mrpRequired currency priceMode autoPublish releaseWhenReady mrpPolicy.mode mrpDraft.mode mrpDraft.check paused",
             )
             .lean();
           const blockers = await Listing.aggregate([
@@ -156,7 +156,9 @@ function startPartnerWorker() {
           }
           const flags = await Promise.all(
             gates.map(async (c) => ({
+              key: require("./discoveryReport").key(c._id),
               platform: c.platform,
+              orderAdapter: !!require("../purchasing/adapter").adapter(c),
               repair: !!c.repairEnabled,
               dispatch: !!c.dispatchConfirmed,
               oneUnit: !!c.statusSales,

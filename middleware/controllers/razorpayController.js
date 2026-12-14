@@ -507,7 +507,9 @@ function safeOrder(order) {
     shippingAddress: value.shippingAddress,
 
     ...(value.marketplaceResolutions?.length ? {marketplaceResolutions:value.marketplaceResolutions} : {}),
-    ...(value.supplierShipments?.length ? { supplierShipments: value.supplierShipments } : {}),
+    ...(value.supplierShipments?.length || value.directShipments?.length
+      ? { supplierShipments: [...(value.supplierShipments || []), ...(value.directShipments || [])] }
+      : {}),
     items: (value.items || []).map(
       (item) => ({
         id: String(item.product),

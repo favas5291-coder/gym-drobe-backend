@@ -1,0 +1,90 @@
+# GymDrobe supplier ordering protocol
+
+This is a server-side contract for a contracted supplier or authorized integration service. A storefront URL alone cannot configure purchasing. Use manual fulfilment until an authorized partner provides all capabilities and passes an end-to-end sandbox test. No live supplier is bundled with this adapter.
+
+## Configuration
+
+Keep `GYMDROBE_LIVE_PURCHASING` unset during development and testing. The operator can separately authorize live mode with the exact value `yes` after business approval. Each brand also requires its own positive authorization and limits in the purchasing manager. Stopping submissions will still allow read-only reconciliation of existing orders.
+
+Only an operator with backend secrets access can set `GYMDROBE_PURCHASE_ADAPTERS`. Its JSON object uses the brand's PartnerSource ID as the key. The following is the shape, with deliberately nonfunctional placeholders.
+
+```json
+{
+  "CONNECTION_ID": {
+    "supplier": "SUPPLIER_ID",
+    "origin": "https://catalogue.example",
+    "endpoint": "https://orders.example/business/v1",
+    "account": "BUSINESS_ACCOUNT_ID",
+    "token": "<supplier-issued restricted bearer token>"
+  }
+}
+```
+
+The supplier ID and catalogue origin must exactly match the private connection. The endpoint must be a public HTTPS domain with an optional path of letters, digits, underscores, dashes and slashes. Do not include credentials, query strings, fragments or ports. Account IDs and order references must be 1–128 characters using letters, digits, underscores and dashes. Use a dedicated least-privilege token bound by the supplier to the identified business account. Rotate tokens through the secret store. Changes to the account, origin, endpoint, connection ID or supplier change the adapter identity. Reconcile pending orders before changing those fields.
+
+## HTTP contract
+
+Every request uses TLS, a bearer token, `X-Partner-Account`, and the `GymDrobePurchasing/1.0` user agent. The adapter pins a verified public IPv4 address, disallows redirects and limits each call to ten seconds. Successful responses use HTTP 200 or 201 and a JSON object with media type `application/json`. Request and response bodies are capped at 64 KiB.
+
+1. **GET /capabilities?nonce=…** verifies business ordering capabilities. The authenticated supplier must return the fresh nonce from this request, the same account and origin, and every required capability shown below. This route must be read-only.
+2. **POST /quotes** verifies the exact variant, stock, postcode, and total cost. A quote has no purchasing or payment side effects. Its opaque signed quote ID must bind the exact offer, approved account, delivery terms, currency, total cost, and expiry. The supplier must verify this binding and recheck stock atomically at order submission.
+3. **POST /orders** submits the approved payload once. Its reference is repeated in the `Idempotency-Key` header. The supplier must enforce uniqueness per account, refuse conflicting requests, refuse extra charges or substitutions, and never collect payment from the recipient.
+4. **GET /orders/{reference}** retrieves the account's original receipt without creating or modifying a purchase. An ambiguous response, timeout or missing lookup must keep the transaction under reconciliation. Never resubmit an uncertain purchase based on a single missing response.
+
+Example capability response, with the nonce supplied by GymDrobe for this request.
+
+```json
+{
+  "nonce": "REQUEST_NONCE",
+  "account": "BUSINESS_ACCOUNT_ID",
+  "catalogueOrigin": "https://catalogue.example",
+  "currency": "INR",
+  "authorizedBusinessOrders": true,
+  "directShipping": true,
+  "idempotency": true,
+  "signedQuotes": true,
+  "exactVariants": true,
+  "lookupByReference": true,
+  "collectOnDelivery": false
+}
+```
+
+This handshake checks the authenticated service's stated capabilities. Commercial authorization, customer privacy disclosures, supplier-side enforcement and direct-shipping terms require independent review. Keep secrets, raw request and response bodies, and customer information out of logs.
+
+## Testing
+
+Run `node tests/purchasing-adapter.test.js` from the backend directory. Tests replace DNS and HTTPS with in-process doubles. They verify the disabled default, account binding, nonce and capability checks, idempotency headers, read-only lookup, DNS filtering, redirects, malformed receipts and size limits.
+
+## Ordering payloads
+
+Each fulfilment unit represents one exact order line. A multi-brand order can have several independent supplier purchases. The quote request includes the delivery postcode only.
+
+```json
+{
+  "reference": "gd_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "currency": "INR",
+  "payment": "business-prepaid",
+  "items": [
+    { "productId": "123", "variantId": "456", "sku": "123-B-M", "size": "M", "color": "Black", "quantity": 1 }
+  ],
+  "pincode": "560001",
+  "deliveryMethod": "standard",
+  "subscription": false,
+  "extras": false
+}
+```
+
+The quote must echo every field above. Add `available: true`, `deliverable: true`, a signed `quoteId` of 8–1024 letters, digits, underscores, dots or hyphens, and `expiresAt` in Unix milliseconds at least 16 seconds in the future. Include integer `purchasePaise` for the full ordered quantity including taxes, `shippingPaise`, and `totalPaise` equal to their sum. Any increase over the verified source item price, change in the variant, stock shortfall, unauthorized delivery terms or unexpected cost triggers review.
+
+Only the final submission adds the quote's `quoteId`, `totalPaise` and `address` object containing fullName, phone, addressLine, landmark, city, state, pincode and country (IN). Use the authorized business account for payment. No customer login, customer payment credentials or card information should be requested.
+
+Order acceptance and lookup must echo `reference`, `items`, `currency` and `totalPaise` exactly, with `status: "accepted"`, `paymentStatus: "paid"`, a unique `supplierOrderNumber` of 1–120 letters, digits, underscores or hyphens, and optional `expectedDeliveryDate` as YYYY-MM-DD. A lookup must return the original acceptance record even after dispatch. Send tracking changes separately as described in [delivery events](delivery-events.md).
+
+## Operating controls
+
+- Use a MongoDB replica set with transactions. Live ordering starts disabled. A capability test can run with live mode off. Once the operator has approved production mode, the same administrator must test and explicitly authorize each eligible connection within 15 minutes. Test results are consumed on activation. Disable before changing limits or accounts.
+- Automatic purchases apply only to new, unmodified, paid manual-retail lines after activation and after the most recent global resume. Verified Razorpay live receipts must be under 24 hours old. COD, partial payments, test receipts, kits, quantities over five, cancellations, returns, refunds and unresolved checks are excluded. Product and inventory checks must be fresh within 15 minutes. A signed, current quote and the supplier's atomic stock check are both mandatory.
+- Set the expense allowance conservatively per line for gateway charges, taxes outside the quoted price, packaging and other costs. The minimum contribution must be positive after this allowance and shipping. Confirm actual expenses in manual fulfilment before booking contribution. The spending limits are per connection, cumulative per customer order and per IST calendar day. A reservation counts against both limits even when acceptance remains uncertain.
+- To stop new purchases immediately, pause through the dashboard. Keep the service and lookup credentials online for reconciliation. Pausing cannot recall an already transmitted order. To retire the integration, disable each brand after resolving outstanding orders, then remove server configuration.
+- Checks that fail before spend reservation go to manual review. From reservation onwards, any interruption or ambiguous receipt locks the line for read-only lookup. A restarted worker retries lookup without resubmission. Contact the supplier if lookup cannot resolve the reference. Never manually reorder a locked line. The worker polls after each batch at 10-second intervals in live mode, or 60 seconds otherwise. Paid line registration has its own roughly one-minute cadence. Network and queue delays can extend both.
+- Run `node tests/purchasing.test.js` and `node scripts/qa/purchasing.cjs` in addition to the adapter tests. The latter uses a disposable database on the local QA replica set and simulated ordering responses.

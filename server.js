@@ -128,6 +128,10 @@ app.get("/api/health", (req, res) => {
 app.use("/api/reminders",reminders.router);
 app.use("/api/products", productRoutes);
 if (process.env.PARTNER_IMPORT_ENABLED === "true") {
+  app.use("/api/admin/purchasing", require("./routes/purchasing"));
+  app.use("/api/admin/operations", require("./routes/operations"));
+  app.use("/api/admin/catalogue-review", require("./routes/catalogueReview"));
+  app.use("/api/delivery-events", require("./routes/deliveryEvents"));
   app.use("/api/admin/manual-fulfilment", require("./routes/manualFulfilment"));
   app.use("/api/admin/partner-imports", require("./routes/partnerRoutes").router());
   app.use("/api/supplier-prices", require("./routes/supplierPriceRoutes").supplier());
@@ -207,7 +211,7 @@ let stopping = null;
 let shuttingDown = false;
 let marketingRetry = null;
 let stopReminderWorker;
-let stopPartnerWorker;
+let stopPartnerWorker, stopPurchasing, stopOperations;
 
 async function initializeMarketing(attempt = 1) {
   if (shuttingDown) return;
@@ -333,7 +337,9 @@ async function boot() {
   await initializeIndexes([
     ...Object.values(require("./models/ShoppingReminder")),
     Brand,
-    ...(process.env.PARTNER_IMPORT_ENABLED === "true" ? [...Object.values(require("./models/PartnerImport")), ...Object.values(require("./models/ManualFulfilment")), require("./models/SupplierPriceRequest")] : []),
+    ...(process.env.PARTNER_IMPORT_ENABLED === "true" ? [...Object.values(require("./models/PartnerImport")), ...Object.values(require("./models/ManualFulfilment")),
+      ...Object.values(require("./models/Operations")), ...Object.values(require("./models/Purchasing")),
+      require("./models/DeliveryEvent"), require("./models/SupplierPriceRequest")] : []),
     ...(process.env.PARTNER_IMPORT_ENABLED === "true" && process.env.MARKETPLACE_ENABLED !== "true"
       ? [require("./models/Order")] : []),
     SupportTicket,
@@ -407,6 +413,8 @@ async function boot() {
   // Start marketing after its indexes are ready.
   void initializeMarketing();
   if (process.env.PARTNER_IMPORT_ENABLED === "true" && process.env.PARTNER_IMPORT_EMBEDDED === "true") {
+    stopPurchasing = require("./utils/purchasing").start();
+    stopOperations = require("./utils/operations").start();
     stopPartnerWorker = require("./utils/partner/runner").startPartnerWorker();
   }
   stopReminderWorker = require("./utils/reminders/worker").startReminderWorker();
@@ -450,7 +458,7 @@ function shutdown() {
     marketingRetry = null;
   }
 
-  const workersStopped = Promise.all([stopReminderWorker?.(), stopPartnerWorker?.()]);
+  const workersStopped = Promise.all([stopReminderWorker?.(), stopPartnerWorker?.(), stopPurchasing?.(), stopOperations?.()]);
   stopMarketingWorker();
 
   stopping = (async () => {

@@ -71,7 +71,13 @@ function currentStatus(order, line) {
     return "Check dispatch";
   return line.status;
 }
+function automationLocked(line) {
+  return ["Automatic purchasing", "Purchase reconciliation"].includes(
+    line.status,
+  );
+}
 function allowed(order, line) {
+  if (automationLocked(line)) return [];
   if (
     currentStatus(order, line) !== line.status ||
     order.payment?.status !== "paid"
@@ -268,7 +274,8 @@ function checkSource(item, listing, connection, now) {
   const restriction = require("./deferredStock").restriction(variant, raw);
   const stock = variant.stock;
   if (
-    restriction || variant.availability === false ||
+    restriction ||
+    variant.availability === false ||
     variant.availability === "out_of_stock" ||
     (stock != null && Number(stock) < item.quantity)
   )
@@ -333,6 +340,15 @@ function review(order, line, listing, connection, now = Date.now()) {
       ? contribution(line.purchasePaise)
       : null;
   const alerts = pending ? source.alerts : [];
+  if (line.status === "Purchase reconciliation")
+    alerts.push("Supplier order unconfirmed. Do not purchase again.");
+  if (
+    !done.has(status) &&
+    line.expectedDeliveryDate &&
+    line.expectedDeliveryDate <
+      new Date(Number(now) + 19800000).toISOString().slice(0, 10)
+  )
+    alerts.push("Expected delivery date has passed. Check the shipment.");
   if (
     pending &&
     amount &&
@@ -388,6 +404,7 @@ function serialize(order, line, result) {
   const price = item.sourcing.sourceUnitPaise;
   return {
     ...result,
+    ...(automationLocked(line) ? { sourceUrl: null, pending: false } : {}),
     id: String(_id),
     version,
     courier,
@@ -413,17 +430,19 @@ function serialize(order, line, result) {
     unitPrice: item.price,
     sourcePrice: inr(price),
     markup: price > 0 ? inr((paise(item.price) - price) * item.quantity) : null,
-    deliveryText: [
-      a.fullName || a.name,
-      a.addressLine,
-      a.landmark,
-      a.city,
-      a.state,
-      a.pincode,
-      a.phone,
-    ]
-      .filter(Boolean)
-      .join("\n"),
+    deliveryText: automationLocked(line)
+      ? ""
+      : [
+          a.fullName || a.name,
+          a.addressLine,
+          a.landmark,
+          a.city,
+          a.state,
+          a.pincode,
+          a.phone,
+        ]
+          .filter(Boolean)
+          .join("\n"),
     paymentMethod: order.payment.method,
     paymentStatus: order.payment.status,
     paid: order.payment.amountPaid,
