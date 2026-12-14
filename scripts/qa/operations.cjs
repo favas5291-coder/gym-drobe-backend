@@ -1,0 +1,178 @@
+"use strict";
+// Use only an isolated, randomly named loopback database. No supplier or payment calls.
+const mongoose = require("mongoose");
+const express = require("express");
+const { randomBytes } = require("node:crypto");
+const jwt = require("jsonwebtoken");
+const assert = require("node:assert/strict");
+const Order = require("../../models/Order");
+const User = require("../../models/User");
+const { Line } = require("../../models/ManualFulfilment");
+const models = require("../../models/Operations");
+const { tick } = require("../../utils/operations");
+const router = require("../../routes/operations");
+const id = () => new mongoose.Types.ObjectId();
+
+async function run() {
+  process.env.JWT_SECRET = randomBytes(32).toString("hex");
+  const name = "operations_" + randomBytes(8).toString("hex");
+  const port = Number(process.env.PARTNER_TEST_PORT || 27157);
+  await mongoose.connect(
+    "mongodb://127.0.0.1:" + port + "/" + name + "?directConnection=true",
+    { serverSelectionTimeoutMS: 3000 },
+  );
+  let server;
+  try {
+    await Promise.all(Object.values(models).map((m) => m.init()));
+    const admin = id(),
+      customer = id();
+    await User.collection.insertMany([
+      { _id: admin, role: "admin", email: "admin@example.test" },
+      { _id: customer, role: "customer", email: "customer@example.test" },
+    ]);
+    const order = {
+      _id: id(),
+      orderNumber: "TEST-123",
+      status: "delivered",
+      metadata: { demo: false },
+      user: customer,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      items: [{ sourcing: { sourceUnitPaise: 169900 }, quantity: 1 }],
+      pricing: { currency: "INR", finalTotal: 1799, shipping: 0 },
+      payment: {
+        method: "razorpay",
+        status: "paid",
+        amountsReconciled: true,
+        grossCollected: 1799,
+        amountPaid: 1799,
+        refundedAmount: 0,
+        amountDue: 0,
+        transactionId: "test-private-tx",
+      },
+      shippingAddress: { name: "private-name" },
+    };
+    await Order.collection.insertMany([
+      order,
+      {
+        ...order,
+        _id: id(),
+        orderNumber: "TEST-456",
+        checkoutToken: "B",
+        metadata: { demo: true },
+      },
+    ]);
+    await Line.create({
+      order: order._id,
+      index: 0,
+      status: "Delivered",
+      supplierOrderNumber: "test-private-number",
+      purchasePaise: 169900,
+      shippingPaise: 4000,
+      purchasedAt: new Date(),
+    });
+    const app = express();
+    app.use(express.json(), router);
+    await new Promise((resolve) => {
+      server = app.listen(0, "127.0.0.1", resolve);
+    });
+    async function api(path, body = null, user = admin, expected = 200) {
+      const response = await fetch(
+        "http://127.0.0.1:" + server.address().port + path,
+        {
+          method: body ? "POST" : "GET",
+          headers: {
+            "Content-Type": "application/json",
+            ...(user
+              ? {
+                  Authorization:
+                    "Bearer " +
+                    jwt.sign({ userId: String(user) }, process.env.JWT_SECRET),
+                }
+              : {}),
+          },
+          body: body ? JSON.stringify(body) : undefined,
+        },
+      );
+      const data = await response.json();
+      assert.equal(response.status, expected, data.message);
+      assert.doesNotMatch(
+        JSON.stringify(data),
+        /test-private|private-name|1699000/,
+      );
+      return data;
+    }
+    await api("/", null, null, 401);
+    await api("/ledger", null, customer, 403);
+    await api("/?period=weekend", null, admin, 400);
+    const first = await Promise.all([tick(), tick()]);
+    assert.equal(first.filter(Boolean).length, 1);
+    const dash = await api("/?period=month");
+    assert.equal(dash.roles.length, 8);
+    assert.equal(dash.counts.orders, 1);
+    assert.equal(dash.finance.realizedContribution, null);
+    assert.equal((await api("/daily")).reports.length, 1);
+    const read = async () => (await api("/ledger?period=month")).entries[0];
+    const current = await read();
+    assert.equal(current.canConfirmExpenses, true);
+    const body = {
+      reference: "receipt-abc",
+      gatewayPaise: 3000,
+      taxPaise: 600,
+      returnShippingPaise: 0,
+      otherPaise: 0,
+      reimbursementPaise: 0,
+      evidenceVersion: current.evidenceVersion,
+    };
+    const path = "/ledger/" + current.orderId;
+    await api(path + "/expenses", body, customer, 403);
+    await api(path + "/expenses", { ...body, gatewayPaise: -100 }, admin, 400);
+    await api(
+      path + "/expenses",
+      { ...body, reimbursementPaise: 1 },
+      admin,
+      400,
+    );
+    await api(path + "/expenses", body);
+    await api(path + "/expenses", body, admin, 409);
+    const saved = await read();
+    assert.equal(saved.realizedContribution, 2400);
+    await api(
+      path + "/expenses",
+      { ...body, evidenceVersion: saved.evidenceVersion },
+      admin,
+      409,
+    );
+    for (let i = 0; i < 2; i++) {
+      await models.Lease.updateOne(
+        { _id: "finance" },
+        { $set: { until: new Date(0) } },
+      );
+      assert.ok(await tick());
+    }
+    const historical = await api(path + "/history");
+    assert.equal(historical.revisions.length, 2);
+    assert.equal(historical.revisions[0].entry.realizedContribution, 2400);
+    await Line.updateOne(
+      { order: order._id },
+      { $set: { purchasePaise: 179900 } },
+    );
+    assert.equal((await read()).realizedContribution, null);
+    assert.equal(
+      (await Order.collection.findOne({ _id: order._id })).payment.amountPaid,
+      1799,
+    );
+    console.log(
+      "PASS operations access, demo isolation, eight roles, overlapping leases, receipt evidence, revision replay, stale costs and privacy.",
+    );
+  } finally {
+    if (server) server.close();
+    if (mongoose.connection.name === name)
+      await mongoose.connection.dropDatabase();
+    await mongoose.disconnect();
+  }
+}
+run().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});

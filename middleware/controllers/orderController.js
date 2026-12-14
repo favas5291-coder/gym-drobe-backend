@@ -377,7 +377,9 @@ function safeOrder(order) {
     shippingAddress: value.shippingAddress,
 
     ...(value.marketplaceResolutions?.length ? {marketplaceResolutions:value.marketplaceResolutions} : {}),
-    ...(value.supplierShipments?.length ? { supplierShipments: value.supplierShipments } : {}),
+    ...(value.supplierShipments?.length || value.directShipments?.length
+      ? { supplierShipments: [...(value.supplierShipments || []), ...(value.directShipments || [])] }
+      : {}),
     items: (value.items || []).map((item) => ({
       id: String(item.product),
       productId: String(item.product),
@@ -1102,10 +1104,12 @@ const getOrderById = handler(
       customerFilter(req),
     );
 
-    return res.json({
-      success: true,
-      order: safeOrder(order),
-    });
+    const result = safeOrder(order);
+    if (["confirmed", "processing"].includes(order.status) &&
+        await require("../../utils/orderAssistance").hasPurchase(order)) {
+      result.cancellationReview = true;
+    }
+    return res.json({ success: true, order: result });
   },
 );
 
@@ -1416,6 +1420,17 @@ const cancelOrder = handler(
             409,
             "This order cannot be cancelled at its current fulfilment step.",
             "CANCELLATION_UNAVAILABLE",
+          );
+        }
+
+        // A submitted or ambiguous supplier order must be reconciled before
+        // restoring stock or requesting a customer refund. All checks read
+        // the same transaction snapshot as the cancellation write.
+        if (await require("../../utils/orderAssistance").hasPurchase(order, session)) {
+          throw problem(
+            409,
+            "Fulfilment has started. Contact support to check cancellation and refund options.",
+            "PURCHASE_REVIEW_REQUIRED",
           );
         }
 

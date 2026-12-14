@@ -1,3 +1,4 @@
+const { assistance, priority } = require("../../utils/orderAssistance");
 const mongoose = require("mongoose");
 
 const Ticket = require("../../models/SupportTicket");
@@ -78,6 +79,7 @@ function serialize(doc) {
   return {
     id: String(t._id),
     subject: t.subject,
+    priority: t.priority,
     category: t.category,
     email: t.email,
     orderId: t.orderId,
@@ -89,6 +91,7 @@ function serialize(doc) {
       (message) => ({
         id: String(message._id),
         by: message.by,
+        automatic: message.automatic === true,
         text: message.text,
         createdAt: message.createdAt,
       }),
@@ -173,6 +176,7 @@ exports.createTicket = handle(
       120,
     );
 
+    let order;
     if (orderId) {
       const conditions = [
         { orderNumber: orderId },
@@ -188,10 +192,17 @@ exports.createTicket = handle(
         });
       }
 
-      const order = await Order.exists({
+      order = await Order.findOne({
         user: req.user._id,
         $or: conditions,
-      });
+      })
+        .select(
+          "status items.returnsEligible items.returnRequestTypes items.returnWindowDays " +
+          "delivery.deliveredAt payment.status refund.status returnRequest.status " +
+          "returnRequest.type tracking.exception.type tracking.estimatedDelivery " +
+          "directShipments.status directShipments.expectedDelivery supplierShipments.status",
+        )
+        .lean();
 
       if (!order) {
         bad(
@@ -200,6 +211,9 @@ exports.createTicket = handle(
       }
     }
 
+    // Keep the original ticket even when a secondary lookup is unavailable.
+    const result = await assistance({ subject, category, message:text, productId }, order)
+      .catch(() => ({ priority:"review" }));
     let ticket;
 
     try {
@@ -211,12 +225,19 @@ exports.createTicket = handle(
         email,
         orderId,
         productId,
+        priority: result.priority || "routine",
         messages: [
           {
             requestId: key,
             by: "customer",
             text,
           },
+          ...(result.reply ? [{
+            requestId: require("node:crypto").randomUUID(),
+            by: "store",
+            automatic: true,
+            text: result.reply,
+          }] : []),
         ],
       });
     } catch (error) {
@@ -255,6 +276,7 @@ exports.listTickets = handle(
       ? {}
       : { user: req.user._id };
 
+    if (admin && req.query.priority === "review") filter.priority = "review";
     if (req.query.status) {
       if (
         !statuses.includes(
@@ -364,6 +386,7 @@ exports.reply = handle(
             },
           },
           $set: {
+            ...(req.user.role !== "admin" && priority(text) ? {priority:"review"} : {}),
             status:
               req.user.role === "admin"
                 ? "waiting"

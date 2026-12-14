@@ -13,13 +13,16 @@ async function run() {
   const hello = await mongoose.connection.db.admin().command({ hello: 1 });
   if (!hello.setName && hello.msg !== "isdbgrid")
     throw Error("Partner imports require MongoDB transactions.");
-  await Promise.all([...Object.values(models), ...Object.values(require('../models/ManualFulfilment')), require('../models/Order')].map((m) => m.createIndexes()));
+  await Promise.all([...Object.values(models), ...Object.values(require("../models/Operations")),
+    ...Object.values(require("../models/Purchasing")), require("../models/DeliveryEvent"), ...Object.values(require('../models/ManualFulfilment')), require('../models/Order')].map((m) => m.createIndexes()));
   const stop = startPartnerWorker();
+  const stopPurchasing = require("../utils/purchasing").start();
+  const stopOperations = require("../utils/operations").start();
   await new Promise(resolve => {
     process.once("SIGTERM", resolve);
     process.once("SIGINT", resolve);
   });
-  await stop();
+  await Promise.all([stop(),stopPurchasing(),stopOperations()]);
   await mongoose.disconnect();
 }
 run().catch(async (error) => {

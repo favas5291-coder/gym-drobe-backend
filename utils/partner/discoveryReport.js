@@ -50,6 +50,11 @@ async function report(source) {
       $group: {
         _id: null,
         records: { $sum: 1 },
+        photos: { $sum: { $cond: [{ $isArray: "$source.images" }, { $size: "$source.images" }, 0] } },
+        ...Object.fromEntries(["in", "partial", "out", "unknown"].map(state => [
+          "stock_" + state,
+          { $sum: { $cond: [{ $eq: ["$inventory.state", state] }, 1, 0] } },
+        ])),
         linked: {
           $sum: { $cond: [{ $eq: [{ $type: "$product" }, "objectId"] }, 1, 0] },
         },

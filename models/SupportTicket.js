@@ -6,6 +6,7 @@ const messageSchema = new mongoose.Schema({
     required: true,
     maxlength: 80,
   },
+  automatic: Boolean,
   by: {
     type: String,
     enum: ["customer", "store"],
@@ -35,6 +36,11 @@ const schema = new mongoose.Schema(
       type: String,
       required: true,
       maxlength: 80,
+    },
+    priority: {
+      type: String,
+      enum: ["review", "routine"],
+      default: "routine",
     },
     subject: {
       type: String,
