@@ -4,15 +4,17 @@
 // belong in subcategory, never in a second spelling of a collection key.
 const types = [
   [
-    /\b(?:gym|sports?|training|duffel|duffle|shoe) bags?\b|\b(?:backpacks?|duffels?|duffles?)\b/,
+    /\b(?:gym|sports?|training|duffel|duffle|shoe|roll ?top|hybrid) bags?\b|\b(?:backpacks?|duffels?|duffles?)\b/,
     "BAG",
     "Gym Bags",
   ],
+  [/\b(?:fanny|waist) (?:bags?|packs?)\b/, "BAG", "Waist Bags"],
   [/\bshakers?\b/, "Shaker Bottles", "Protein Shakers"],
   [/\btumblers?\b/, "Tumbler"],
-  [/\b(?:sports?|water|gym) bottles?\b/, "Water Bottles"],
+  [/\b(?:coffee|travel|insulated) mugs?\b/, "Accessories", "Mugs"],
+  [/\b(?:sports?|water|gym|gallon|glass) bottles?\b/, "Water Bottles"],
   [
-    /\b(?:wrist wraps?|lifting straps?|lifting belts?|gym gloves?|training gloves?|resistance bands?|weightlifting belts?|knee sleeves?|ankle straps?|skipping ropes?|jump ropes?|yoga mats?)\b/,
+    /\b(?:wrist wraps?|wrist straps?|lifting straps?|lifting belts?|gym gloves?|training gloves?|resistance bands?|weightlifting belts?|knee sleeves?|ankle straps?|skipping ropes?|jump ropes?|yoga mats?)\b/,
     "Accessories",
     "Training Accessories",
   ],
@@ -31,10 +33,13 @@ const types = [
   [/\b(?:hoodies?|hooded sweatshirts?)\b/, "Hoodies"],
   [/\b(?:wind ?cheaters?|windbreakers?|jackets?|zip ups?)\b/, "Jackets"],
   [/\bsweatshirts?\b/, "Sweatshirts"],
+  [/\bpullovers?\b/, "Workout Clothes", "Pullovers"],
   [/\bskorts?\b/, "Skorts"],
   [/\bshorts\b/, "Shorts"],
+  [/\b(?:running|workout|training|gym) short\b(?! sleeves?\b)/, "Shorts"],
   [/\b(?:leggings?|tights)\b/, "Leggings"],
   [/\btrack ?pants?\b/, "Joggers", "Track Pants"],
+  [/\b(?:loose|straight|slim|casual) tracks?\b(?! (?:suits?|jackets?)\b)/, "Joggers", "Track Pants"],
   [/\bsweat ?pants?\b/, "Joggers", "Sweatpants"],
   [/\bcargos?\b/, "Workout Clothes", "Cargo Pants"],
   [/\bjoggers?\b/, "Joggers"],
@@ -75,6 +80,8 @@ const types = [
     "Supplements",
   ],
   [/\bcaps?\b/, "Caps"],
+  [/\b(?:polo shirts?|signature polo|muscle fit polo)\b/, "Workout Clothes", "Polo Shirts"],
+  [/\b(?:modal|cotton)(?: [a-z]+)? (?:trunks|briefs?)\b/, "Workout Clothes", "Innerwear"],
 ];
 const broad =
   /^(?:apparel|clothing|accessories|supplements?|grooming|footwear|gym shoes|activewear|sportswear|workout clothes|products?|sports nutrition|nutrition|gear)$/;
