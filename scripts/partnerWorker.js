@@ -18,11 +18,12 @@ async function run() {
   const stop = startPartnerWorker();
   const stopPurchasing = require("../utils/purchasing").start();
   const stopOperations = require("../utils/operations").start();
+  const stopReviews = require("../utils/reviewImports").start();
   await new Promise(resolve => {
     process.once("SIGTERM", resolve);
     process.once("SIGINT", resolve);
   });
-  await Promise.all([stop(),stopPurchasing(),stopOperations()]);
+  await Promise.all([stop(),stopPurchasing(),stopOperations(),stopReviews()]);
   await mongoose.disconnect();
 }
 run().catch(async (error) => {

@@ -1,6 +1,9 @@
 name: Supplier marketplace acceptance
 on:
   pull_request:
+  # Daily isolated regression after the scheduled inventory check (UTC).
+  schedule:
+    - cron: '17 22 * * *'
   workflow_dispatch:
     inputs:
       verify_brand_source:
@@ -51,6 +54,7 @@ jobs:
         run: |
           node tests/integration/marketplace-mongo.cjs
           node tests/integration/catalogue-cards.cjs
+          node tests/integration/reviews.cjs
           node tests/integration/public-search.cjs
           node tests/integration/brand-logos-mongo.cjs
           node tests/integration/automation-report.cjs

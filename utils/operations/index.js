@@ -16,6 +16,8 @@ const { Attempt } = require("../../models/Purchasing");
 const { Entitlement } = require("../../models/Marketplace");
 const { activity } = require("../partner/automationReport");
 const { Audit, Listing, Job } = require("../../models/PartnerImport");
+const supervisor = require("./supervisor");
+const traffic = require("./traffic");
 
 const projection = {
   orderNumber: 1,
@@ -179,7 +181,7 @@ async function closeDay(start, renew) {
   const until = new Date(+start + day);
   const result = await report(start, until, renew);
   const range = { $gte: start, $lt: until };
-  const [imported, events, jobs] = await Promise.all([
+  const [imported, events, jobs, technical, responses] = await Promise.all([
     Listing.countDocuments({ createdAt: range }),
     activity(
       Audit.find({
@@ -198,8 +200,10 @@ async function closeDay(start, renew) {
       { $match: { updatedAt: range, active: false } },
       { $group: { _id: null, repaired: { $sum: "$repaired" } } },
     ]),
+    supervisor.summary(range).catch(() => null),
+    traffic.summary(range).catch(() => null),
   ]);
-  Object.assign(result.counts, events, {
+  Object.assign(result.counts, events, technical, responses, {
     imported,
     repaired: jobs[0]?.repaired || 0,
   });
@@ -303,6 +307,7 @@ async function tick() {
 
 function start() {
   const stopAlerts = require("./alerts").start();
+  const stopSupervisor = supervisor.start();
   let stopped = false,
     timer,
     work;
@@ -323,7 +328,7 @@ function start() {
   return async () => {
     stopped = true;
     clearTimeout(timer);
-    await Promise.all([stopAlerts(), work]);
+    await Promise.all([stopAlerts(), stopSupervisor(), work]);
   };
 }
 const invalid = (status, message) =>

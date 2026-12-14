@@ -3,8 +3,11 @@ const Review = require("../models/Review");
 function publicReview(row) {
   return {
     id: String(row._id),
-    userId: String(row.user),
-    name: row.name,
+    name: /^[\p{L}\p{M}'-]{1,32}$/u.test(String(row.name || "").split(/\s+/)[0])
+      ? row.name.split(/\s+/)[0] : "Customer",
+    size: row.size, color: row.color,
+    fit: row.fit, comfort: row.comfort, quality: row.quality, value: row.value,
+    helpful: row.helpful?.length || 0, hasPhoto: row.hasPhoto === true,
     rating: row.rating,
     comment: row.comment,
     verified: row.verified === true,
@@ -18,6 +21,7 @@ async function attachReviews(products) {
   if (!products.length) return [];
 
   const rows = await Review.find({
+    hidden: { $ne: true },
     product: {
       $in: products.map((product) => product._id),
     },

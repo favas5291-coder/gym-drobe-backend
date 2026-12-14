@@ -41,6 +41,35 @@ const lease = new Schema(
   { versionKey: false, strict: "throw" },
 );
 
+// One small, anonymous observation per successful pass. Daily summaries
+// survive expiry of the raw observations.
+const observation = new Schema(
+  {
+    checkedAt: { type: Date, required: true, expires: 35 * 86400 },
+    elapsedMs: { type: Number, required: true },
+    issues: [{
+      _id: false,
+      code: String,
+      count: Number,
+      since: Date,
+    }],
+    cleared: [String],
+    requeued: Number,
+  },
+  { versionKey: false, strict: "throw" },
+);
+
+const traffic = new Schema(
+  {
+    at: { type: Date, required: true, expires: 35 * 86400 },
+    requests: Number,
+    elapsedMs: Number,
+    slow: Number,
+    serverErrors: Number,
+  },
+  { versionKey: false, strict: "throw" },
+);
+
 // Only the latest confirmed breakdown applies. Earlier receipts remain auditable.
 const charge = {
   type: Number,
@@ -82,6 +111,8 @@ const alert = new Schema(
 );
 
 module.exports = {
+  Traffic: mongoose.model("OperationsTraffic", traffic),
+  Observation: mongoose.model("OperationsObservation", observation),
   Alert: mongoose.model("OperationsAlert", alert),
   Receipt: mongoose.model("OperationsReceipt", receipt),
   Revision: mongoose.model("OperationsRevision", revision),

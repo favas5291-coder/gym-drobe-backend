@@ -5,7 +5,7 @@ const Review = require("../models/Review");
 function reviewSummaryLookup() {
   return { $lookup: {
     from: Review.collection.name, localField: "_id", foreignField: "product",
-    pipeline: [{ $group: { _id: null, average: { $avg: "$rating" }, count: { $sum: 1 } } }],
+    pipeline: [{ $match: { hidden: { $ne: true } } }, { $group: { _id: null, average: { $avg: "$rating" }, count: { $sum: 1 } } }],
     as: "summary",
   } };
 }

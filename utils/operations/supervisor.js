@@ -1,0 +1,226 @@
+"use strict";
+
+const { randomUUID } = require("node:crypto");
+const { performance } = require("node:perf_hooks");
+const mongoose = require("mongoose");
+const { Audit, Job, Connection, Listing } = require("../../models/PartnerImport");
+const { Lease, Observation } = require("../../models/Operations");
+const { collect } = require("./alerts");
+const traffic = require("./traffic");
+const { settings, Snapshot } = require("../reviewImports");
+
+const minute = 60000;
+const id = "supervisor";
+const interval = 3 * minute;
+const timeout = 4000;
+
+// Order is intentional. A potentially duplicated order takes precedence
+// over a stalled import. Persist only counts and stable categories.
+const responsibilities = {
+  uncertain: ["Purchasing", "Unconfirmed purchases. Check supplier records before reordering.", "purchasing"],
+  urgent: ["Fulfilment", "Urgent order lines. Review stock, cost and delivery changes.", "purchasing"],
+  support: ["Customer support", "Escalated tickets awaiting a response.", "support"],
+  review: ["Purchasing", "Purchases awaiting a decision.", "purchasing"],
+  workers: ["Technical maintenance", "Missing or failed worker signals. Check automation health.", "health"],
+  stalled: ["Recovery", "Overdue catalogue jobs. Check the last successful sync.", "inventory"],
+  api: ["Store performance", "Elevated slow responses or server errors in the catalogue API.", "history"],
+  reviews: ["Reviews", "Review exports could not refresh. Check feed permissions.", "research"],
+  integrations: ["Brand research", "Connections reporting errors. Check the source settings.", "research"],
+  blocked: ["Listing", "Blocked listings. Review the shared catalogue requirements.", "listing"],
+  slow: ["Technical maintenance", "Slow supervisor check. Review database and runner load.", "health"],
+};
+
+function evaluate(groups, previous, now) {
+  const before = new Map((previous?.issues || []).map((item) => [item.code, item]));
+  const issues = [];
+  for (const code of Object.keys(responsibilities)) {
+    const count = groups[code]?.length;
+    if (!count) continue;
+    issues.push({ code, count: Math.min(count, 101), since: before.get(code)?.since || now });
+    before.delete(code);
+  }
+  return { issues, cleared: Array.from(before.keys()) };
+}
+
+function last15(now) {
+  const end = Math.floor(+now / minute) * minute;
+  return { $gte: new Date(end - 15 * minute), $lt: new Date(end) };
+}
+
+async function inspect(now) {
+  const old = new Date(+now - 5 * minute);
+  const keys = settings().filter((rule) => rule.rights !== "link").map((rule) => rule.key);
+  const [groups, stalled, blocked, recent, reviews] = await Promise.all([
+    collect(now),
+    Job.find({
+      active: true,
+      $or: [
+        { status: "running", leaseUntil: { $lt: old } },
+        { status: "running", leaseUntil: null, updatedAt: { $lt: old } },
+        { status: { $in: ["queued", "partial"] }, due: { $lt: old } },
+        { status: { $in: ["queued", "partial"] }, due: null, updatedAt: { $lt: old } },
+      ],
+    }).select("_id").limit(101).maxTimeMS(timeout).lean(),
+    Listing.find({
+      publicationState: "blocked",
+      discontinued: { $ne: true },
+      "overrides.unpublish": { $ne: true },
+    }).select("_id").limit(101).maxTimeMS(timeout).lean(),
+    traffic.summary(last15(now)),
+    keys.length ? Snapshot.find({ _id: { $in: keys }, lastFailure: { $type: "date" } })
+      .select("_id").limit(101).maxTimeMS(timeout).lean() : [],
+  ]);
+  return { ...groups, stalled, blocked, reviews, api: traffic.degradation(recent) ? [true] : [] };
+}
+
+// The normal worker owns expired leases and transient retries. A missing
+// due date or lease expiry falls outside its eligibility query. Repair only
+// these orphaned schedules, retaining the cursor and existing job identity.
+async function restoreSchedules(now, session) {
+  const old = new Date(+now - 5 * minute);
+  const orphan = {
+    mode: "sync", active: true, attempts: 0, updatedAt: { $lt: old },
+    leaseUntil: null, scanError: { $in: [null, ""] },
+    $or: [
+      { status: "queued", lease: null, due: null },
+      { status: "running", due: { $lte: old } },
+    ],
+  };
+  // Join before limiting so paused sources cannot starve eligible jobs.
+  const jobs = await Job.aggregate([
+    { $match: orphan },
+    { $project: { connection: 1 } },
+    { $lookup: {
+      from: Connection.collection.name, localField: "connection", foreignField: "_id",
+      pipeline: [
+        { $match: {
+          paused: { $ne: true }, interval: { $gt: 0 }, repairEnabled: true,
+          lastSuccess: { $type: "date" }, failures: 0, lastError: { $in: [null, ""] },
+        } },
+        { $project: { _id: 1 } },
+      ], as: "source",
+    } },
+    { $match: { "source.0": { $exists: true } } },
+    { $limit: 5 },
+    { $project: { connection: 1 } },
+  ]).session(session).option({ maxTimeMS: timeout });
+  let count = 0;
+  for (const job of jobs) {
+    const type = "schedule-restored";
+    if (await Audit.exists({ type, job: job._id }).session(session).maxTimeMS(timeout)) continue;
+    const saved = await Job.updateOne({ ...orphan, _id: job._id }, {
+      $set: { status: "queued", due: now, lease: null },
+      $inc: { __v: 1 },
+    }, { session, maxTimeMS: timeout });
+    if (saved.modifiedCount !== 1) continue;
+    await Audit.create([{
+      type, connection: job.connection, job: job._id,
+      message: "Supervisor restored the missing sync schedule. Worker completion is pending.",
+    }], { session });
+    count++;
+  }
+  return count;
+}
+
+async function tick(now = new Date()) {
+  const token = randomUUID();
+  const start = performance.now();
+  try {
+    await Lease.findOneAndUpdate(
+      { _id: id, until: { $lte: now } },
+      { $set: { token, heartbeat: now, until: new Date(+now + 2 * minute) } },
+      { upsert: true, maxTimeMS: timeout },
+    );
+  } catch (err) {
+    if (err.code === 11000) return false;
+    throw err;
+  }
+  try {
+    const [groups, previous] = await Promise.all([
+      inspect(now),
+      Observation.findOne().sort({ checkedAt: -1 }).maxTimeMS(timeout).lean(),
+    ]);
+    await mongoose.connection.transaction(async (session) => {
+      const requeued = groups.stalled.length && process.env.GYMDROBE_SUPERVISOR_REPAIR !== "false"
+        ? await restoreSchedules(now, session) : 0;
+      const elapsedMs = Math.round(performance.now() - start);
+      const result = evaluate({ ...groups, slow: elapsedMs > 5000 ? [true] : [] }, previous, now);
+      const saved = await Lease.updateOne(
+        { _id: id, token, until: { $gt: new Date() } },
+        { $set: { lastWork: now, until: new Date(+now + interval) } },
+        { session, maxTimeMS: timeout },
+      );
+      if (saved.matchedCount !== 1) throw Error("Supervisor lease expired");
+      await Observation.create([{ checkedAt: now, elapsedMs, requeued, ...result }], { session });
+    }, { maxCommitTimeMS: timeout });
+    return true;
+  } catch (error) {
+    await Lease.updateOne(
+      { _id: id, token },
+      { $set: { errorAt: new Date(), until: new Date(Date.now() + minute) } },
+      { maxTimeMS: timeout },
+    );
+    throw error;
+  }
+}
+
+async function summary(range) {
+  const [row] = await Observation.aggregate([
+    { $match: { checkedAt: range } },
+    { $group: {
+      _id: null,
+      checks: { $sum: 1 },
+      flaggedChecks: { $sum: { $cond: [{ $gt: [{ $size: "$issues" }, 0] }, 1, 0] } },
+      clearedGroups: { $sum: { $size: "$cleared" } },
+      schedulesRestored: { $sum: "$requeued" },
+    } },
+    { $project: { _id: 0 } },
+  ]).option({ maxTimeMS: timeout });
+  return row || { checks: 0 };
+}
+
+async function history(now, limit) {
+  const [rows, responses, state] = await Promise.all([
+    Observation.find().sort({ checkedAt: -1 }).limit(limit).maxTimeMS(timeout).lean(),
+    traffic.summary(last15(now)),
+    Lease.findById(id).select("errorAt").maxTimeMS(timeout).lean(),
+  ]);
+  const latest = rows[0];
+  const failed = state?.errorAt && (!latest || state.errorAt > latest.checkedAt);
+  return {
+    responses,
+    stale: !latest || now - latest.checkedAt > 2 * interval,
+    errorAt: failed ? state.errorAt : null,
+    recent: rows.map(({ checkedAt, elapsedMs, issues, cleared, requeued }) => ({
+      checkedAt, elapsedMs, requeued,
+      cleared: cleared.map((code) => responsibilities[code]?.[0] || code),
+      issues: issues.map(({ code, count, since }) => {
+        const [owner, message, tool] = responsibilities[code] || ["Operations", "Check past reports.", "health"];
+        return { code, count: Math.min(count, 100), more: count > 100, since, owner, message, tool };
+      }),
+    })),
+  };
+}
+
+function start() {
+  let stopped = false, work, delay = minute;
+  function poll() {
+    work = tick()
+      .then(() => { delay = minute; })
+      .catch(() => {
+        delay = Math.min(15 * minute, 2 * delay);
+        console.warn("Operations supervision deferred.");
+      })
+      .finally(() => {
+        if (!stopped) timer = setTimeout(poll, delay).unref();
+      });
+  }
+  let timer = setTimeout(poll, 10000).unref();
+  return async () => {
+    stopped = true;
+    clearTimeout(timer);
+    await work;
+  };
+}
+
+module.exports = { start, tick, summary, history, evaluate };

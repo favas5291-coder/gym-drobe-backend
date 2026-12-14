@@ -16,7 +16,7 @@ const {
 } = require("../middleware/controllers/productController");
 
 const {
-  getReviews,
+  getReviews, reviewAction, moderate,
   saveReview,
   deleteReview,
 } = require("../middleware/controllers/reviewController");
@@ -119,7 +119,12 @@ router.put(
 );
 
 // Public review reading; authenticated review changes.
-router.get("/:id/reviews", getReviews);
+router.get("/admin/reviews/reported", protect, adminOnly, moderate);
+router.put("/admin/reviews/:reviewId", protect, adminOnly, moderate);
+router.get("/:id/reviews", (req, res, next) => req.query.mine === "1" ?
+  protect(req, res, next) : next(), getReviews);
+router.get("/:id/reviews/:reviewId/photo", reviewAction);
+router.post("/:id/reviews/:reviewId", protect, reviewAction);
 
 router.put(
   "/:id/reviews",
