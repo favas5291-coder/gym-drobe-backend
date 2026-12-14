@@ -107,22 +107,20 @@ function availabilityOnly(raw, previous = {}, now = new Date()) {
   if (!offers.length || offers.length > 2500) return;
   const options = offers.map((v) => {
     const restriction = require("./deferredStock").restriction(v || {});
+    const sold = v?.availability === false || v?.availability === "out_of_stock" ||
+      v?.stock === 0 || v?.stock === "0";
+    const deliverable = v?.deliveryAvailable !== false && raw.deliveryAvailable !== false &&
+      !v?.discontinued && !v?.publicationRestricted && !raw.discontinued && !raw.publicationRestricted;
     return {
       ...(restriction ? { restriction } : {}),
       id: String(v?.id ?? v?.sku ?? JSON.stringify([v?.size, v?.color])).slice(
         0,
         250,
       ),
-      available: !restriction && v?.availability === true,
+      available: deliverable && !restriction && !sold && v?.availability === true,
       size: String(v?.size || "").slice(0, 50),
       color: String(v?.color || "").slice(0, 80),
-      count: restriction ? null :
-        v?.availability === false ||
-        v?.availability === "out_of_stock" ||
-        v?.stock === 0 ||
-        v?.stock === "0"
-          ? 0
-          : null,
+      count: !restriction && sold ? 0 : null,
     };
   });
   const sold = options.filter((o) => o.count === 0).length;
@@ -151,6 +149,7 @@ function availabilityOnly(raw, previous = {}, now = new Date()) {
     changes,
     restock,
     quantityUnknown: true,
+    changedAt: state !== previous.state ? now : previous.changedAt,
     previous: state !== previous.state ? previous.state : previous.previous,
     soldAt: state === "out" && previous.state !== "out" ? now : previous.soldAt,
     restockedAt: restock ? now : previous.restockedAt,

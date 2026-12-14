@@ -1,0 +1,270 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { shopify } = require("../utils/partner/adapters");
+const { normalized } = require("../utils/partner/product");
+const { verifyPartnerItems } = require("../utils/partner/checkout");
+const { confirm } = require("../utils/partner/reservations");
+const {
+  Listing,
+  Connection,
+  Failure,
+  Reservation,
+} = require("../models/PartnerImport");
+const Supplier = require("../models/Supplier");
+
+const recheck = { status: 409, code: "SUPPLIER_RECHECK_REQUIRED" };
+function fixture(t, feed = false) {
+  const source = {
+    origin: "https://catalogue.example",
+    platform: feed ? "feed" : "shopify",
+    supplier: "approved",
+    statusSales: true,
+    repairEnabled: true,
+    dispatchConfirmed: true,
+    currency: "INR",
+    priceMode: "smart99",
+    mrpRequired: true,
+    // Synthetic manufacturer declaration, not a real supplier MRP.
+    verifiedMrps: { p_123: 999 },
+  };
+  const physical = {
+    id: 123,
+    title: "Flagship Straight Fit Trackpants",
+    product_type: "Joggers",
+    handle: "flagship",
+    vendor: "Test supplier",
+    options: [{ name: "Colour" }, { name: "Size" }],
+    images: [{ src: "/black.png" }],
+    variants: ["S", "M", "L", "XL"].map((size, i) => ({
+      id: 41 + i,
+      product_id: 123,
+      option1: "Black",
+      option2: size,
+      sku: "B-" + size,
+      price: "799.00",
+      price_currency: "INR",
+    })),
+  };
+  const ajax = {
+    id: 123,
+    handle: "flagship",
+    variants: physical.variants.map((v, i) => ({
+      ...v,
+      available: i >= 2,
+      price: 79900,
+    })),
+  };
+  const saved = shopify(physical, source);
+  saved.variants.forEach((v, i) => {
+    v.availability = ajax.variants[i].available;
+    if (feed) v.stock = v.availability ? 3 : 0;
+  });
+  const fresh = structuredClone(saved);
+  const listing = {
+    connection: "connection",
+    source: saved,
+    externalId: "123",
+    publicationState: "published",
+    product: "p",
+  };
+  const product = {
+    _id: "p",
+    partnerListing: "listing",
+    supplier: source.supplier,
+    isActive: true,
+    ...normalized(saved, source).fields,
+  };
+  const query = (value) => ({
+    select() {
+      return this;
+    },
+    session() {
+      return this;
+    },
+    lean: async () => value,
+  });
+  t.mock.method(Listing, "findById", () => query(listing));
+  t.mock.method(Connection, "findById", () => query(source));
+  t.mock.method(Failure, "exists", async () => false);
+  t.mock.method(Supplier, "findById", () =>
+    query({
+      status: "active",
+      verification: { status: "verified" },
+      fulfillment: { dispatchToCustomer: true },
+    }),
+  );
+  const read = async (_, url) => ({
+    buffer: Buffer.from(
+      JSON.stringify(
+        feed ? fresh : url.endsWith(".json") ? { product: physical } : ajax,
+      ),
+    ),
+  });
+  const line = (selectedSize, quantity = 1) => ({
+    product: "p",
+    price: 899,
+    quantity,
+    selectedSize,
+    selectedColor: "Black",
+  });
+  const check = (...items) => verifyPartnerItems(items, [product], read);
+  return { source, product, listing, ajax, physical, fresh, check, line };
+}
+
+test("Black L and XL pass with verified MRP, S and M fail, a status-only allowance cannot be ordered twice", async (t) => {
+  const { check, line, source, ajax } = fixture(t);
+  const xl = line("XL"),
+    l = line("L");
+  ajax.variants.reverse();
+  const result = await check(xl, l);
+  assert.equal(result.get(l).variantId, "43");
+  assert.equal(result.get(xl).variantId, "44");
+  assert.equal(result.get(xl).sourceUnitPaise, 79900);
+  for (const size of ["S", "M"])
+    await assert.rejects(check(line(size)), /out of stock/);
+  await assert.rejects(check(l, l), recheck);
+  for (const quantity of [0, -1, 0.5, 2]) {
+    await assert.rejects(check(line("L", quantity)), recheck);
+  }
+  source.statusSales = false;
+  await assert.rejects(check(l), recheck);
+  source.statusSales = true;
+  delete source.verifiedMrps;
+  await assert.rejects(check(l), recheck);
+  source.verifiedMrps = { p_123: 799 };
+  await assert.rejects(check(l), recheck);
+  source.verifiedMrps = { p_123: 999 };
+  await check(l);
+});
+
+test("Shopify cannot replace current variant terms or overrule a sold-out signal at payment", async (t) => {
+  const { check, line, ajax, physical } = fixture(t);
+  const l = line("L");
+  const original = ajax.variants[2];
+  for (const change of [
+    { sku: "replacement" },
+    { option2: "XL" },
+    { product_id: 1234 },
+    { price: 89900 },
+    { available: false },
+  ]) {
+    ajax.variants[2] = { ...original, ...change };
+    await assert.rejects(check(l), recheck);
+  }
+  ajax.variants[2] = original;
+  physical.variants[2].available = false;
+  await assert.rejects(check(l), /out of stock/);
+  await check(line("XL"));
+  physical.variants[2].available = true;
+  await check(l);
+});
+
+test("a quantity feed must retain the approved variant ID and SKU for the selected size", async (t) => {
+  const { check, line, fresh } = fixture(t, true);
+  const l = line("L");
+  const selected = fresh.variants[2];
+  fresh.variants.reverse();
+  await check(l);
+  for (const change of [
+    { id: 45 },
+    { sku: "replacement" },
+    { id: null },
+    { discontinued: true },
+    { publicationRestricted: true },
+  ]) {
+    fresh.variants[1] = { ...selected, ...change };
+    await assert.rejects(check(l), recheck);
+  }
+  fresh.variants[1] = selected;
+  await check(l);
+});
+
+test("stale active flags cannot bypass removed approval, changed supplier or listing reassignment", async (t) => {
+  const { check, line, source, product, listing } = fixture(t);
+  const l = line("L");
+  for (const [row, field, value] of [
+    [source, "awaitingPublication", true],
+    [listing, "publicationHold", true],
+    [listing, "publicationState", "protected"],
+    [listing, "product", "other"],
+    [product, "supplier", "other"],
+    [product, "partnerArchived", true],
+    [product, "marketplaceAccount", "settlement-needs-exact-counts"],
+  ]) {
+    const prior = row[field];
+    row[field] = value;
+    await assert.rejects(check(l), recheck);
+    row[field] = prior;
+  }
+  await check(l);
+});
+
+test("a reservation without a valid expiry must never be committed", async (t) => {
+  const hold = { state: "held" };
+  t.mock.method(Reservation, "find", async () => [hold]);
+  const update = t.mock.method(Reservation, "updateOne", async () => ({}));
+  for (const expires of [undefined, new Date(NaN), new Date(0)]) {
+    hold.expires = expires;
+    await assert.rejects(confirm("order"), { code: "SUPPLIER_HOLD_REQUIRED" });
+  }
+  assert.equal(update.mock.callCount(), 0);
+});
+
+test("only explicitly covered variants of an approved source can pass revalidation", async t => {
+  const { source, product, line, check, listing } = fixture(t);
+  const { verifiedOptions } = require("../utils/partner/verifiedOptions");
+  Object.assign(source, {
+    syncStock: true, syncPrice: true, autoPublish: true, releaseWhenReady: true,
+    cataloguePermission: { origin: source.origin, supplier: source.supplier, showPending: true, approvedAt: new Date() },
+    verifiedMrps: {v_43: 999},
+  });
+  const full = normalized(listing.source, source).fields;
+  const scoped = verifiedOptions(full, source, listing.source);
+  assert.deepEqual(scoped.sizes, ["L"]);
+  assert.deepEqual(scoped.availabilityOptions.map(v => v.size), ["L"]);
+  assert.deepEqual(scoped.variantSkus.map(v => v.sku), ["B-L"]);
+  assert.equal(scoped.price, 899);
+  assert.equal(full.variantPrices.length, 4);
+  assert.equal(verifiedOptions(full, {...source, awaitingPublication: true}, listing.source), undefined);
+  assert.equal(verifiedOptions(full, {...source, syncStock: false}, listing.source), undefined);
+  assert.equal(verifiedOptions(full, {...source, reservationUrl: "/reserve"}, listing.source), undefined);
+  const prior = structuredClone(full);
+  prior.availabilityOptions[3].remaining = 0;
+  const sold = structuredClone(full);
+  Object.assign(sold.availabilityOptions[3], {available:false, remaining:0});
+  assert.equal(verifiedOptions(sold, source, listing.source, prior), undefined);
+  full.availabilityOptions[3].remaining = 0;
+  assert.equal(verifiedOptions(full, source, listing.source), undefined);
+  Object.assign(product, scoped);
+  const l = line("L");
+  assert.equal((await check(l)).get(l).variantId, "43");
+  await assert.rejects(check(line("XL")), recheck);
+  source.verifiedMrps = {v_44: 999};
+  await assert.rejects(check(l), recheck);
+  source.verifiedMrps = {p_123: 999};
+  await assert.rejects(check(line("XL")), recheck);
+});
+
+test("partial Black L and Navy XL approval cannot activate the two missing cross-colour pairs", async t => {
+  const { source, product, line, check, listing, ajax, physical } = fixture(t);
+  const { verifiedOptions } = require("../utils/partner/verifiedOptions");
+  Object.assign(source, {
+    syncStock: true, syncPrice: true, autoPublish: true, releaseWhenReady: true,
+    cataloguePermission: { origin: source.origin, supplier: source.supplier, showPending: true, approvedAt: new Date() },
+    verifiedMrps: {v_42: 999, v_43: 999},
+  });
+  const labels = [["Navy", "L"], ["Navy", "XL"], ["Black", "L"], ["Black", "XL"]];
+  for (const [i, [color, size]] of labels.entries()) {
+    Object.assign(physical.variants[i], {option1:color, option2:size});
+    Object.assign(ajax.variants[i], {option1:color, option2:size, available:true});
+    Object.assign(listing.source.variants[i], {color, size, availability:true});
+  }
+  const full = normalized(listing.source, source).fields;
+  Object.assign(product, verifiedOptions(full, source, listing.source));
+  const navy = size => ({ ...line(size), selectedColor:"Navy" });
+  assert.equal((await check(line("L"), navy("XL"))).size, 2);
+  await assert.rejects(check(navy("L")), recheck);
+  await assert.rejects(check(line("XL")), recheck);
+});

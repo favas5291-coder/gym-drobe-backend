@@ -60,6 +60,10 @@ router.get(
   }),
 );
 router.get(
+  "/recovery",
+  read(({ asOf }) => supervisor.restrictions(asOf)),
+);
+router.get(
   "/supervisor",
   read(({ asOf, limit }) => supervisor.history(asOf, limit)),
 );

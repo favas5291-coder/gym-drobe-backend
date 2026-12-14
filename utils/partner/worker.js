@@ -13,6 +13,7 @@ const Product = require("../../models/Product");
 const Supplier = require("../../models/Supplier");
 const adapters = require("./adapters");
 const { batchEnd, loadBatch } = require("./batch");
+const { identities, reconcileStock, orderable, transition } = require("./variantLedger");
 const { normalized, plain } = require("./product");
 const { secureUrl } = require("./access");
 const { nextRun, snapshot } = require("./inventory");
@@ -75,27 +76,6 @@ function isReady(supplier) {
     supplier.verification?.status === "verified" &&
     supplier.fulfillment?.dispatchToCustomer === true
   );
-}
-function stockAt(fields, color, size) {
-  if (color) return fields.variants?.[color]?.[size || "default"] ?? 0;
-  if (size) return fields.variants?.[size] ?? 0;
-  return fields.stock;
-}
-// Keep locally deducted stock outstanding until reflected in the next supplier snapshot.
-function reconcileStock(fields, previous, actual) {
-  if (!previous || !actual) return;
-  let total = 0;
-  for (const { color, size } of fields.variantPrices) {
-    const outstanding = Math.max(
-      0,
-      stockAt(previous, color, size) - stockAt(actual, color, size),
-    );
-    const available = Math.max(0, stockAt(fields, color, size) - outstanding);
-    if (color) fields.variants[color][size || "default"] = available;
-    else if (size) fields.variants[size] = available;
-    total += available;
-  }
-  fields.stock = total;
 }
 async function applyItem(raw, source, job, session, batch, entry) {
   const { id, canonical, identityKeys, listing } = entry;
@@ -193,6 +173,19 @@ async function applyItem(raw, source, job, session, batch, entry) {
       );
     return "duplicate";
   }
+  const wasOrderable = orderable(product) && !row.problem && !row.verificationError;
+  const mayRecover = Boolean(product && (product.isActive || product.catalogueOnly ||
+    row.publicationState === "blocked"));
+  function recordTransition() {
+    const type = transition(wasOrderable, product, mayRecover);
+    if (!type) return;
+    batch.events.push({
+      connection: source._id, job: job._id, listing: row._id, type,
+      message: type === "purchase-recovered"
+        ? "Fresh checks restored at least one orderable option."
+        : "No orderable option remains after the latest source check.",
+    });
+  }
   row.externalId = id;
   row.identityKeys = [...new Set(identityKeys)];
   row.canonical = canonical;
@@ -204,6 +197,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
       await product.validate();
       batch.changed.push(product);
     }
+    recordTransition();
     const alreadyDiscontinued = row.discontinued;
     row.discontinued = true;
     row.publicationState = "protected";
@@ -248,18 +242,27 @@ async function applyItem(raw, source, job, session, batch, entry) {
     row.applied?.fields &&
     PRICE.some((k) => !same(product.get(k), row.applied.fields[k]));
   const updatePrice = source.syncPrice && !editedPrice;
-  let fields, pricingDetails, stockPending;
+  let fields, pricingDetails, stockPending, upstreamStock;
   try {
     ({ fields, pricingDetails, stockPending } = normalized(raw, source, row.overrides, {
       preview: require("./storeVisibility").authorized(source) && !batch.supplier?.marketplaceAccount,
     }));
     if (!first && !updatePrice)
       require("./pricingReview").checkProtectedCeilings(product, fields.variantPrices);
+    upstreamStock = structuredClone({
+      stock: fields.stock,
+      variants: fields.variants,
+      identities: identities(raw),
+    });
+    if (!first && source.syncStock)
+      reconcileStock(fields, row.applied?.sourceStock, product, {
+        prior, identities: upstreamStock.identities, statusSales: row.applied?.statusSales,
+      });
   } catch (error) {
     if (product) {
-      // A confirmed lower ceiling immediately withdraws the listing. Transport
-      // failures keep the last good snapshot and fail closed at checkout.
-      if (error.code !== "CONDITIONAL_PRICE" && !/exceeds (?:the supplied )?MRP/i.test(error.message)) throw error;
+      // Withdraw identity conflicts and invalid prices. Transport failures
+      // keep the last good snapshot and fail closed at checkout.
+      if (!["CONDITIONAL_PRICE", "VARIANT_IDENTITY"].includes(error.code) && !/exceeds (?:the supplied )?MRP/i.test(error.message)) throw error;
       const decision = require("./publication").decide(row,product,source,job,error.message);
       row.publicationState = decision.state;
       if (product.isActive || product.catalogueOnly) {
@@ -269,13 +272,15 @@ async function applyItem(raw, source, job, session, batch, entry) {
         await product.validate();
         batch.changed.push(product);
         batch.events.push({ connection: source._id, listing: row._id, job:job._id,
-          type:"price-review",message:plain(error.message) + " Listing withdrawn pending review." });
+          type:error.code === "VARIANT_IDENTITY" ? "variant-review" : "price-review",message:plain(error.message) + " Listing withdrawn pending review." });
       }
     }
-    row.source = raw;
+    // Preserve the last exact identity for matching and subsequent recovery.
+    if (error.code !== "VARIANT_IDENTITY" || !prior) row.source = raw;
+    recordTransition();
     row.problem = plain(error.message, 200);
     if (
-      source.syncStock &&
+      error.code !== "VARIANT_IDENTITY" && source.syncStock &&
       (raw.variants || [raw])?.some?.(
         (v) => typeof v?.availability === "boolean",
       )
@@ -336,20 +341,16 @@ async function applyItem(raw, source, job, session, batch, entry) {
     throw Error(
       "Variant options changed while stock or price synchronization was disabled.",
     );
-  const upstreamStock = structuredClone({
-    stock: fields.stock,
-    variants: fields.variants,
-  });
-  if (!first && source.syncStock)
-    reconcileStock(fields, row.applied?.sourceStock, product);
-  // Repeated positive snapshots cannot release a locally committed unit.
-  for (const v of fields.availabilityOptions || []) {
-    const prior = product.availabilityOptions?.find(
-      (o) => o.color === v.color && o.size === v.size,
-    );
-    if (prior?.available && prior.remaining === 0 && row.applied?.statusSales)
-      v.remaining = 0;
-  }
+  // Keep full inventory observations and MRP coverage in the importer.
+  // Only the public product receives the covered, orderable subset.
+  const allFields = fields;
+  const canRelease = !stockPending && updatePrice && row.overrides?.price == null &&
+    !batch.supplier?.marketplaceAccount && isReady(batch.supplier) &&
+    raw.inventoryUrl && raw.fulfillmentReady === true && raw.deliveryAvailable !== false &&
+    !raw.publicationRestricted && !row.mediaHealth?.broken &&
+    require("./publication").decide(row, product, source, job, "").active;
+  const subset = canRelease && require("./verifiedOptions").verifiedOptions(fields, source, raw, product);
+  if (subset) fields = subset;
   const managed = {};
   for (const [key, value] of Object.entries(fields)) {
     if (
@@ -396,26 +397,30 @@ async function applyItem(raw, source, job, session, batch, entry) {
   // Reuse the same verified price ceilings used to build this listing in
   // progress counters. Preparation and invalid items still use a separate check.
   entry.evidence = {
-    verified: fields.variantPrices.length > 0 &&
-      fields.variantPrices.every((v) => v.mrpUnitAmount > 0),
+    verified: allFields.variantPrices.length > 0 &&
+      allFields.variantPrices.every((v) => Number.isSafeInteger(v.mrpUnitAmount) && v.mrpUnitAmount > 0),
     exempt: require("./mrp").exempt(source, raw),
   };
   const mrpVerified = !source.mrpRequired || entry.evidence.exempt || entry.evidence.verified;
+  const covered = mrpVerified || Boolean(subset);
   const statusBlocked =
     fields.availabilityOptions?.length && !source.statusSales;
   const eligible = Boolean(
     !statusBlocked &&
-    mrpVerified &&
+    covered &&
     raw.inventoryUrl &&
     raw.fulfillmentReady === true &&
     isReady(batch.supplier),
   );
   const supplier = batch.supplier;
   let reason = "";
-  if (stockPending) reason = "Stock verification pending.";
+  if (stockPending || (!first && product.catalogueOnly && !source.syncStock))
+    reason = "Stock verification pending.";
   else if (statusBlocked)
     reason = "Confirm single-unit fulfilment or connect a quantity feed.";
-  else if (!mrpVerified) reason = "A verified MRP is missing.";
+  else if (!covered) reason = "A verified MRP is missing.";
+  else if (raw.deliveryAvailable === false)
+    reason = "Delivery is unavailable for this product.";
   else if (!raw.inventoryUrl)
     reason = "Connect an authoritative inventory feed.";
   else if (!raw.fulfillmentReady)
@@ -470,6 +475,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
     await product.validate();
     batch.changed.push(product);
   }
+  recordTransition();
   const after = fieldsOf(product, [...Object.keys(fields), "isActive", "catalogueOnly"]);
   row.product = product._id;
   if (first || updatePrice) row.pricingDetails = pricingDetails;
@@ -490,7 +496,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
     if(!job.existingOnly) row.lastVerified = job.observedAt || new Date();
     row.verificationError = "";
     const status =
-      fields.availabilityOptions?.length === fields.variantPrices.length &&
+      allFields.availabilityOptions?.length === allFields.variantPrices.length &&
       require("./inventory").availabilityOnly(raw, row.inventory);
     const { inventory, changes, restocked } = status
       ? {

@@ -2,19 +2,28 @@
 
 // An old inactive product is ambiguous. Only a worker-recorded interruption
 // can be resumed after a previous sale. Admin actions always take precedence.
-function protectedListing(row, product) {
+function protectedListing(row, product, source) {
+  // Recover an interrupted active -> preview transition only when it is
+  // demonstrably a public system preview under the matching brand approval.
+  // An inactive editor product is never sufficient evidence of a hold.
+  const managedPreview = row.publicationState === "published" &&
+    product?.isActive === false && product.catalogueOnly === true &&
+    ["stock", "price"].includes(product.previewStatus?.pending) &&
+    !row.publicationHold && source?.autoPublish === true &&
+    source.releaseWhenReady === true && !source.awaitingPublication &&
+    !source.paused && require("./storeVisibility").authorized(source);
   return Boolean(
     row.discontinued ||
     row.publicationState === "protected" ||
     row.overrides?.unpublish ||
     product?.partnerArchived ||
     (row.applied?.everPublished &&
-      !product?.isActive &&
+      !product?.isActive && !managedPreview &&
       !["blocked", "approved"].includes(row.publicationState)),
   );
 }
 function decide(row, product, source, job, reason) {
-  if (protectedListing(row, product))
+  if (protectedListing(row, product, source))
     return { active: false, state: "protected" };
   if (row.publicationState === "excluded")
     return { active: false, state: "excluded" };
@@ -26,7 +35,7 @@ function decide(row, product, source, job, reason) {
           ? "approval"
           : "blocked",
     };
-  if (source.awaitingPublication) return { active:false, state:"approval" };
+  if (source.awaitingPublication || source.paused) return { active:false, state:"approval" };
   if (product.isActive) return { active: true, state: "published" };
   // A verified supplier submission can clear a system hold only with the
   // saved release policy. Legacy holds with no recorded state need approval.
@@ -38,8 +47,8 @@ function decide(row, product, source, job, reason) {
     return { active: false, state: "approval" };
   if (
     waiting &&
-    !row.applied?.everPublished &&
-    source.releaseWhenReady === false &&
+    ((product.catalogueOnly && !automatic) ||
+      (!row.applied?.everPublished && source.releaseWhenReady === false)) &&
     job.mode !== "publish"
   )
     return { active: false, state: "approval" };

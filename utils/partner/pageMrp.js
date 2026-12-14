@@ -1,7 +1,7 @@
 "use strict";
 const { createHash } = require("node:crypto");
 const { fetchPage } = require("./crawl");
-const { amount, amounts, label, stats, exempt } = require("./mrp");
+const { amount, amounts, label, stats, exempt, shopifyVariantLink } = require("./mrp");
 const { hundredths, restrictedPrice } = require("./pricing");
 const day = 86400000;
 
@@ -91,7 +91,10 @@ function extract(html, row, now = Date.now()) {
   function matchesUrl(link, url) {
     if (typeof link !== "string" || !link) return false;
     try {
-      return new URL(link, row.url).href === url;
+      const href = new URL(link, row.url).href;
+      if (href === url) return true;
+      const scoped = shopifyVariantLink(href);
+      return Boolean(scoped && scoped.product + "?variant=" + scoped.variant === url);
     } catch {
       return false;
     }
