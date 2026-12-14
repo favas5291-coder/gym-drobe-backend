@@ -23,3 +23,13 @@ The finance worker uses a renewable MongoDB lease and a four-minute cooldown. Ea
 - `GET /api/admin/operations/daily` lists previous daily closes.
 
 Run `node tests/operations.test.js` for arithmetic and health checks. Run `node scripts/qa/operations.cjs` for isolated admin, database and lease checks using a local MongoDB on the partner test port. No external supplier request or payment is needed.
+
+## Optional critical alerts
+
+Alerts are off by default. To opt in, set `GYMDROBE_OPERATIONS_ALERT_EMAIL` on the operations runner to a single active GymDrobe administrator's login email. The runner checks the account at every poll. It uses the existing Gmail sender configuration. Clear the setting and restart the runner to disable alerts.
+
+While running, the worker checks about once a minute, independently of the finance scan. It groups urgent fulfilment lines (including changes in stock, price and negative contribution), uncertain purchases and supplier purchase reviews, catalogue connection errors, open review tickets and worker health problems. Worker checks cover enabled inventory and pricing updates, finance, enabled live purchasing and pending manual orders. Missing first heartbeats have a three-minute startup grace period. An offline runner cannot report its own outage.
+
+Email contains only category counts and links to the authenticated admin dashboards. Counts show 100+ beyond the first hundred records per group. A shared database lease and hashed incident keys suppress repeats across workers and restarts. A new issue can trigger a combined alert at most once every five minutes. An observed recovery clears that incident. A definite rejection can retry after the cooldown. Ambiguous delivery, including a crash after reserving a send, suppresses automatic resending for the same issue to avoid duplicates. Check the admin dashboard and runner logs if delivery is uncertain.
+
+Run `node tests/operations-alerts.test.js` for isolated checks with simulated storage and email delivery.

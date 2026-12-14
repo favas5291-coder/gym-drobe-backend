@@ -302,6 +302,7 @@ async function tick() {
 }
 
 function start() {
+  const stopAlerts = require("./alerts").start();
   let stopped = false,
     timer,
     work;
@@ -322,7 +323,7 @@ function start() {
   return async () => {
     stopped = true;
     clearTimeout(timer);
-    await work;
+    await Promise.all([stopAlerts(), work]);
   };
 }
 const invalid = (status, message) =>

@@ -32,7 +32,7 @@ function loader(table) {
         (depth === 1 && !/products\.\$handle$/.test(label)) ||
         (depth === 2 && label !== "product") ||
         (depth === 3 &&
-          !/^(id|vendor|title|handle|description|productType|options|images|colorName|selectedOrFirstAvailableVariant|availableForSale|isGiftCard|requiresSellingPlan|collections|materialName|sizeChart|tags)$/.test(
+          !/^(id|vendor|title|handle|description|productType|options|images|colorName|selectedOrFirstAvailableVariant|availableForSale|isGiftCard|requiresSellingPlan|collections|materialName|sizeChart|tags|mrp|maximumRetailPrice|maximum_retail_price|manufacturer_mrp|metafields|mrpField|maxRetailField|manufacturerField)$/.test(
             label,
           ))
       )
@@ -150,7 +150,11 @@ function decode(html, url, source) {
   verify(
     selected?.sku &&
       doc.sku === selected.sku &&
-      money(selected.price) === publicAmount &&
+      (!offer.sku || offer.sku === selected.sku),
+    "variant identity",
+  );
+  verify(
+    money(selected.price) === publicAmount &&
       offer.availability ===
         "https://schema.org/" +
           (selected.availableForSale ? "InStock" : "OutOfStock"),
@@ -271,6 +275,20 @@ function decode(html, url, source) {
     source,
   );
   verify(usable(row, source), "variant identity");
+  // Keep manufacturer evidence scoped to the commercial object it came
+  // from. The default schema.org Offer describes one selected SKU only.
+  const { amounts, amount } = require("./mrp");
+  const evidence = (...records) => [
+    ...new Set(records.flatMap(amounts).map((value) => amount(value))),
+  ];
+  const declared = evidence(p);
+  if (declared.length) row.mrpEvidence = declared;
+  for (const [i, opt] of options.entries()) {
+    const v = opt.firstSelectableVariant;
+    const values =
+      v.id === selected.id ? evidence(v, selected, doc, offer) : evidence(v);
+    if (values.length) row.variants[i].mrpEvidence = values;
+  }
   row.material = p.materialName?.value;
   const chart = p.sizeChart?.reference?.fields?.find(
     (f) => f.key === "image_cms",

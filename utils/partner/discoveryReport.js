@@ -72,6 +72,12 @@ async function report(source) {
         awaitingApproval: {
           $sum: { $cond: [{ $eq: ["$publicationState", "approval"] }, 1, 0] },
         },
+        mrpHold: {
+          $sum: { $cond: [{ $eq: ["$problem", "A verified MRP is missing."] }, 1, 0] },
+        },
+        readyForApproval: {
+          $sum: { $cond: [{ $eq: ["$problem", "Ready for publication approval."] }, 1, 0] },
+        },
         mrpMissing: { $sum: { $cond: ["$mrpMissing", 1, 0] } },
         blocked: {
           $sum: { $cond: [{ $eq: ["$publicationState", "blocked"] }, 1, 0] },

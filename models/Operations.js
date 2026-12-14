@@ -68,7 +68,21 @@ const receipt = new Schema(
 receipt.index({ order: 1, sequence: -1 }, { unique: true });
 receipt.index({ at: 1 });
 
+const alert = new Schema(
+  {
+    _id: String,
+    token: String,
+    until: Date,
+    active: [String],
+    lastAttempt: Date,
+    lastSent: Date,
+    lastError: Date,
+  },
+  { versionKey: false, strict: "throw" },
+);
+
 module.exports = {
+  Alert: mongoose.model("OperationsAlert", alert),
   Receipt: mongoose.model("OperationsReceipt", receipt),
   Revision: mongoose.model("OperationsRevision", revision),
   Daily: mongoose.model("OperationsDaily", daily),
