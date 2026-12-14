@@ -47,3 +47,18 @@ With partner imports enabled, completed GET responses to the product and brand A
 Samples and observations expire after 35 days. Daily reports retain technical totals. Missing samples appear as unavailable. Financial warnings distinguish open refunds, payment mismatches and negative contributions or forecasts. Manual purchase counts require every line purchased with no corresponding successful automated attempt. Mixed purchases contribute to the total and are excluded from the all-manual and all-automatic subtotals.
 
 Use `node --test tests/operations*.test.js` and `node scripts/qa/operations.cjs` with a local replica set. The latter exercises concurrent supervisor runs, access controls, running and queued schedule repair, pause and retry exclusions, metrics and recovery transitions in an isolated database.
+
+## Purchase restrictions by brand
+
+Open **Store operations → Operations supervisor → Purchase restrictions**. The first connection has the most restricted listings with recent stock. Select another affected connection to review its causes and latest checks. The action opens that brand in the existing importer with its saved approvals intact.
+
+The supervisor records one admin-only report in the same transaction as its regular observation. `GET /api/admin/operations/recovery` reads that report without repeating a catalogue scan. It returns a null snapshot before the first successful scan and marks an observation older than six minutes as stale. A failed scan leaves the previous snapshot untouched and produces a supervisor alert. Totals cover all matching products. The report includes details for up to 100 affected connections, ranked by reported availability, with the full connection count shown if truncated.
+
+A restricted listing here is a visible, inactive catalogue preview with reciprocal product and import links. Archived, discontinued, excluded and manually withdrawn records are ignored. This explains why these products display without active buy controls. It excludes drafts, ordinary active products and temporary cart or checkout failures.
+
+- **With reported stock** requires at least one available option in a valid fresh preview.
+- **Sold out** requires every reported option to be sold out.
+- **Stock unclear** includes stale or failed checks, missing options, and preorder, backorder or unknown options without another available option.
+- **Missing verified MRP** is counted separately from the primary cause. It can overlap a stock, price or supplier issue. A connected supplier list must still match the relevant variants.
+
+Counts of restored and paused purchases use distinct listings per transition type from the partner worker's purchase-recovered and purchase-paused audit events. A listing can appear in both groups within the same day. Dashboard figures cover the preceding 24 hours. Daily reports use the closed India calendar day and its last successful restriction snapshot. Before transition logging starts, historical transitions cannot be reconstructed. The dashboard never creates inventory, accepts evidence or changes purchasing eligibility.

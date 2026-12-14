@@ -4,7 +4,8 @@ const { randomUUID } = require("node:crypto");
 const { performance } = require("node:perf_hooks");
 const mongoose = require("mongoose");
 const { Audit, Job, Connection, Listing } = require("../../models/PartnerImport");
-const { Lease, Observation } = require("../../models/Operations");
+const { Lease, Observation, Recovery } = require("../../models/Operations");
+const recovery = require("./recovery");
 const { collect } = require("./alerts");
 const traffic = require("./traffic");
 const { settings, Snapshot } = require("../reviewImports");
@@ -26,6 +27,7 @@ const responsibilities = {
   api: ["Store performance", "Elevated slow responses or server errors in the catalogue API.", "history"],
   reviews: ["Reviews", "Review exports could not refresh. Check feed permissions.", "research"],
   integrations: ["Brand research", "Connections reporting errors. Check the source settings.", "research"],
+  recovery: ["Purchase checks", "Purchase monitoring did not finish. Check the last recorded snapshot.", "health"],
   blocked: ["Listing", "Blocked listings. Review the shared catalogue requirements.", "listing"],
   slow: ["Technical maintenance", "Slow supervisor check. Review database and runner load.", "health"],
 };
@@ -136,10 +138,13 @@ async function tick(now = new Date()) {
     throw err;
   }
   try {
-    const [groups, previous] = await Promise.all([
+    const [groups, previous, snapshot] = await Promise.all([
       inspect(now),
       Observation.findOne().sort({ checkedAt: -1 }).maxTimeMS(timeout).lean(),
+      recovery.scan(now).catch(() => null),
     ]);
+    // A failed read never clears the previous data or claims zero issues.
+    if (!snapshot) groups.recovery = [true];
     await mongoose.connection.transaction(async (session) => {
       const requeued = groups.stalled.length && process.env.GYMDROBE_SUPERVISOR_REPAIR !== "false"
         ? await restoreSchedules(now, session) : 0;
@@ -151,7 +156,16 @@ async function tick(now = new Date()) {
         { session, maxTimeMS: timeout },
       );
       if (saved.matchedCount !== 1) throw Error("Supervisor lease expired");
-      await Observation.create([{ checkedAt: now, elapsedMs, requeued, ...result }], { session });
+      const observation = { checkedAt: now, elapsedMs, requeued, ...result };
+      if (snapshot) {
+        const { restricted, withStock, soldOut, unknown, missingMRP } = snapshot.totals;
+        Object.assign(observation, { restricted, withStock, soldOut, unknown, missingMRP });
+        await Recovery.updateOne({ _id: id }, { $set: {
+          checkedAt: now, totals: snapshot.totals,
+          brands: snapshot.brands.slice(0, 100), brandCount: snapshot.brands.length,
+        } }, { upsert: true, session, maxTimeMS: timeout });
+      }
+      await Observation.create([observation], { session });
     }, { maxCommitTimeMS: timeout });
     return true;
   } catch (error) {
@@ -176,7 +190,26 @@ async function summary(range) {
     } },
     { $project: { _id: 0 } },
   ]).option({ maxTimeMS: timeout });
-  return row || { checks: 0 };
+  const [latest, events] = await Promise.all([
+    Observation.findOne({ checkedAt: range, restricted: { $exists: true } })
+      .sort({ checkedAt: -1 }).select("restricted withStock unknown soldOut missingMRP checkedAt -_id")
+      .maxTimeMS(timeout).lean(),
+    recovery.transitions(range.$gte, range.$lt).catch(() => null),
+  ]);
+  const totals = row || { checks: 0 };
+  if (latest) totals.recovery = latest;
+  if (events) {
+    totals.purchaseRecovered = 0;
+    totals.purchasePaused = 0;
+    for (const item of events)
+      totals[item._id.type === "purchase-recovered" ? "purchaseRecovered" : "purchasePaused"] += item.count;
+  }
+  return totals;
+}
+
+async function restrictions(now) {
+  const latest = await Recovery.findById(id).select("-_id").maxTimeMS(timeout).lean();
+  return { snapshot: latest, stale: !latest || now - latest.checkedAt > 2 * interval };
 }
 
 async function history(now, limit) {
@@ -223,4 +256,4 @@ function start() {
   };
 }
 
-module.exports = { start, tick, summary, history, evaluate };
+module.exports = { start, tick, summary, history, evaluate, restrictions };

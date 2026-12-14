@@ -136,7 +136,7 @@ async function confirm(order, send = transmit) {
     if (hold.state === "committed") continue;
     if (
       !["held", "committing"].includes(hold.state) ||
-      hold.expires <= new Date()
+      !(hold.expires > Date.now())
     )
       throw conflict();
     await Reservation.updateOne(

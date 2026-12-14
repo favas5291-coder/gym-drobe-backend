@@ -1,6 +1,6 @@
 "use strict";
 const crypto = require("node:crypto");
-const { key, amount, current, shopifyId } = require("./mrp");
+const { key, amount, current, shopifyId, shopifyVariantLink, isMrpField } = require("./mrp");
 const { secureUrl, encrypt, decrypt } = require("./access");
 const { canonicalUrl } = require("./identity");
 const { MrpBook, Listing } = require("../../models/PartnerImport");
@@ -116,7 +116,8 @@ function variants(product) {
     const variant = v.variantId ?? v.variant_id ?? v.id;
     const productId = v.productId ?? v.product_id ?? parent;
     if (
-      ![variant, v.sku, v.gtin, v.ean, v.barcode].some((id) => text(id)) ||
+      ![variant, v.sku, v.gtin, v.ean, v.barcode, v.variantUrl, v.variant_url]
+        .some((id) => text(id)) ||
       (parent != null && String(productId) !== String(parent))
     )
       throw Error("Include a matching product and variant identity.");
@@ -202,14 +203,10 @@ function normalize(record, origin, isolatePriceErrors = false, platform) {
     if (Object.hasOwn(row, key(k))) throw Error("Duplicate price list column.");
     row[key(k)] = v;
   }
-  const values = [
-    row.mrp,
-    row.mrpinr,
-    row.manufacturermrp,
-    row.maximumretailprice,
-    row.maxretailprice,
-    row.verifiedmrp,
-  ].filter((v) => text(v));
+  const values = Object.keys(row)
+    .filter((k) => k === "verifiedmrp" || isMrpField(k))
+    .map((k) => row[k])
+    .filter((v) => text(v));
   if (!values.length) return null;
   for (const id of [
     row.productid,
@@ -229,23 +226,41 @@ function normalize(record, origin, isolatePriceErrors = false, platform) {
     if (distinct.size > 1) throw Error("Conflicting supplier identifiers.");
     return [...distinct][0] || "";
   }
+  const shopify = ["shopify", "shopify-admin"].includes(platform);
+  const variantIds = [text(row.variantid).replace(/^v_/, "")];
+  const productUrls = [];
+  let invalidLink = false;
+  for (const column of ["url", "producturl", "varianturl"]) {
+    const input = row[column];
+    if (!text(input)) continue;
+    const href = canonicalUrl(text(input), origin);
+    const scoped = shopify && shopifyVariantLink(href);
+    if (scoped) {
+      variantIds.push(scoped.variant);
+      productUrls.push(scoped.product);
+    } else {
+      // A variant URL without an exact option must never become a
+      // product-wide MRP. Isolate unsupported links in the supplier book.
+      if (column === "varianturl" ||
+          (shopify && new URL(href).searchParams.has("variant")))
+        invalidLink = true;
+      productUrls.push(href);
+    }
+  }
   const info = {
     product: single([row.productid, row.productkey], (s) =>
       shopifyId(s.replace(/^p_/, ""), "Product", platform),
     ),
-    variant: shopifyId(
-      text(row.variantid).replace(/^v_/, ""),
-      "ProductVariant",
-      platform,
-    ),
+    variant: single(variantIds, (s) => shopifyId(s, "ProductVariant", platform)),
     sku: single([row.sku, row.variantsku], (s) => s.toUpperCase()),
     barcode: single([row.barcode, row.gtin, row.ean], (s) => s),
-    url: single([row.url, row.producturl], (s) => canonicalUrl(s, origin)),
+    url: single(productUrls, (s) => s),
   };
   const primary = fields.find((f) => info[f]);
   if (!primary || fields.some((f) => info[f].length > 2048))
     throw Error("Use stable supplier identifiers.");
   try {
+    if (invalidLink) throw Error("Check supplier variant URL and market.");
     if (
       ["product", "url"].includes(primary) &&
       [

@@ -90,11 +90,16 @@ function normalized(raw, source, overrides = {}, { preview = false } = {}) {
   const sizes = new Set(),
     colors = new Set(),
     keys = new Set(),
+    ids = new Set(),
     allowances = [],
     pricingDetails = [],
     variantPrices = [],
     variantSkus = [],
     variants = Object.create(null);
+  // Some suppliers omit counts for sold-out sizes. An explicit negative
+  // observation is a safe zero alongside counted siblings, never permission
+  // to infer the quantity of a positive status-only variant.
+  const hasCounts = offers.some(v => v?.stock != null);
   let total = 0, stockPending = false;
   for (const v of offers) {
     const size = plain(v.size, 50),
@@ -111,8 +116,15 @@ function normalized(raw, source, overrides = {}, { preview = false } = {}) {
     if (keys.has(identity))
       throw Error("Ambiguous size and colour. Supply distinct offers.");
     keys.add(identity);
+    if (raw.variants && v.id != null) {
+      const id = String(v.id).trim();
+      if ((!Number.isSafeInteger(v.id) && typeof v.id !== "string") ||
+          !id || id.length > 512 || ids.has(id))
+        throw Object.assign(Error("Ambiguous or invalid source variant ID."), { code: "VARIANT_IDENTITY" });
+      ids.add(id);
+    }
     const restriction = require("./deferredStock").restriction(v);
-    const status = statusOnly(v, source);
+    const status = statusOnly(v, source) && !(hasCounts && v.availability === false);
     // Zero in the numeric ledger means no counted inventory. Permission to order
     // one is a separate, locally consumable allowance, never a supplier quantity.
     // Missing quantities can produce a display-only draft. Keep the source
@@ -120,13 +132,15 @@ function normalized(raw, source, overrides = {}, { preview = false } = {}) {
     const pending = preview && !restriction && !status && v.stock == null &&
       v.availability !== false && v.availability !== "out_of_stock";
     if (pending) stockPending = true;
-    const count = status || pending ? 0 : stock(v);
+    const deliverable = v?.deliveryAvailable !== false && raw.deliveryAvailable !== false &&
+      !v?.discontinued && !v?.publicationRestricted && !raw.discontinued && !raw.publicationRestricted;
+    const count = status || pending || !deliverable ? 0 : stock(v);
     if (status)
       allowances.push({
         size,
         color,
-        available: !restriction && v.availability,
-        remaining: !restriction && v.availability && source.statusSales === true ? 1 : 0,
+        available: deliverable && !restriction && v.availability,
+        remaining: deliverable && !restriction && v.availability && source.statusSales === true ? 1 : 0,
       });
     const { active, comparison } = require("./offers");
     if (!active(raw, v))

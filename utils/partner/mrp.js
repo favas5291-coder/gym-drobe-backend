@@ -1,18 +1,16 @@
 "use strict";
 const { hundredths } = require("./pricing");
-const field = /^(?:mrp|mrpinr|max(?:imum)?retailprice|manufacturermrp)$/i;
+const field = /^(?:mrp|max(?:imum)?retailprice|manufacturermrp)(?:inr|\((?:inr|₹)\))?$/i;
 const key = (s) =>
   String(s)
     .toLowerCase()
     .replace(/[\s._-]/g, "");
+const foreignCurrency = (v) =>
+  [v.currencyCode, v.currency_code, v.currency, v.priceCurrency, v.price_currency]
+    .some((c) => c && c !== "INR");
 function amount(v) {
   if (v && typeof v === "object") {
-    if (
-      [v.currencyCode, v.currency, v.priceCurrency].some(
-        (c) => c && c !== "INR",
-      )
-    )
-      throw Error("Check MRP currency");
+    if (foreignCurrency(v)) throw Error("Check MRP currency");
     v = v.amount ?? v.value;
   }
   if (!["number", "string"].includes(typeof v)) throw Error("Check MRP amount");
@@ -28,6 +26,7 @@ function amount(v) {
   return value / 100;
 }
 function money(m) {
+  if (foreignCurrency(m)) return { currency: "invalid" };
   if (m.type === "money" && typeof m.value === "string") {
     try {
       return JSON.parse(m.value);
@@ -46,6 +45,9 @@ function amounts(record) {
   }
   for (const m of [
     record?.metafields?.nodes ?? record?.metafields,
+    ...(Array.isArray(record?.metafields?.edges)
+      ? record.metafields.edges.map((edge) => edge?.node)
+      : []),
     record?.meta_data,
     record?.additionalProperty,
     record?.custom_attributes,
@@ -87,6 +89,8 @@ function amounts(record) {
       spec.validFrom ||
       spec.validThrough ||
       spec.eligibleQuantity ||
+      spec.eligibleCustomerType ||
+      spec.validForMemberTier ||
       spec.referenceQuantity ||
       spec.priceValidUntil
     )
@@ -151,18 +155,23 @@ function current(rule, now = Date.now()) {
   );
 }
 const scopes = new WeakMap();
-function covers(rule, raw, v, now) {
+function covers(rule, raw, v, now, platform) {
   if (!current(rule, now)) return false;
   if (rule.scope === "all") return true;
   if (!scopes.has(rule)) scopes.set(rule, new Set(rule.ids));
   const ids = scopes.get(rule);
-  return (
-    (rule.scope === "products" && raw.id != null && ids.has(String(raw.id))) ||
-    (rule.scope === "variants" &&
-      v !== raw &&
-      v.id != null &&
-      ids.has(String(v.id)))
-  );
+  const isProduct = rule.scope === "products";
+  if (!isProduct && (rule.scope !== "variants" || v === raw)) return false;
+  const id = isProduct ? raw.id : v.id;
+  if (id == null) return false;
+  if (ids.has(String(id))) return true;
+  // A scoped Shopify price approval can arrive via the Admin API (GID)
+  // and be checked against the public storefront (numeric ID), or vice versa.
+  if (!["shopify", "shopify-admin"].includes(platform)) return false;
+  const kind = isProduct ? "Product" : "ProductVariant";
+  const numeric = shopifyId(id, kind, platform);
+  return /^[1-9][0-9]*$/.test(numeric) &&
+    ids.has(numeric === String(id) ? "gid://shopify/" + kind + "/" + numeric : numeric);
 }
 function exempt(c, raw, now = Date.now()) {
   const rule = c.mrpPolicy;
@@ -181,6 +190,28 @@ function shopifyId(id, kind, platform) {
     value,
   );
   return gid && gid[1] === kind ? gid[2] : value;
+}
+// An explicit Shopify variant link identifies one option only. Preserve
+// the parent URL for an independent origin and product-path check. Never
+// discard an unknown query (selling plans, offers, other market selectors).
+function shopifyVariantLink(href) {
+  const link = new URL(href);
+  const params = link.searchParams;
+  if (!params.has("variant")) return null;
+  if (!/^\/products\/[a-z0-9_-]+\/?$/i.test(link.pathname) ||
+      link.hash || params.getAll("variant").length !== 1 ||
+      !/^[1-9][0-9]*$/.test(params.get("variant"))) return null;
+  for (const [name, val] of params) {
+    if (name === "variant" || /^utm_/i.test(name)) continue;
+    if (params.getAll(name).length === 1 &&
+        ((name === "country" && val === "IN") ||
+         (name === "currency" && val === "INR"))) continue;
+    return null;
+  }
+  const variant = params.get("variant");
+  link.search = "";
+  link.pathname = link.pathname.replace(/\/$/, "");
+  return { product: link.href, variant };
 }
 function lookup(c, id, variant) {
   if (id == null || id === "") return;
@@ -238,12 +269,12 @@ function resolve(raw, c, now = Date.now()) {
     add(lookup(c, raw.id, false), "Uploaded product");
     if (
       policy?.mode === "compare" &&
-      covers(policy, raw, v, now) &&
+      covers(policy, raw, v, now, c.platform) &&
       ["shopify", "shopify-admin"].includes(c.platform)
     ) {
       add(v.compareAtPrice ?? v.compare_at_price, "Confirmed compare-at");
     }
-    if (policy?.mode === "feed" && covers(policy, raw, v, now) && c.mrpBook) {
+    if (policy?.mode === "feed" && covers(policy, raw, v, now, c.platform) && c.mrpBook) {
       add(
         require("./mrpFeed").match(c.mrpBook, raw, v, c.origin, c.platform),
         "Supplier feed",
@@ -277,7 +308,9 @@ function stats(raw, c) {
   };
 }
 module.exports = {
+  isMrpField: (name) => field.test(key(name)),
   shopifyId,
+  shopifyVariantLink,
   metadata,
   amount,
   amounts,

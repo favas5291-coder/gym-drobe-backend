@@ -17,25 +17,28 @@ function unavailable(soldOut = false) {
 // Bind the saved option and supplier identity before accepting its stock.
 function verifyVariantIdentity(source, saved, current, size, color, status) {
   if (status && !source.statusSales) throw unavailable();
-  if (
-    !status &&
-    (!source.repairEnabled ||
-      !["shopify", "shopify-admin", "woocommerce"].includes(source.platform) ||
-      (!saved.variants && !current.variants))
-  )
-    return;
+  const requireId = Boolean(
+    status ||
+      (source.repairEnabled &&
+        ["shopify", "shopify-admin", "woocommerce"].includes(source.platform) &&
+        (saved.variants || current.variants)),
+  );
   if (
     saved.optionNames &&
+    (requireId || current.optionNames) &&
     JSON.stringify(saved.optionNames) !== JSON.stringify(current.optionNames)
   )
     throw unavailable();
   const matches = (v) =>
     plain(v.size, 50) === size && plain(v.color, 80) === color;
-  const expected = saved.variants?.find(matches);
-  const live = current.variants?.find(matches);
+  // Legacy quantity feeds may omit IDs. Once a brand supplies an identity,
+  // never let another SKU inherit the saved option just by keeping its label.
+  const expected = saved.variants ? saved.variants.find(matches) : saved;
+  const live = current.variants ? current.variants.find(matches) : current;
   if (
-    !expected?.id ||
-    live?.id !== expected.id ||
+    !expected || !live ||
+    (requireId && (!saved.variants || !current.variants || !expected.id || live.id !== expected.id)) ||
+    (saved.variants && expected.id != null && String(live.id ?? "") !== String(expected.id)) ||
     (expected.sku &&
       String(expected.sku).trim() !== String(live.sku ?? "").trim())
   )
@@ -60,7 +63,10 @@ async function verifyPartnerItems(
     for (const product of byProduct.values()) {
       const listing = await Listing.findById(product.partnerListing).lean();
       if (
-        product.isActive === false || !listing?.source?.inventoryUrl ||
+        product.isActive === false || product.partnerArchived || !listing?.source?.inventoryUrl ||
+        (listing.product && String(listing.product) !== String(product._id)) ||
+        listing.publicationHold ||
+        (listing.publicationState && listing.publicationState !== "published") ||
         listing.discontinued ||
         listing.problem ||
         listing.overrides?.unpublish
@@ -77,7 +83,9 @@ async function verifyPartnerItems(
       const source = await Connection.findById(listing.connection)
         .select("+credential")
         .lean();
-      if (!source || source.paused || !(await readySupplier(source.supplier)))
+      if (!source || source.paused || source.awaitingPublication ||
+          (product.supplier && String(product.supplier) !== String(source.supplier)) ||
+          !(await readySupplier(source.supplier)))
         throw unavailable();
       const manualRetail = !product.marketplaceAccount && source.pricingBasis !== "supplierCost";
       if (manualRetail && !afterPayment && paymentMethod !== "razorpay")
@@ -110,7 +118,8 @@ async function verifyPartnerItems(
       if (
         source.mrpRequired &&
         !require("./mrp").exempt(source, current) &&
-        live.variantPrices.some((v) => v.mrpUnitAmount == null)
+        live.variantPrices.some((v) => !Number.isSafeInteger(v.mrpUnitAmount) || v.mrpUnitAmount <= 0) &&
+        !require("./verifiedOptions").coversPublished(product, live, source)
       )
         throw unavailable();
       const requirements = new Map();
@@ -119,6 +128,11 @@ async function verifyPartnerItems(
       )) {
         const size = item.selectedSize || "",
           color = item.selectedColor || "";
+        if (!Number.isSafeInteger(item.quantity) || item.quantity <= 0)
+          throw unavailable();
+        if (product.variantPrices?.length && !product.variantPrices.some(
+          v => (v.size || "") === size && (v.color || "") === color,
+        )) throw unavailable();
         const key = JSON.stringify([size, color]);
         requirements.set(key, (requirements.get(key) || 0) + item.quantity);
         const offer = live.variantPrices.find(
@@ -127,6 +141,8 @@ async function verifyPartnerItems(
         const status = live.availabilityOptions?.find(
           (v) => v.size === size && v.color === color,
         );
+        // The worker also requires counted inventory for settlement listings.
+        if (status && product.marketplaceAccount) throw unavailable();
         verifyVariantIdentity(
           source,
           listing.source,
@@ -160,7 +176,8 @@ async function verifyPartnerItems(
           throw unavailable();
         const index = live.variantPrices.indexOf(offer);
         const variant = current.variants?.[index] || current;
-        if (variant.deliveryAvailable === false) throw unavailable();
+        if (variant.deliveryAvailable === false || variant.discontinued || variant.publicationRestricted)
+          throw unavailable();
         if (afterPayment && item.sourcing?.manualRetail && !manualRetail) throw unavailable();
         if (manualRetail) {
           const variantId = String(variant.id ?? "");

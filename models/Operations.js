@@ -55,6 +55,24 @@ const observation = new Schema(
     }],
     cleared: [String],
     requeued: Number,
+    restricted: Number,
+    withStock: Number,
+    soldOut: Number,
+    unknown: Number,
+    missingMRP: Number,
+  },
+  { versionKey: false, strict: "throw" },
+);
+
+// One admin-only snapshot. Only counts, known causes, display names and
+// connection identifiers are included. Earlier history stays anonymous.
+const recovery = new Schema(
+  {
+    _id: String,
+    checkedAt: Date,
+    totals: Schema.Types.Mixed,
+    brandCount: Number,
+    brands: [Schema.Types.Mixed],
   },
   { versionKey: false, strict: "throw" },
 );
@@ -111,6 +129,7 @@ const alert = new Schema(
 );
 
 module.exports = {
+  Recovery: mongoose.model("OperationsRecovery", recovery),
   Traffic: mongoose.model("OperationsTraffic", traffic),
   Observation: mongoose.model("OperationsObservation", observation),
   Alert: mongoose.model("OperationsAlert", alert),

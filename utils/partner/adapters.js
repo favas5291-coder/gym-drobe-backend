@@ -417,9 +417,9 @@ async function liveProduct(source, listing, reader = read, discovery = false) {
       const byId = new Map(ajax.variants.map((v) => [v.id, v]));
       if (byId.size !== ajax.variants.length)
         throw Error("Conflicting variant identities.");
-      if (discovery && (byId.size !== product.variants.length ||
-          new Set(product.variants.map(v=>v.id)).size !== byId.size ||
-          ajax.handle !== (data.product || data).handle))
+      if (new Set(product.variants.map(v=>v.id)).size !== product.variants.length ||
+          (discovery && byId.size !== product.variants.length) ||
+          ((discovery || ajax.handle != null) && ajax.handle !== (data.product || data).handle))
         throw Error("Conflicting variant identities.");
       for (const [i, v] of product.variants.entries()) {
         const live = byId.get(v.id),
@@ -430,8 +430,11 @@ async function liveProduct(source, listing, reader = read, discovery = false) {
           throw Error("Cannot verify price match.");
         if (
           !live ||
-          (discovery && (!Number.isSafeInteger(v.id) || original.product_id !== product.id ||
-            live.sku !== original.sku || ["option1","option2","option3"].some(k=>(live[k]??"") !== (original[k]??"")))) ||
+          !Number.isSafeInteger(v.id) ||
+          ((discovery || original.product_id != null) && original.product_id !== product.id) ||
+          (live.product_id != null && live.product_id !== product.id) ||
+          (discovery ? live.sku !== original.sku : (live.sku ?? "") !== (original.sku ?? "")) ||
+          ["option1","option2","option3"].some(k=>(live[k]??"") !== (original[k]??"")) ||
           original.price_currency !== "INR" ||
           source.currency !== "INR" ||
           live.price !==
@@ -445,7 +448,8 @@ async function liveProduct(source, listing, reader = read, discovery = false) {
           throw Error("Cannot verify this offer.");
         const restriction = require("./deferredStock").guard({ ...original, ...live }, ajax);
         Object.assign(v, restriction);
-        v.availability = !v.stockRestriction && ajax.available !== false && (data.product || data).available !== false && live.available;
+        v.availability = !v.stockRestriction && ajax.available !== false &&
+          (data.product || data).available !== false && original.available !== false && live.available;
       }
       if (discovery) require("./media").complete(product,ajax);
     }

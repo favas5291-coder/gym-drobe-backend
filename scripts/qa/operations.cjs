@@ -11,7 +11,8 @@ const { Line } = require("../../models/ManualFulfilment");
 const models = require("../../models/Operations");
 const { tick } = require("../../utils/operations");
 const supervisor = require("../../utils/operations/supervisor");
-const { Connection, Job, Audit } = require("../../models/PartnerImport");
+const { Connection, Job, Audit, Listing } = require("../../models/PartnerImport");
+const Product = require("../../models/Product");
 const router = require("../../routes/operations");
 const id = () => new mongoose.Types.ObjectId();
 
@@ -114,6 +115,8 @@ async function run() {
     assert.equal(dash.counts.orders, 1);
     assert.equal(dash.finance.realizedContribution, null);
     assert.equal((await api("/daily")).reports.length, 1);
+    await api("/recovery", null, customer, 403);
+    assert.equal((await api("/recovery")).snapshot, null);
     await api("/supervisor", null, customer, 403);
     assert.equal((await api("/supervisor")).stale, true);
     const old = new Date(Date.now() - 10 * 60000);
@@ -139,6 +142,35 @@ async function run() {
       });
       await Job.collection.insertOne({ ...base, connection, ...job });
     }
+    const connection = id();
+    await Connection.collection.insertOne({
+      _id: connection, brand: "Motion Supply", origin: "https://example.test",
+      supplier: id(), credential: "test-private", lastStockSync: old, lastPriceSync: old,
+    });
+    const sample = id();
+    for (const [states, fresh, why, extra] of [
+      [["available", "sold"], true, "A verified MRP is missing.", {}],
+      [["sold"], true, "Connect an authoritative inventory feed.", {}],
+      [["available"], false, "test-private", {}],
+      [["available"], true, "test-private", { partnerArchived: true }],
+      [["available"], true, "test-private", { isActive: true }],
+    ]) {
+      const product = id(), listing = id();
+      await Product.collection.insertOne({
+        _id: product, partnerListing: listing, productCode: String(product), slug: String(product), sku: String(product),
+        catalogueOnly: true, isActive: false, ...extra,
+        previewStatus: {
+          expires: fresh ? Date.now() + 600000 : +old, pending: "stock",
+          options: states.map((state) => ({ state })),
+        },
+      });
+      await Listing.collection.insertOne({
+        _id: listing, connection, externalId: String(listing), product, problem: why,
+        publicationState: "blocked", lastVerified: old,
+      });
+    }
+    for (const type of ["purchase-recovered", "purchase-paused", "purchase-recovered"])
+      await Audit.create({ connection, listing: sample, type, message: "test-private" });
     const now = new Date();
     await models.Traffic.create({ at: old, requests: 30, elapsedMs: 30000, slow: 7, serverErrors: 0 });
     const runs = await Promise.all([supervisor.tick(), supervisor.tick()]);
@@ -149,11 +181,21 @@ async function run() {
     assert.equal(health.recent[0].requeued, 2);
     assert.ok(health.recent[0].issues.some((item) => item.code === "api"));
     assert.equal(health.responses.meanResponseMs, 1000);
+    const { snapshot: recovery, stale } = await api("/recovery");
+    assert.equal(stale, false);
+    assert.equal(recovery.brandCount, 1);
+    assert.equal(recovery.brands[0].name, "Motion Supply");
+    assert.equal(recovery.brands[0].connection, String(connection));
+    assert.equal(recovery.totals.restricted, 3);
+    for (const key of ["withStock", "soldOut", "unknown", "missingMRP", "recovered24h", "paused24h"])
+      assert.equal(recovery.totals[key], 1, key);
     assert.equal(await Job.countDocuments({ status: "queued", due: { $gte: now }, cursor: "test-private" }), 3);
     assert.equal(await Audit.countDocuments({ type: "schedule-restored" }), 2);
     const close = await supervisor.summary({ $gte: old, $lt: new Date(Date.now() + 1000) });
     assert.equal(close.schedulesRestored, 2);
     assert.equal(close.flaggedChecks, 1);
+    assert.equal(close.recovery.withStock, 1);
+    assert.equal(close.purchaseRecovered, 1);
     await models.Lease.updateOne({ _id: "supervisor" }, { $set: { until: new Date(0) } });
     await models.Traffic.deleteMany({});
     assert.ok(await supervisor.tick());
