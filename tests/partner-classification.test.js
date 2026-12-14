@@ -21,6 +21,19 @@ test("Existing storefront keys and style labels are consistent across spelling, 
     ["Micronized Creatine Monohydrate", "CREATINE"],
     ["Gym Bags", "BAG", "Gym Bags"],
     ["Rolltop Backpack", "BAG", "Gym Bags"],
+    ["Roll Top Bag", "BAG", "Gym Bags"],
+    ["Hybrid Fanny Bag", "BAG", "Waist Bags"],
+    ["Wrist Strap", "Accessories", "Training Accessories"],
+    ["Athflex Hydra Glass Bottle", "Water Bottles"],
+    ["Athflex Coffee Mug", "Accessories", "Mugs"],
+    ["Essential Soft Pullover", "Workout Clothes", "Pullovers"],
+    ["Pullover Hoodie", "Hoodies"],
+    ["Performance Running Short", "Shorts"],
+    ["Training Short Sleeve T-Shirt", "T-Shirts"],
+    ["Classic Straight Tracks", "Joggers", "Track Pants"],
+    ["Signature Polo", "Workout Clothes", "Polo Shirts"],
+    ["Signature Polo Cap", "Caps"],
+    ["Ultra Soft Modal Grey Trunks", "Workout Clothes", "Innerwear"],
     ["Protein Shaker Bottle", "Shaker Bottles", "Protein Shakers"],
     ["Eau de Perfume", "Grooming", "Fragrances"],
     ["Wrist Wraps", "Accessories", "Training Accessories"],
@@ -35,6 +48,14 @@ test("Existing storefront keys and style labels are consistent across spelling, 
     const value = classify({ name });
     assert.equal(value.category, category, name);
     if (subcategory) assert.equal(value.subcategory, subcategory, name);
+  }
+});
+test("Drinkware titles take precedence over collection labels and preserve admin overrides", () => {
+  const mug = { name: "Athflex Coffee Mug", collections: ["Gym Accessories", "Gym Bottles & Drinkware"] };
+  assert.equal(classify(mug).subcategory, "Mugs");
+  assert.equal(classify({ ...mug, category: "Kitchen" }).category, "Kitchen");
+  for (const name of ["Running Short Sleeve", "Training Set", "Classic Swim Trunks", "Loose Track Suit"]) {
+    assert.equal(classify({ name }).category, "", name);
   }
 });
 test("Audience metadata wins over marketing copy and unrelated model descriptions", () => {
