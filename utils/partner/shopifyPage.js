@@ -1,6 +1,7 @@
 "use strict";
 const { fetchPage } = require("./crawl");
 const { extract, corroborated } = require("./pageMrp");
+const { applyAjaxComparison } = require("./mrp");
 const { shopify } = require("./adapters");
 const { secureUrl } = require("./access");
 
@@ -56,6 +57,7 @@ async function readPage(source, url, reader) {
       ...v,
       price: (v.price / 100).toFixed(2),
       compare_at_price: undefined,
+      regular_price: undefined,
       inventory_quantity: undefined,
     };
   });
@@ -75,6 +77,8 @@ async function readPage(source, url, reader) {
   row.pageMrp = extract(html.buffer.toString(), row);
   if (!corroborated(row, source, Date.now()))
     throw Error("Cannot verify price match.");
+  for (const [i, variant] of row.variants.entries())
+    applyAjaxComparison(source, row, variant, item, item.variants[i]);
   require("./media").complete(row, item);
   row.sitemapProduct = true;
   row.offerPage = true;
