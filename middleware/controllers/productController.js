@@ -1173,6 +1173,14 @@ function serializeProduct(
     delete data.purchaseCost;
     delete data.fulfillment;
     delete data.meeshoProductLink;
+    // Old imports may contain fields outside the current variant price schema.
+    if (Array.isArray(data.variantPrices)) {
+      data.variantPrices = data.variantPrices.map(row => {
+        if (!row || typeof row !== "object") return null;
+        const { color, size, customerUnitAmount, mrpUnitAmount, taxInclusive, comparison } = row;
+        return { color, size, customerUnitAmount, mrpUnitAmount, taxInclusive, comparison };
+      });
+    }
   }
 
   return admin ? data : customerView(data);
@@ -1808,8 +1816,13 @@ async function getProducts(req, res) {
     // Public catalogue reads do not mutate documents: skip Mongoose
     // hydration to reduce CPU and memory on every cold/large listing request.
     // serializeProduct still removes supplier and purchase-cost fields.
-    const products =
-      await Product.find(visible).lean();
+    // Read one larger first batch instead of an extra getMore after 101
+    // documents. This is a cursor batch size, not a cap on results.
+    const products = await Product.find(visible, {
+      ...detailProjection, __v: 0, rating: 0, reviewCount: 0,
+      "variantPrices.supplierAmount": 0,
+      "previewStatus.estimateUntil": 0, "previewStatus.options.estimatePaise": 0,
+    }, { batchSize: 1000 }).lean();
 
     const productsRead = performance.now();
 

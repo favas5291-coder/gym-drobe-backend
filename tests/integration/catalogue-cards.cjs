@@ -77,6 +77,9 @@ async function run() {
     for (const card of found) {
       const full = list.products.find(row => row.id === card.id);
       assert.equal(card.rating, full.rating);
+      assert.equal(full.variantPrices[0].supplierAmount, undefined);
+      assert.equal(full.variantPrices[0].customerUnitAmount, 59900);
+      assert.equal(full.purchaseCost, undefined);
       assert.equal(card.reviewCount, full.reviewCount);
       assert.equal(card.price, full.price);
       assert.equal(card.stock, full.stock);
@@ -113,6 +116,7 @@ async function run() {
       const {product} = await read("/" + key);
       assert.equal(product.id, String(ids[2]));
       assert.equal(product.description, "Full detail");
+      assert.equal(product.variantPrices[0].supplierAmount, undefined);
       assert.equal(product.reviews.length, 3);
       assert.equal(product.images.length, 3);
       const details = await read("/" + key + "?view=detail");

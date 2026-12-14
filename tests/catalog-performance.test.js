@@ -12,12 +12,18 @@ test("public catalogue uses lean read and excludes confidential product fields",
   let leanCalls = 0;
   let response = null;
   let cacheHeader = "";
-  Product.find = query => {
+  Product.find = (query, fields, options) => {
+    assert.equal(fields.reviews, 0);
+    assert.equal(fields.purchaseCost, 0);
+    assert.equal(fields["previewStatus.options.estimatePaise"], 0);
+    assert.equal(options.batchSize, 1000);
+    assert.equal(options.limit, undefined);
     assert.deepEqual(query.$or[0], {isActive:true,catalogueOnly:{$ne:true}});
     assert.deepEqual(query.$or[1], {isActive:false,catalogueOnly:true,partnerArchived:{$ne:true},partnerListing:{$type:"objectId"}});
     return { lean: async () => {
       leanCalls++;
       return [{_id:id,name:"Gym T-Shirt",isActive:true,stock:5,price:950,
+        variantPrices:[{size:"S", customerUnitAmount:95000, supplierAmount:10000}],
         delivery:{available:true},supplier:new mongoose.Types.ObjectId(),
         purchaseCost:200,fulfillment:{stockSource:"supplier"},meeshoProductLink:"https://example.org/private"}];
     }};
@@ -38,6 +44,8 @@ test("public catalogue uses lean read and excludes confidential product fields",
     assert.equal(response.products[0].id,String(id));
     assert.equal(response.products[0].price,950);
     assert.equal(response.products[0].stock,5);
+    assert.equal(response.products[0].variantPrices[0].supplierAmount, undefined);
+    assert.equal(response.products[0].variantPrices[0].customerUnitAmount, 95000);
     assert.equal(response.products[0].supplier,undefined);
     assert.equal(response.products[0].purchaseCost,undefined);
     assert.equal(response.products[0].fulfillment,undefined);
@@ -46,4 +54,28 @@ test("public catalogue uses lean read and excludes confidential product fields",
     Product.find=originalFind;
     Review.find=originalReviewFind;
   }
+});
+
+
+test("full catalogue skips preview reviews without changing order or public review fields", async t => {
+  const { attachReviews } = require("../utils/productReviews");
+  const preview = { _id: new mongoose.Types.ObjectId(), catalogueOnly: true };
+  const active = { _id: new mongoose.Types.ObjectId() };
+  let requests = 0;
+  t.mock.method(Review, "find", (query, fields) => {
+    requests++;
+    assert.deepEqual(query.product.$in, [active._id]);
+    assert.equal(fields.user, 0);
+    assert.equal(fields.photo, 0);
+    assert.equal(query.hidden.$ne, true);
+    return {sort: () => ({ lean: async () => [{ product: active._id, rating: 4 }] })};
+  });
+  const only = await attachReviews([preview]);
+  assert.equal(requests, 0);
+  assert.equal(only.length, 1);
+  const rows = await attachReviews([preview,active]);
+  assert.equal(requests, 1);
+  assert.deepEqual(rows.map(row => row._id), [preview._id,active._id]);
+  assert.deepEqual(rows.map(row => row.reviewCount), [0,1]);
+  assert.equal(rows[1].rating, 4);
 });

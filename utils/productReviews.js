@@ -20,14 +20,14 @@ async function attachReviews(products) {
   // An empty catalogue has no reviews; avoid a second DB round trip.
   if (!products.length) return [];
 
-  const rows = await Review.find({
-    hidden: { $ne: true },
-    product: {
-      $in: products.map((product) => product._id),
-    },
-  })
+  // The public preview serializer omits embedded reviews. Its dedicated
+  // paginated review reader still serves visible items independently.
+  const ids = products.filter(product => !product.catalogueOnly).map(product => product._id);
+  const rows = ids.length ? await Review.find({
+    hidden: { $ne: true }, product: { $in: ids },
+  }, { user: 0, reports: 0, photo: 0, __v: 0 })
     .sort({ createdAt: -1 })
-    .lean();
+    .lean() : [];
 
   const grouped = new Map();
 
