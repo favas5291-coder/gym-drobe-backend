@@ -63,7 +63,7 @@ function locations(root, source, state) {
     state[index ? "maps" : "pages"].push(entry.url);
 }
 
-async function product(source, url, reader) {
+async function product(source, url, reader, state) {
   const { liveProduct, structured } = require("./adapters");
   if (source.platform === "shopify") {
     const path = new URL(url).pathname;
@@ -76,6 +76,8 @@ async function product(source, url, reader) {
         throw Error("Moved product");
       return result;
     };
+    if (state.hydrogen)
+      return [await require("./shopifyPage").readPage(source, url, reader)];
     // Read both official representations. Stock observations grant no sale rights.
     let row;
     try {
@@ -87,7 +89,9 @@ async function product(source, url, reader) {
       );
     } catch (e) {
       if (e.httpStatus !== 404) throw e;
-      return [await require("./shopifyPage").readPage(source, url, reader)];
+      const item = await require("./shopifyPage").readPage(source, url, reader);
+      if (item.hydrogen) state.hydrogen = true;
+      return [item];
     }
     if (row.url !== url || !row.id || !row.variants?.length)
       throw Error("Unmatched product");
@@ -113,6 +117,7 @@ async function sitemap(source, cursor, reader) {
   const state = cursor
     ? JSON.parse(cursor)
     : {
+        pageFormats: 2,
         maps: [
           secureUrl(
             source.platform === "bigcommerce"
@@ -127,6 +132,11 @@ async function sitemap(source, cursor, reader) {
         found: 0,
         skipped: 0,
       };
+  // A partially scanned legacy cursor may have discarded every HTML product
+  // because Ajax returned 404. Replay once only when no product was imported.
+  if (!state.pageFormats && !state.found && state.skipped &&
+      state.skipped === state.reasons?.http404 && source.platform === "shopify")
+    return sitemap(source, null, reader);
   state.done ??= [];
   state.found ??= 0;
   state.skipped ??= 0;
@@ -135,6 +145,8 @@ async function sitemap(source, cursor, reader) {
     const reason =
       error.code === "ROBOTS_DENIED"
         ? "policy"
+        : /product type/.test(error.message) ? "specialProduct"
+        : /photographs/.test(error.message) ? "media"
         : error.httpStatus
           ? "http" + error.httpStatus
           : /currency/.test(error.message)
@@ -209,7 +221,7 @@ async function sitemap(source, cursor, reader) {
     const url = state.pages.shift();
     state.done.push(url);
     try {
-      const products = await product(source, url, reader);
+      const products = await product(source, url, reader, state);
       rows.push(...products);
       state.found += products.length;
     } catch (e) {
@@ -228,7 +240,9 @@ async function sitemap(source, cursor, reader) {
     }
   }
   const more = state.maps.length || state.pages.length;
-  if (!more && !state.found) throw connectionError();
+  if (!more && !state.found) throw Object.assign(connectionError(),{
+    discoverySummary:{discoverySkipped:state.skipped, discoveryReasons:state.reasons, discoveryMethod:"sitemap"}
+  });
   // Once the index is exhausted only a count of completed URLs is needed.
   if (!state.maps.length) {
     state.checked = (state.checked || 0) + state.done.length;
