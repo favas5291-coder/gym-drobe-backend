@@ -1058,6 +1058,13 @@ async function processJob(job, reader, role) {
             _id: { $ifNull: ["$inventory.state", "unknown"] },
             products: { $sum: 1 },
             soldVariants: { $sum: "$inventory.sold" },
+            // Count actual publication decisions separately from missing
+            // evidence. A partially approved listing can still take orders.
+            blocked: { $sum: { $cond: [{ $eq: ["$publicationState", "blocked"] }, 1, 0] } },
+            blockedByMrp: { $sum: { $cond: [{ $and: [
+              { $eq: ["$publicationState", "blocked"] },
+              { $eq: ["$problem", "A verified MRP is missing."] },
+            ] }, 1, 0] } },
           },
         },
       ]);

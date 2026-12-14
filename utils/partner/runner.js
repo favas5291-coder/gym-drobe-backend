@@ -82,6 +82,7 @@ async function auditSources(stopping) {
       incomplete: 0,
       held: 0,
       blocked: 0,
+      blockedByMrp: 0,
       protected: 0,
       excluded: 0,
       legacyHolds: 0,
@@ -92,7 +93,7 @@ async function auditSources(stopping) {
       paused: !!c.paused,
     };
     for await (const item of Listing.find({ connection: c._id })
-      .select("source publicationState publicationHold")
+      .select("source publicationState publicationHold problem")
       .lean()
       .cursor({ batchSize: 50 })) {
       if (stopping()) return;
@@ -102,6 +103,7 @@ async function auditSources(stopping) {
       if (item.publicationHold && !item.publicationState) count.legacyHolds++;
       if (item.publicationState === "blocked") {
         count.blocked++;
+        if (item.problem === "A verified MRP is missing.") count.blockedByMrp++;
         if (count.autoRelease) count.approvedWaiting++;
       }
       if (item.publicationState === "protected") count.protected++;
@@ -114,7 +116,11 @@ async function auditSources(stopping) {
       if (raw.variants.every((v) => Number(v?.regularPrice) > 0))
         count.compareCandidates++;
       try {
-        const result = require("./mrp").stats(raw, {});
+        // An official-page observation is scoped to the platform, origin
+        // and currency. Keep upload/approval rules out of the source count.
+        const result = require("./mrp").stats(raw, {
+          platform: c.platform, origin: c.origin, currency: c.currency,
+        });
         count.verifiedVariants += raw.variants.length - result.missing;
         if (result.verified) count.explicit++;
       } catch {

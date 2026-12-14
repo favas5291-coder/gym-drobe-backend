@@ -247,6 +247,45 @@ test("only explicitly covered variants of an approved source can pass revalidati
   await assert.rejects(check(line("XL")), recheck);
 });
 
+test("checkout rechecks approved Ajax ceilings by variant and preserves stricter evidence", async t => {
+  const { source, line, check, physical, ajax } = fixture(t);
+  const l = line("L");
+  delete source.verifiedMrps;
+  ajax.variants.reverse();
+  for (const v of ajax.variants) v.compare_at_price = 109950;
+  await assert.rejects(check(l), recheck);
+  source.mrpPolicy = {
+    mode: "compare", scope: "products", ids: ["123"], evidence: "Synthetic supplier approval",
+    confirmedAt: Date.now() - 1000, until: Date.now() + 60000,
+  };
+  assert.equal((await check(l)).get(l).variantId, "43");
+  const live = ajax.variants.find(v => v.id === 43);
+  for (const patch of [
+    { compare_at_price: "109950" }, { compare_at_price: 99900.25 },
+    { compare_at_price: null }, { compare_at_price: 0 }, { compare_at_price: 1e10 + 1 },
+    { price_currency: "USD" }, { compare_at_price_currency: "USD" }, { membersOnly: true },
+    { sku: "other" },
+  ]) {
+    const before = { ...live };
+    Object.assign(live, patch);
+    await assert.rejects(check(l), recheck);
+    for (const k of Object.keys(patch)) delete live[k];
+    Object.assign(live, before);
+  }
+  physical.variants[2].compare_at_price = "898.99";
+  await assert.rejects(check(l), recheck);
+  physical.variants[2].compare_at_price = "1199";
+  live.compare_at_price = 89899;
+  await assert.rejects(check(l), recheck);
+  live.compare_at_price = 89900;
+  await check(l);
+  source.verifiedMrps = { v_43: 898 };
+  await assert.rejects(check(l), recheck);
+  delete source.verifiedMrps;
+  source.mrpPolicy.until = Date.now() - 1;
+  await assert.rejects(check(l), recheck);
+});
+
 test("partial Black L and Navy XL approval cannot activate the two missing cross-colour pairs", async t => {
   const { source, product, line, check, listing, ajax, physical } = fixture(t);
   const { verifiedOptions } = require("../utils/partner/verifiedOptions");

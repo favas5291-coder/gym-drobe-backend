@@ -45,3 +45,11 @@ The inventory worker records each source option and keeps the original import. F
 A supplier price list can cover the entire catalogue. Use manufacturer-declared tax-inclusive amounts for India. A product-level amount must cover all its options. For differences use stable variant IDs or exact variant links. An approved product link with a variant query covers only that variant. Never substitute a crossed-out price for a declared MRP without applicable documented supplier confirmation. The next successful eligible check can release a system hold. Exclusions and administrator unpublishing remain in effect.
 
 Checkout validates the exact published tuple, source identity, eligibility and price again. Stock without a quantity supports one locally tracked unit only under the saved supplier policy. A status signal cannot reserve a unit at the brand. An unavailable source or unverified price must never become a successful checkout.
+
+### Verifying the purchase path
+
+An official product page can explicitly declare a product-wide MRP in its manufacturer section. For supported Shopify pages the reader requires the canonical product URL, a single matching product panel, INR metadata, an unambiguous declaration and an exact match to every option in the page's variant picker. The reader checks each ID, SKU, size, colour and current selling price. A retailer's ordinary sale amount is never an MRP. An Ajax compare-at value is considered only under a current, separately approved comparison policy. Checkout re-reads page-based evidence before accepting payment.
+
+The inventory log groups actual purchase restrictions by stock state. A product with a partially approved selection can have missing evidence on other options while already accepting orders. Check the blockedByMrp count and the importer’s individual listing issues to distinguish these cases.
+
+For a local test, start an isolated single-node MongoDB replica set on loopback and set PARTNER_TEST_PORT. Run `node scripts/qa/drift-checkout.cjs`. This uses a unique disposable database and a simulated payment provider. It checks that a single permitted size can be ordered at its Smart ₹99 price while other sizes are held and that retrying the payment cannot create a second order.

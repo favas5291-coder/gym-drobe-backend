@@ -197,7 +197,23 @@ function extract(html, row, now = Date.now()) {
       }
     }
   }
+  const declared = require("./manufacturerPrice").manufacturerPrice(html, row);
+  if (declared) {
+    for (const variant of row.variants) {
+      const id = String(variant.id);
+      if (conflicts.has(id)) continue;
+      if (values.has(id) && values.get(id) !== declared) {
+        values.delete(id);
+        matches.delete(id);
+        conflicts.add(id);
+        continue;
+      }
+      values.set(id, declared);
+      matches.add(id);
+    }
+  }
   return {
+    manufacturerChecked: true,
     version: 2,
     key: fingerprint(row),
     checkedAt: now,
@@ -245,7 +261,11 @@ async function enrichPrices(source, rows, reader, cache) {
         const refreshAt = saved.conflicts?.length
           ? saved.checkedAt + 240000
           : saved.expires - ((saved.values?.length || saved.matches?.length) ? day / 4 : 0);
-        if (saved.version === 2 && refreshAt > now) continue;
+        // Revisit empty legacy sitemap reads once, using the normal rate
+        // limit, so newly supported manufacturer declarations can recover.
+        const revisit = row.sitemapProduct && !saved.manufacturerChecked &&
+          !saved.values?.length && !saved.matches?.length && !saved.conflicts?.length;
+        if (!revisit && saved.version === 2 && refreshAt > now) continue;
       }
       pending.push(row);
     } catch {

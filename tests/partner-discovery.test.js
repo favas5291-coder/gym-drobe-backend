@@ -187,6 +187,48 @@ test("Shopify 404 recovers through exact INR page offers and Ajax with fresh evi
   );
 });
 
+test("page-only Shopify compares require scoped approval, stay private and expire", async () => {
+  const source = {
+    origin: "https://approved-page.example", platform: "shopify",
+    currency: "INR", priceMode: "smart99", repairEnabled: true, statusSales: true,
+    autoOffers: true, mrpRequired: true, mrpPolicy: {
+      mode: "compare", scope: "variants", ids: ["gid://shopify/ProductVariant/2"],
+      evidence: "Synthetic supplier approval", confirmedAt: Date.now() - 1000,
+      until: Date.now() + 60000,
+    },
+  };
+  const url = source.origin + "/products/shirt";
+  const item = {
+    id: 1, url: "/products/shirt", handle: "shirt", title: "Shirt",
+    vendor: "Test", type: "T-Shirts", images: ["//cdn.shopify.com/shirt.jpg"],
+    options: [{ name: "Size" }],
+    variants: ["S", "M"].map((size, i) => ({
+      id: i + 2, product_id: 1, option1: size, sku: "BLUE-" + size, available: true,
+      price: 59900, compare_at_price: 99950, regular_price: 99950,
+    })),
+  };
+  const schema = {
+    "@type": "Product", url, offers: item.variants.map(v => ({
+      "@type": "Offer", sku: v.sku, priceCurrency: "INR", price: "599.00",
+      url: url + "?variant=" + v.id,
+    })),
+  };
+  const files = {
+    "/robots.txt": "User-agent: *\nAllow: /",
+    "/products/shirt": '<script type="application/ld+json">' + JSON.stringify(schema) + '</script>',
+    "/products/shirt.js": JSON.stringify(item),
+  };
+  const reader = async (_, address) => ({ buffer: Buffer.from(files[new URL(address).pathname]) });
+  const raw = await require("../utils/partner/shopifyPage").readPage(source, url, reader);
+  assert.deepEqual(raw.variants.map(v => v.compareAtPrice), ["999.50", undefined]);
+  const prices = normalized(raw, source).fields.variantPrices;
+  assert.deepEqual(prices.map(v => v.mrpUnitAmount), [99950, null]);
+  assert.deepEqual(prices.map(v => v.customerUnitAmount), [69900, 69900]);
+  assert.ok(prices.every(v => !v.comparison));
+  source.mrpPolicy.until = Date.now() - 1;
+  assert.ok(normalized(raw, source).fields.variantPrices.every(v => v.mrpUnitAmount === null));
+});
+
 test("a confirmed Shopify pair can commit the price only for an approved brand, never supply MRP", () => {
   const { commitment } = require("../utils/partner/retailDisplay");
   const { fingerprint } = require("../utils/partner/pageMrp");

@@ -130,7 +130,7 @@ async function plan(req, bad, session = null) {
     .populate({
       path: "product",
       select:
-        "price isActive catalogueOnly stockStatus variantPrices.size variantPrices.color variantPrices.customerUnitAmount +partnerListing +partnerArchived",
+        "price isActive catalogueOnly previewStatus.pending stockStatus variantPrices.size variantPrices.color variantPrices.customerUnitAmount +partnerListing +partnerArchived",
       options: { session },
       retainNullValues: true,
       transform: (doc, id) => doc || { _id: id, missing: true },
@@ -177,7 +177,7 @@ async function plan(req, bad, session = null) {
       productId: row.product?._id,
       held: !!row.publicationHold,
       publicationState: row.publicationState,
-      protected: publication.protectedListing(row, row.product),
+      protected: publication.protectedListing(row, row.product, source),
       verifiedAt: row.lastVerified,
       pendingSource: !!row.prepared,
       variants,

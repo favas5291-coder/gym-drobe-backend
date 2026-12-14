@@ -1,5 +1,5 @@
 "use strict";
-const { hundredths } = require("./pricing");
+const { hundredths, restrictedPrice } = require("./pricing");
 const field = /^(?:mrp|max(?:imum)?retailprice|manufacturermrp)(?:inr|\((?:inr|₹)\))?$/i;
 const key = (s) =>
   String(s)
@@ -181,6 +181,30 @@ function exempt(c, raw, now = Date.now()) {
     covers(rule, raw, raw, now)
   );
 }
+
+// Only after the adapter matches the exact variant against a current INR
+// offer. Shopify Ajax uses paise, while the catalogue uses decimal rupees.
+// Keep this as private evidence. A supplier approval does not create an offer.
+function applyAjaxComparison(c, raw, variant, ajax, live) {
+  const policy = c.mrpPolicy;
+  const paise = live.compare_at_price;
+  if (
+    c.platform !== "shopify" || c.currency !== "INR" || raw.currency !== "INR" ||
+    policy?.mode !== "compare" || !covers(policy, raw, variant, Date.now(), c.platform) ||
+    !Number.isSafeInteger(paise) || paise <= 0 || paise > 1e10 ||
+    !Number.isSafeInteger(raw.id) || raw.id <= 0 || ajax.id !== raw.id ||
+    !Number.isSafeInteger(variant.id) || variant.id <= 0 || live.id !== variant.id ||
+    (live.product_id != null && live.product_id !== raw.id) ||
+    typeof variant.sku !== "string" || !variant.sku.trim() || live.sku !== variant.sku ||
+    [ajax, live].some(v => foreignCurrency(v) ||
+      (v.compare_at_price_currency && v.compare_at_price_currency !== "INR")) ||
+    restrictedPrice(ajax, live) ||
+    hundredths(variant.sourcePrice, "source price", 1e10) !== live.price
+  ) return;
+  const existing = variant.compareAtPrice;
+  if (existing == null || existing === "" || amount(existing) > paise / 100)
+    variant.compareAtPrice = (paise / 100).toFixed(2);
+}
 // A Shopify Admin global ID and its public numeric ID identify one resource
 // within the same connection. Do not alias different stores, kinds or platforms.
 function shopifyId(id, kind, platform) {
@@ -311,6 +335,7 @@ module.exports = {
   isMrpField: (name) => field.test(key(name)),
   shopifyId,
   shopifyVariantLink,
+  applyAjaxComparison,
   metadata,
   amount,
   amounts,

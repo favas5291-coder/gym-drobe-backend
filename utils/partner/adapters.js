@@ -3,7 +3,7 @@ const { selections, optionNames } = require("./selection");
 const { SaxesParser } = require("saxes");
 const { parse } = require("papaparse");
 const { secureUrl, read } = require("./access");
-const {metadata}=require("./mrp");
+const { metadata, applyAjaxComparison } = require("./mrp");
 const { restrictedPrice } = require("./pricing");
 const priceFlags = (row) => restrictedPrice(row) ? { conditionalPrice: true } : {};
 const JSON_TYPES = ["application/json", "application/feed+json"];
@@ -446,6 +446,7 @@ async function liveProduct(source, listing, reader = read, discovery = false) {
           typeof live.available !== "boolean"
         )
           throw Error("Cannot verify this offer.");
+        applyAjaxComparison(source, product, v, ajax, live);
         const restriction = require("./deferredStock").guard({ ...original, ...live }, ajax);
         Object.assign(v, restriction);
         v.availability = !v.stockRestriction && ajax.available !== false &&
