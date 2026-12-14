@@ -92,16 +92,31 @@ function destination(order) {
         typeof v === "string" &&
         v.trim() &&
         v.length <= 500 &&
-        !/[\x00-\x1f]/.test(v),
+        !/[\x00-\x1f\x7f]/.test(v),
     ) &&
+      /\p{L}/u.test(fullName) &&
+      /[\p{L}\p{N}]/u.test(addressLine) &&
+      /\p{L}/u.test(city) &&
+      /\p{L}/u.test(state) &&
       typeof landmark === "string" &&
       landmark.length <= 250 &&
       !/[\x00-\x1f]/.test(landmark) &&
       typeof phone === "string" &&
       /^(?:\+?91)?[6-9]\d{9}$/.test(phone) &&
       typeof pincode === "string" &&
-      /^[1-9]\d{5}$/.test(pincode),
+      /^[1-9]\d{5}$/.test(pincode) &&
+      (!order.shippingSnapshot ||
+        order.shippingSnapshot.destinationPincode === pincode),
     "Check delivery details.",
+  );
+  // The ordering contract only supports standard delivery. Never silently
+  // downgrade an express order or change the purchased payment terms.
+  check(
+    order.deliveryMethod === "standard" &&
+      (!order.delivery || order.delivery.method === "standard") &&
+      (!order.shippingSnapshot ||
+        order.shippingSnapshot.paymentMethod === order.payment.method),
+    "Confirm the requested delivery service and payment terms.",
   );
   return {
     fullName,

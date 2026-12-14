@@ -1429,6 +1429,12 @@ orderSchema.index({
   createdAt: -1,
 });
 
+// Null gateway IDs have no use in duplicate-payment lookups.
+orderSchema.index(
+  { "payment.razorpayPaymentId": 1 },
+  { partialFilterExpression: { "payment.razorpayPaymentId": { $type: "string" } } },
+);
+
 orderSchema.index({
   "returnRequest.status": 1,
   "returnRequest.requestedAt": -1,
