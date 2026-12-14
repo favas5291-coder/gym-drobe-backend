@@ -1,0 +1,270 @@
+"use strict";
+const { Parser } = require("htmlparser2");
+const { hundredths, restrictedPrice } = require("./pricing");
+const { usable, fingerprint } = require("./pageMrp");
+function verify(condition, reason = "product") {
+  if (!condition) throw Error("Cannot verify " + reason + ".");
+}
+// React Router's first loader frame is a table of JSON values and references.
+// Never execute storefront JS or hydrate unrelated recommendations/promises.
+function loader(table) {
+  verify(Array.isArray(table) && table.length < 50000);
+  let budget = 45000;
+  function read(i, depth = 0) {
+    verify(
+      Number.isInteger(i) && i < table.length && depth < 24 && --budget > 0,
+    );
+    if (i < 0) return null;
+    const value = table[i];
+    if (!value || typeof value !== "object") return value;
+    if (Array.isArray(value)) return value.map((j) => read(j, depth + 1));
+    const o = Object.create(null);
+    for (const [key, n] of Object.entries(value)) {
+      if (!/^_\d+$/.test(key)) continue;
+      const label = table[Number(key.slice(1))];
+      verify(
+        typeof label === "string" &&
+          label.length < 500 &&
+          !Object.hasOwn(o, label),
+      );
+      if (
+        (depth === 0 && label !== "loaderData") ||
+        (depth === 1 && !/products\.\$handle$/.test(label)) ||
+        (depth === 2 && label !== "product") ||
+        (depth === 3 &&
+          !/^(id|vendor|title|handle|description|productType|options|images|colorName|selectedOrFirstAvailableVariant|availableForSale|isGiftCard|requiresSellingPlan|collections|materialName|sizeChart|tags)$/.test(
+            label,
+          ))
+      )
+        continue;
+      o[label] = read(n, depth + 1);
+    }
+    return o;
+  }
+  return Object.values(read(0).loaderData || {}).find((v) => v?.product)
+    ?.product;
+}
+function frames(html) {
+  let type, body, table, canonical;
+  const products = [];
+  const parser = new Parser({
+    onopentag(tag, a) {
+      if (tag === "link" && a.rel === "canonical") canonical = a.href;
+      if (tag === "script") {
+        type = a.type;
+        body = "";
+      }
+    },
+    ontext(text) {
+      if (body !== undefined) body += text;
+    },
+    onclosetag(tag) {
+      if (tag !== "script" || !body) return;
+      const script = body.trim();
+      body = undefined;
+      if (type === "application/ld+json") {
+        try {
+          const doc = JSON.parse(script);
+          for (const p of [doc["@graph"] || doc].flat())
+            if (p?.["@type"] === "Product") products.push(p);
+        } catch {}
+      }
+      const start = "window.__reactRouterContext.streamController.enqueue(";
+      if (!table && script.startsWith(start)) {
+        const frame = JSON.parse(
+          script.slice(start.length, script.lastIndexOf(")")),
+        );
+        if (typeof frame === "string" && frame.startsWith("["))
+          table = JSON.parse(frame);
+      }
+    },
+  });
+  parser.end(html);
+  return { canonical, table, products };
+}
+function gid(value, kind) {
+  const prefix = "gid://shopify/" + kind + "/";
+  verify(typeof value === "string" && value.startsWith(prefix));
+  const digits = value.slice(prefix.length);
+  verify(/^[1-9]\d*$/.test(digits) && Number.isSafeInteger(+digits));
+  return +digits;
+}
+function money(v) {
+  verify(v?.currencyCode === "INR", "currency");
+  let n;
+  try {
+    n = hundredths(v.amount, "source price", 1e10);
+  } catch {}
+  verify(n > 0, "price match");
+  return n;
+}
+function parse(html, url, source) {
+  try {
+    return decode(html, url, source);
+  } catch (e) {
+    if (e.message?.startsWith("Cannot verify ")) throw e;
+    throw Error("Cannot verify product payload.");
+  }
+}
+function decode(html, url, source) {
+  if (!html.includes("__reactRouterContext.streamController.enqueue(")) return;
+  const { canonical, table, products } = frames(html);
+  if (!table) return;
+  const p = loader(table);
+  if (!p) return;
+  verify(
+    canonical === url &&
+      source.origin + "/products/" + p.handle === url &&
+      source.currency === "INR" &&
+      typeof p.title === "string" &&
+      p.title.trim() &&
+      !p.isGiftCard &&
+      !p.requiresSellingPlan &&
+      !restrictedPrice(p),
+    "identity or product type",
+  );
+  const docs = products.filter((d) => d.url === url);
+  const doc = docs[0],
+    offer = doc?.offers;
+  verify(
+    docs.length === 1 &&
+      doc.name === p.title &&
+      doc.brand?.name === p.vendor &&
+      offer?.["@type"] === "Offer" &&
+      offer.url === url &&
+      !restrictedPrice(doc, offer) &&
+      !offer.priceSpecification &&
+      !offer.eligibleCustomerType &&
+      !offer.eligibleQuantity &&
+      (!offer.validFrom || Date.parse(offer.validFrom) <= Date.now()) &&
+      (!offer.priceValidUntil ||
+        Date.parse(offer.priceValidUntil) > Date.now()) &&
+      (!offer.validThrough || Date.parse(offer.validThrough) > Date.now()),
+    "price match",
+  );
+  const selected = p.selectedOrFirstAvailableVariant;
+  const publicAmount = money({
+    currencyCode: offer.priceCurrency,
+    amount: offer.price,
+  });
+  verify(
+    selected?.sku &&
+      doc.sku === selected.sku &&
+      money(selected.price) === publicAmount &&
+      offer.availability ===
+        "https://schema.org/" +
+          (selected.availableForSale ? "InStock" : "OutOfStock"),
+    "price match",
+  );
+  // A single axis lets us enumerate every option. Adjacent variants alone are
+  // not a complete cross-product when several independent selectors exist.
+  const axis = p.options?.[0],
+    options = axis?.optionValues;
+  verify(
+    p.options?.length === 1 &&
+      /^(size|colou?r|title)$/i.test(axis.name) &&
+      Array.isArray(options) &&
+      options.length &&
+      options.length <= 250,
+    "variant axis",
+  );
+  const color = /^colou?r$/i.test(axis.name) ? "" : p.colorName?.value?.trim();
+  const images = p.images?.nodes;
+  verify(
+    Array.isArray(images) &&
+      images.length > 0 &&
+      images.length <= 100 &&
+      images.every((i) => typeof i?.url === "string"),
+    "photographs",
+  );
+  const variants = options.map((opt) => {
+    const v = opt?.firstSelectableVariant;
+    verify(
+      v?.product?.handle === p.handle &&
+        typeof opt.name === "string" &&
+        opt.name.trim() &&
+        v.selectedOptions?.length === 1 &&
+        v.selectedOptions[0]?.name === axis.name &&
+        v.selectedOptions[0]?.value === opt.name &&
+        typeof v.availableForSale === "boolean" &&
+        !v.requiresSellingPlan &&
+        !restrictedPrice(p, v) &&
+        (!v.quantityRule ||
+          (v.quantityRule.minimum === 1 && v.quantityRule.increment === 1)) &&
+        !v.currentlyNotInStock,
+      "variant",
+    );
+    money(v.price);
+    if (v.id === selected.id)
+      verify(
+        v.sku === selected.sku &&
+          v.availableForSale === selected.availableForSale &&
+          money(v.price) === publicAmount,
+        "price match",
+      );
+    return {
+      id: gid(v.id, "ProductVariant"),
+      sku: v.sku,
+      price: v.price.amount,
+      available: v.availableForSale,
+      option1: opt.name,
+      option2: color,
+      featured_image: v.image?.url ? { src: v.image.url } : undefined,
+      compare_at_price:
+        v.compareAtPrice?.currencyCode === "INR"
+          ? v.compareAtPrice.amount
+          : undefined,
+    };
+  });
+  verify(
+    variants.some((v) => v.id === gid(selected.id, "ProductVariant")) &&
+      variants.some((v) => v.available) === p.availableForSale &&
+      new Set(options.map((o) => o.name)).size === variants.length,
+    "variant identity",
+  );
+  const row = require("./adapters").shopify(
+    {
+      id: gid(p.id, "Product"),
+      title: p.title,
+      handle: p.handle,
+      vendor: p.vendor,
+      body_html: p.description,
+      product_type: p.productType,
+      options: [{ name: axis.name }, ...(color ? [{ name: "Color" }] : [])],
+      variants,
+      images: images.map((i) => ({ src: i.url, alt: i.altText })),
+      collections: p.collections?.nodes,
+      tags: p.tags,
+    },
+    source,
+  );
+  verify(usable(row, source), "variant identity");
+  row.material = p.materialName?.value;
+  const chart = p.sizeChart?.reference?.fields?.find(
+    (f) => f.key === "image_cms",
+  )?.reference?.image?.url;
+  if (typeof chart === "string" && chart.startsWith("https://cdn.shopify.com/"))
+    row.sizeChart = chart;
+  if (color) row.colorImages = [{ color, images: row.images }];
+  row.sitemapProduct = true;
+  row.offerPage = true;
+  row.hydrogen = true;
+  // Only corroborate a common price when ALL variants actually carry it.
+  // Neither this nor compare-at is evidence of MRP or permission to buy.
+  if (
+    variants.every(
+      (v) => hundredths(v.price, "source price", 1e10) === publicAmount,
+    )
+  )
+    row.offerProof = { key: fingerprint(row), checkedAt: Date.now() };
+  require("./media").complete(row, {
+    id: row.id,
+    media: images.map((i) => ({
+      media_type: "image",
+      src: i.url,
+      alt: i.altText,
+    })),
+  });
+  return row;
+}
+module.exports = { parse };

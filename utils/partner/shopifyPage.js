@@ -20,6 +20,8 @@ async function readPage(source, url, reader) {
     reader,
   );
   if (html.url && html.url !== canonical) throw Error("Moved product");
+  const embedded = require("./hydrogen").parse(html.buffer.toString(), canonical, source);
+  if (embedded) return embedded;
   const response = await fetchPage(
     source,
     canonical + ".js",

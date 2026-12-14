@@ -20,11 +20,18 @@ function nextRun(minutes, now = Date.now()) {
 
 // Existing explicit manual, paused, and shorter intervals are intentional.
 async function migrate(now = Date.now()) {
+  // Private initial imports only. Retry the missing catalogue representation
+  // once after deploying the HTML reader. Do not retry permission denials.
+  await Connection.collection.updateMany({
+    platform:"shopify", awaitingPublication:true, importNew:true,
+    interval:{$gt:0}, paused:{$ne:true}, discoveryVersion:{$ne:2},
+    lastError:"No supported catalogue found. Connect an authorized feed.", lastSuccess:null
+  },{$set:{discoveryVersion:2,nextRun:new Date(now)}});
   // Wake previously rejected import-only connections once on rollout.
   // Preserve manual schedules, paused brands and the publication gate.
   await Connection.collection.updateMany({
     platform:"shopify", awaitingPublication:true, importNew:true,
-    interval:{$gt:0}, paused:{$ne:true}, discoveryVersion:{$ne:1},
+    interval:{$gt:0}, paused:{$ne:true}, discoveryVersion:{$exists:false},
     lastError:/^Partner robots policy excludes/, lastSuccess:null
   },{$set:{discoveryVersion:1,nextRun:new Date(now)}});
   await Connection.collection.updateMany(

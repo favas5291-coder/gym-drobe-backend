@@ -221,6 +221,7 @@ async function enrichPrices(source, rows, reader, cache) {
         (!source.syncPrice && (exempt(source, row) || stats(row, source).verified))
       )
         continue;
+      if (row.hydrogen) continue;
       if (row.offerPage && corroborated(row,source,now)) continue;
       const saved = cache.get(String(row.id))?.pageMrp;
       if (saved && saved.key === fingerprint(row)) {

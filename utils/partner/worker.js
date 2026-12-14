@@ -1165,6 +1165,7 @@ async function tick(reader, role = "combined") {
       if (source.platform === "shopify" && !source.lastSuccess)
         console.warn("Initial catalogue check",JSON.stringify({key:require("./discoveryReport").key(source._id),issue:require("./discoveryReport").problem(source.lastError),status:held.status,page:held.page,
           http:e.httpStatus,restricted:e.code==="ROBOTS_DENIED",attempt:held.attempts}));
+      if(e.discoverySummary) Object.assign(held,e.discoverySummary);
       held.scanError = source.lastError;
       held.due = new Date(Date.now() + delay);
       held.lease = null;
