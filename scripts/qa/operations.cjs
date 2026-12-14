@@ -10,6 +10,8 @@ const User = require("../../models/User");
 const { Line } = require("../../models/ManualFulfilment");
 const models = require("../../models/Operations");
 const { tick } = require("../../utils/operations");
+const supervisor = require("../../utils/operations/supervisor");
+const { Connection, Job, Audit } = require("../../models/PartnerImport");
 const router = require("../../routes/operations");
 const id = () => new mongoose.Types.ObjectId();
 
@@ -112,6 +114,53 @@ async function run() {
     assert.equal(dash.counts.orders, 1);
     assert.equal(dash.finance.realizedContribution, null);
     assert.equal((await api("/daily")).reports.length, 1);
+    await api("/supervisor", null, customer, 403);
+    assert.equal((await api("/supervisor")).stale, true);
+    const old = new Date(Date.now() - 10 * 60000);
+    const base = { active: true, mode: "sync", status: "queued", attempts: 0, updatedAt: old,
+      leaseUntil: null, due: null, cursor: "test-private" };
+    const fixtures = [
+      [{}, {}],
+      [{}, { status: "running", due: old }],
+      [{ paused: true }, {}],
+      [{ repairEnabled: false }, {}],
+      [{ lastError: "private-name" }, {}],
+      [{}, { attempts: 3 }],
+      [{}, { mode: "publish" }],
+      [{}, { due: new Date(Date.now() + 60000) }],
+      [{}, { status: "running", leaseUntil: new Date(Date.now() + 60000), due: old }],
+      [{}, { status: "queued", active: false }],
+    ];
+    for (const [source, job] of fixtures) {
+      const connection = id();
+      await Connection.collection.insertOne({
+        _id: connection, origin: "https://example.test", supplier: id(), interval: 5,
+        repairEnabled: true, lastSuccess: old, failures: 0, ...source,
+      });
+      await Job.collection.insertOne({ ...base, connection, ...job });
+    }
+    const now = new Date();
+    await models.Traffic.create({ at: old, requests: 30, elapsedMs: 30000, slow: 7, serverErrors: 0 });
+    const runs = await Promise.all([supervisor.tick(), supervisor.tick()]);
+    assert.equal(runs.filter(Boolean).length, 1);
+    const health = await api("/supervisor");
+    assert.equal(health.stale, false);
+    assert.equal(health.recent.length, 1);
+    assert.equal(health.recent[0].requeued, 2);
+    assert.ok(health.recent[0].issues.some((item) => item.code === "api"));
+    assert.equal(health.responses.meanResponseMs, 1000);
+    assert.equal(await Job.countDocuments({ status: "queued", due: { $gte: now }, cursor: "test-private" }), 3);
+    assert.equal(await Audit.countDocuments({ type: "schedule-restored" }), 2);
+    const close = await supervisor.summary({ $gte: old, $lt: new Date(Date.now() + 1000) });
+    assert.equal(close.schedulesRestored, 2);
+    assert.equal(close.flaggedChecks, 1);
+    await models.Lease.updateOne({ _id: "supervisor" }, { $set: { until: new Date(0) } });
+    await models.Traffic.deleteMany({});
+    assert.ok(await supervisor.tick());
+    const latest = (await api("/supervisor?limit=1")).recent[0];
+    assert.equal(latest.requeued, 0);
+    assert.ok(latest.cleared.includes("Store performance"));
+
     const read = async () => (await api("/ledger?period=month")).entries[0];
     const current = await read();
     assert.equal(current.canConfirmExpenses, true);
@@ -163,7 +212,7 @@ async function run() {
       1799,
     );
     console.log(
-      "PASS operations access, demo isolation, eight roles, overlapping leases, receipt evidence, revision replay, stale costs and privacy.",
+      "PASS operations access, demo isolation, eight roles, supervisor recovery fences, API metrics, overlapping leases, receipt evidence, revision replay, stale costs and privacy.",
     );
   } finally {
     if (server) server.close();

@@ -22,11 +22,15 @@ async function releaseArtwork(actor, media) {
   }
 }
 
-async function catalogueBrands(admin = false) {
+async function catalogueBrands(admin = false, directory = false) {
   const [products, records] = await Promise.all([
-    Product.find({ isActive: true }).select("brand price discount colors sizes stock variants variantPrices availabilityOptions").lean().maxTimeMS(2500),
+    Product.find(directory || admin ? require("./partner/storeVisibility").visible : { isActive: true, catalogueOnly: { $ne:true } }).select("isActive catalogueOnly createdAt publishedAt reviewCount brand price discount colors sizes stock variants variantPrices availabilityOptions" + (admin ? " name" : "")).lean().maxTimeMS(2500),
     Brand.find().select(admin ? "website approved revision" : "approved.media").lean().maxTimeMS(2500),
   ]);
+  return groupBrands(products, records, admin, directory);
+}
+
+function groupBrands(products, records, admin, directory) {
   const saved = new Map(records.map(record => [record._id, record]));
   const groups = new Map();
   for (const product of products) {
@@ -35,20 +39,43 @@ async function catalogueBrands(admin = false) {
     const key = brandKey(name);
     const group = groups.get(key) || { key, name, count: 0, available: 0 };
     group.count++;
-    const offer = matchingOffer(product);
+    // A brand joins the directory at its earliest visible listing.
+    const date = Date.parse(product.publishedAt || product.createdAt);
+    if (Number.isFinite(date)) group.since = Math.min(group.since ?? date, date);
+    group.reviews = (group.reviews || 0) + Math.max(0, Number(product.reviewCount) || 0);
+    const offer = product.isActive && !product.catalogueOnly && matchingOffer(product, [], [], "", { available:true });
     if (offer?.available && offer.price > 0) group.available++;
     groups.set(key, group);
+  }
+  // Similar titles and other brands in product names are review signals,
+  // never sufficient evidence to change a listing or historical order.
+  if (admin) {
+    const titles = new Set();
+    for (const product of products) {
+      const group = groups.get(brandKey(product.brand));
+      const title = brandKey(product.name);
+      if (!title || !group) continue;
+      const identity = JSON.stringify([group.key,title]);
+      const prefix = title.split(" ")[0];
+      const reason = titles.has(identity) ? "Repeated product name" :
+        prefix !== group.key && groups.has(prefix) && !group.key.startsWith(prefix + " ") ? "Check brand assignment" : "";
+      titles.add(identity);
+      if (reason) (group.toReview ||= []).push({name:product.name,reason});
+    }
   }
   const aliases = new Map();
   for (const { key } of groups.values()) {
     const spelling = key.replace(/[^\p{L}\p{N}]/gu, "");
     aliases.set(spelling, (aliases.get(spelling) || 0) + 1);
   }
-  return [...groups.values()].filter(row => admin || row.available).map(row => {
+  return [...groups.values()].filter(row => admin || directory || row.available).map(row => {
     const record = saved.get(row.key);
     const logoPath = record?.approved ? `/brands/${encodeURIComponent(row.key)}/logo/${record.approved.media}` : "";
     const common = { key: row.key, name: row.name, logoPath };
+    if (!admin && directory) return { ...common, count: row.count, available: row.available,
+      since: row.since, reviews: row.reviews };
     return admin ? { ...common, count: row.count, available: row.available, revision: record?.revision || 0,
+      toReview: row.toReview || [],
       website: record?.website || "", ambiguous: aliases.get(row.key.replace(/[^\p{L}\p{N}]/gu, "")) > 1 } : common;
   }).sort((a,b) => a.name.localeCompare(b.name));
 }
@@ -84,4 +111,4 @@ async function imageFor(key, id) {
   if (!image) fail("Logo not found.", 404);
   return image.content;
 }
-module.exports = { catalogueBrands, saveBrand, imageFor };
+module.exports = { groupBrands, catalogueBrands, saveBrand, imageFor };

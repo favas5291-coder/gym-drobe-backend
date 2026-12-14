@@ -68,6 +68,12 @@ async function run() {
     } while (cursor && found.length <= rows.length);
     assert.equal(cursor, null);
     assert.deepEqual(found.map(card => card.id), order);
+    for (const [page,offset] of [[1,0],[2,2],[3,4],[999,4]]) {
+      const numbered = await read("?view=cards&limit=2&page=" + page);
+      assert.equal(numbered.offset, offset);
+      assert.equal(numbered.total, found.length);
+      assert.deepEqual(numbered.products, found.slice(offset,offset+2));
+    }
     for (const card of found) {
       const full = list.products.find(row => row.id === card.id);
       assert.equal(card.rating, full.rating);

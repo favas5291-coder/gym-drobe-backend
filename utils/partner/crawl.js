@@ -1,10 +1,24 @@
 const parseRobots = require("robots-parser");
 const { secureUrl, read } = require("./access");
 const cache = new Map();
+const loading = new Map();
 const agent = "GymDrobePartnerImporter";
 async function rules(source, reader = read) {
   const cached = cache.get(source.origin);
   if (cached?.expires > Date.now()) return cached;
+  // Multiple independent consumers may need the same public origin on
+  // startup. Use a single policy and a shared crawl-delay reservation clock.
+  const pending = loading.get(source.origin);
+  if (pending) return pending;
+  const probe = loadRules(source, reader);
+  loading.set(source.origin, probe);
+  try {
+    return await probe;
+  } finally {
+    loading.delete(source.origin);
+  }
+}
+async function loadRules(source, reader) {
   const url = secureUrl("/robots.txt", source.origin);
   let text = "";
   try {
@@ -18,7 +32,7 @@ async function rules(source, reader = read) {
       );
   }
   const policy = parseRobots(url, text);
-  const entry = { policy, expires: Date.now() + 600000, next: 0 };
+  const entry = { policy, expires: Date.now() + 600000, next: cache.get(source.origin)?.next || 0 };
   if (cache.size >= 200) cache.delete(cache.keys().next().value);
   cache.set(source.origin, entry);
   return entry;

@@ -680,7 +680,7 @@ async function processJob(job, reader, role) {
           require("./crawl").fetchPage(
             source,
             url,
-            image ? ["image/png", "image/jpeg", "image/webp"] : ["text/html"],
+            image ? ["image/png", "image/jpeg", "image/webp", "image/svg+xml"] : ["text/html"],
             reader,
           );
         [candidate] = await require("../brandLogoSources").discover(
@@ -1078,21 +1078,62 @@ async function processJob(job, reader, role) {
     }
   }
 }
+// A permitted crawl delay can consume much of the minute-long lease before
+// the second variant request even starts. Keep ownership while reading, with
+// a hard stop so a hung request is still recoverable. Never renew a retired,
+// replaced, paused, or expired lease. Staging uses the same fence.
+async function readWithLease(job, reader) {
+  const deadline = Date.now() + 180000;
+  let timer, renewal, stopped = false;
+  function schedule() {
+    timer = setTimeout(() => {
+      renewal = renew().catch(() => console.warn("Catalogue reader lease renewal deferred."));
+    }, 20000);
+    timer.unref?.();
+  }
+  async function renew() {
+    const now = Date.now();
+    if (now + 60000 > deadline || stopped) return;
+    const { modifiedCount } = await Job.updateOne(
+      { ...fence(job), staged: null },
+      { $set: { leaseUntil: new Date(now + 60000) } },
+    );
+    if (modifiedCount && !stopped) schedule();
+  }
+  schedule();
+  try {
+    await processJob(job, reader, "inventory");
+  } finally {
+    stopped = true;
+    clearTimeout(timer);
+    await renewal;
+  }
+}
 // Production uses independent polling loops. The combined mode also supports
 // deterministic one-page CLI runs without changing lease/transaction rules.
 async function tick(reader, role = "combined") {
   const now = new Date();
-  const due = role !== "pricing" && await Connection.findOne({
-    paused: { $ne: true },
-    nextRun: { $type: "date", $lte: now },
-  }).sort({ nextRun: 1 });
-  if (due) {
-    const scheduled = await enqueue(due._id);
-    if (scheduled && scheduled.mode !== "prepare" && !scheduled.remaining && !scheduled.activeOnly)
-      await Connection.updateOne(
-        { _id: due._id, nextRun: due.nextRun },
-        { $set: { nextRun: null } },
-      );
+  if (role !== "pricing") {
+    const scheduled = { paused: { $ne: true }, nextRun: { $type: "date", $lte: now } };
+    const earliest = filter => Connection.findOne(filter).sort({ nextRun: 1 }).select("nextRun").lean();
+    let due = await earliest(scheduled);
+    if (due) {
+      // An administrator may be preparing or publishing a subset for hours.
+      // Leave its due time intact while scheduling other brands behind it.
+      const blocked = await Job.distinct("connection", {
+        active: true, $or: [{ mode: "prepare" }, { remaining: true }, { activeOnly: true }],
+      });
+      if (blocked.some(id => String(id) === String(due._id)))
+        due = await earliest({ ...scheduled, _id: { $nin: blocked } });
+    }
+    if (due) {
+      const queued = await enqueue(due._id);
+      if (queued && queued.mode !== "prepare" && !queued.remaining && !queued.activeOnly)
+        await Connection.updateOne(
+          { _id: due._id, nextRun: due.nextRun },
+          { $set: { nextRun: null } },
+        );
+    }
   }
   const job = await Job.findOneAndUpdate(
     {
@@ -1115,7 +1156,8 @@ async function tick(reader, role = "combined") {
   );
   if (!job) return false;
   try {
-    await processJob(job, reader, role);
+    if (role === "inventory") await readWithLease(job, reader);
+    else await processJob(job, reader, role);
   } catch (e) {
     await mongoose.connection.transaction(async (session) => {
       const held = await Job.findOne(fence(job)).session(session);

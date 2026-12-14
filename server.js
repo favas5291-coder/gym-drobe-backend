@@ -126,6 +126,10 @@ app.get("/api/health", (req, res) => {
 });
 
 app.use("/api/reminders",reminders.router);
+const shopMetrics = process.env.PARTNER_IMPORT_ENABLED === "true"
+  ? require("./utils/operations/traffic").meter()
+  : null;
+if (shopMetrics) app.use(["/api/products", "/api/brands"], shopMetrics.observe);
 app.use("/api/products", productRoutes);
 if (process.env.PARTNER_IMPORT_ENABLED === "true") {
   app.use("/api/admin/purchasing", require("./routes/purchasing"));
@@ -211,7 +215,7 @@ let stopping = null;
 let shuttingDown = false;
 let marketingRetry = null;
 let stopReminderWorker;
-let stopPartnerWorker, stopPurchasing, stopOperations;
+let stopPartnerWorker, stopPurchasing, stopOperations, stopReviews;
 
 async function initializeMarketing(attempt = 1) {
   if (shuttingDown) return;
@@ -415,6 +419,7 @@ async function boot() {
   if (process.env.PARTNER_IMPORT_ENABLED === "true" && process.env.PARTNER_IMPORT_EMBEDDED === "true") {
     stopPurchasing = require("./utils/purchasing").start();
     stopOperations = require("./utils/operations").start();
+    stopReviews = require("./utils/reviewImports").start();
     stopPartnerWorker = require("./utils/partner/runner").startPartnerWorker();
   }
   stopReminderWorker = require("./utils/reminders/worker").startReminderWorker();
@@ -458,7 +463,7 @@ function shutdown() {
     marketingRetry = null;
   }
 
-  const workersStopped = Promise.all([stopReminderWorker?.(), stopPartnerWorker?.(), stopPurchasing?.(), stopOperations?.()]);
+  const workersStopped = Promise.all([shopMetrics?.stop(), stopReminderWorker?.(), stopPartnerWorker?.(), stopPurchasing?.(), stopOperations?.(), stopReviews?.()]);
   stopMarketingWorker();
 
   stopping = (async () => {

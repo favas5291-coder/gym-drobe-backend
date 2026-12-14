@@ -6,14 +6,16 @@ const { reviewSummaryLookup, publicReviewSummary } = require("./publicReviewSumm
 const { caps, homePlacementPipeline, placedRows } = require("./homeCardPlacements");
 
 const genders = new Set(["men", "women", "unisex"]);
-const accepted = new Set(["view", "limit", "after", "category", "gender", "brand", "placement"]);
+const accepted = new Set(["view", "limit", "after", "page", "category", "gender", "brand", "placement"]);
 
 function invalidRequest() {
   return Object.assign(new Error("Invalid catalogue card filters or cursor."), { status: 400 });
 }
 
 function cardPage(query) {
-  const { placement, after } = query;
+  const { placement, after, page } = query;
+  if (page !== undefined && (placement !== undefined || after !== undefined ||
+      typeof page !== "string" || !/^[1-9]\d{0,4}$/.test(page) || Number(page) > 10000)) throw invalidRequest();
   if (placement !== undefined && (typeof placement !== "string" || !Object.hasOwn(caps, placement) ||
       after !== undefined || query.gender !== undefined || query.category !== undefined || query.brand !== undefined)) throw invalidRequest();
   const limit = query.limit ?? String(placement ? caps[placement] : 8);
@@ -39,7 +41,8 @@ function cardPage(query) {
     if (!parts) throw invalidRequest();
     cursor = { rank: Number(parts[1]), id: new Types.ObjectId(parts[2]) };
   }
-  return { match, limit: Number(limit), cursor, placement };
+  return { match, limit: Number(limit), cursor, placement,
+    ...(page !== undefined ? { offset: (Number(page) - 1) * Number(limit) } : {}) };
 }
 
 // A card carries what the grid displays, including swatch and hover photos.
@@ -59,7 +62,7 @@ const projection = {
   "variantPrices.mrpUnitAmount": 1, "variantPrices.taxInclusive": 1, cardRank: 1,
 };
 
-function catalogueCardPipeline({ match, cursor, limit }) {
+function catalogueCardPipeline({ match, cursor, limit, offset = 0 }) {
   // Product validation and all stock mutations maintain stock as the sum of
   // variant quantities. Match the grid's in-stock first, then featured sort.
   const available = { $and: [{ $ne:["$catalogueOnly",true] }, { $or: [{ $gt: ["$stock", 0] }, { $in: [1, { $ifNull: ["$availabilityOptions.remaining", []] }] }] }, { $ne: ["$stockStatus", "out-of-stock"] }] };
@@ -70,7 +73,9 @@ function catalogueCardPipeline({ match, cursor, limit }) {
     { cardRank: { $lt: cursor.rank } }, { cardRank: cursor.rank, _id: { $gt: cursor.id } },
   ] } });
   stages.push(
-    { $sort: { cardRank: -1, _id: 1 } }, { $limit: limit + 1 }, { $project: projection },
+    { $sort: { cardRank: -1, _id: 1 } }, { $limit: offset + limit + 1 },
+    ...(offset ? [{ $skip: offset }] : []),
+    { $project: projection },
     // Ratings live in the separate reviews collection. Aggregate only the
     // requested rows' numeric summaries, using Review's product index.
     reviewSummaryLookup(),
@@ -84,6 +89,14 @@ async function readCatalogueCards(query) {
     ? await Product.aggregate(homePlacementPipeline(page.placement, projection))
     : await Product.aggregate(catalogueCardPipeline(page)).collation({ locale: "en", strength: 2 });
   const { totals } = result;
+  // A bookmarked last page may have shrunk. Clamp once, without walking all
+  // earlier cursors or fetching their galleries and ratings over the wire.
+  const count = totals[0]?.count || 0;
+  if (page.offset && page.offset >= count && count) {
+    page.offset = Math.floor((count - 1) / page.limit) * page.limit;
+    const [lastPage] = await Product.aggregate(catalogueCardPipeline(page)).collation({ locale: "en", strength: 2 });
+    result.rows = lastPage.rows;
+  }
   const rows = page.placement ? placedRows(result, page.placement, page.limit) : result.rows;
   const more = rows.length > page.limit;
   if (more) rows.pop();
@@ -92,7 +105,7 @@ async function readCatalogueCards(query) {
   const products = rows.map(({ cardRank, summary, ...card }) => ({
     ...customerView(card), id: String(card._id), ...publicReviewSummary(summary),
   }));
-  return { success: true, view: "cards", ...(page.placement ? { placement: page.placement } : {}), count: products.length, total: totals[0]?.count || 0, products, nextCursor };
+  return { success: true, view: "cards", ...(page.offset !== undefined ? { offset: page.offset } : {}), ...(page.placement ? { placement: page.placement } : {}), count: products.length, total: totals[0]?.count || 0, products, nextCursor };
 }
 
 module.exports = { cardProjection: projection, readCatalogueCards, cardPage, catalogueCardPipeline };

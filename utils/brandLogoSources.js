@@ -41,7 +41,10 @@ async function discover(value, read = readPublic) {
   const sources = logoSources(page.buffer.toString(), page.url);
   const candidates = await Promise.all(sources.map(async source => {
     try {
-      const image = await read(source, true);
+      const image = await read(source, true, { types: ["image/jpeg", "image/png", "image/webp", "image/svg+xml"] });
+      if (image.type === "image/svg+xml") {
+        return { source:image.url, ...await require("./brandVector")(image.buffer) };
+      }
       const pipeline = sharp(image.buffer, { limitInputPixels: 12000000 });
       const metadata = await pipeline.metadata();
       if (image.type !== { jpeg:"image/jpeg", png:"image/png", webp:"image/webp" }[metadata.format] || (metadata.pages || 1) > 1) return null;

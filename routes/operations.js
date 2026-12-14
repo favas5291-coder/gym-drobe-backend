@@ -4,6 +4,7 @@ const { protect, adminOnly } = require("../middleware/authMiddleware");
 const { report, ledger, confirm } = require("../utils/operations");
 const { startOf } = require("../utils/operations/ledger");
 const { health } = require("../utils/operations/health");
+const supervisor = require("../utils/operations/supervisor");
 const { Daily, Revision } = require("../models/Operations");
 
 const router = express.Router();
@@ -57,6 +58,10 @@ router.get(
       finance: money.finance,
     };
   }),
+);
+router.get(
+  "/supervisor",
+  read(({ asOf, limit }) => supervisor.history(asOf, limit)),
 );
 router.get(
   "/ledger",

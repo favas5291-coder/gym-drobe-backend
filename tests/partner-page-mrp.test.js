@@ -318,3 +318,42 @@ test("display commitment requires current exact matches and never authorizes che
   raw.pageMrp.matches.pop();
   assert.equal(read().previewStatus.options[0].retailPaise,undefined);
 });
+
+test("typed JSON-LD with same-origin relative links requires the exact SKU, option, price and variant", () => {
+  const variant = product();
+  const url = "/products/hoodie?variant=21";
+  const p = { ...variant, "@type": ["https://schema.org/Product"], url, mrp: 2199,
+    offers: { ...variant.offers, "@type": "https://schema.org/Offer", url } };
+  const read = (overrides) => extract(html({ ...p, ...overrides }), row()).values;
+  assert.deepEqual(read({}), [["21", 2199]]);
+  for (const changed of [
+    { sku: "BLUE-L" }, { url: "/products/another?variant=21" }, { size: "M" },
+    { offers: { ...p.offers, url: "https://other.example" + url } },
+    { offers: { ...p.offers, url: "?variant=22" } },
+    { offers: { ...p.offers, price: 1499 } },
+    { offers: { ...p.offers, "@type": "AggregateOffer" } },
+    { offers: { ...p.offers, validForMemberTier: "Gold" } },
+  ]) assert.deepEqual(read(changed), []);
+});
+
+test("refresh expiring retail evidence first and isolate a missing product page", async () => {
+  const { enrichPrices, fingerprint } = require("../utils/partner/pageMrp");
+  const s = { ...source, syncPrice: true, origin: "https://refresh-mrp.example" };
+  const rows = [1, 2, 3].map(id => shopify({ ...hoodie, id, handle: "item-" + id }, s));
+  const now = Date.now();
+  const cache = new Map(rows.slice(1).map(r => [String(r.id), { pageMrp: {
+    version: 2, checkedAt: now - 86000000, expires: now + (4 - r.id) * 10000,
+    values: [], matches: ["21", "22"], key: fingerprint(r),
+  }}]));
+  const probes = [];
+  await enrichPrices(s, rows, async (_, url) => {
+    if (url.endsWith("robots.txt")) return {buffer: Buffer.from("User-agent: *\nAllow: /")};
+    probes.push(new URL(url).pathname);
+    if (url.endsWith("item-3")) throw Object.assign(Error("missing"), { httpStatus: 404 });
+    return { buffer: Buffer.from("<html></html>") };
+  }, cache);
+  assert.deepEqual(probes, ["/products/item-3", "/products/item-2", "/products/item-1"]);
+  assert.equal(rows[2].pageMrp.expires, now + 10000);
+  assert.ok(rows[2].pageMrp.retryAfter > now);
+  assert.deepEqual(rows[1].pageMrp.matches, []);
+});

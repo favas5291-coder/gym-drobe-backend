@@ -244,4 +244,4 @@ function start() {
   };
 }
 
-module.exports = { start, notify, failures };
+module.exports = { start, notify, failures, collect };

@@ -84,19 +84,31 @@ function extract(html, row, now = Date.now()) {
   const values = new Map(), matches = new Set(), conflicts = new Set();
   const variants = new Map(row.variants.map((v) => [v.sku, v]));
   let expires = now + day;
+  // JSON-LD can use a type array, an absolute schema.org type, or a
+  // relative variant URL. Match the canonical URL exactly after resolution.
+  const type = (node, name) => [node?.["@type"]].flat().some(t =>
+    [name, "https://schema.org/" + name, "http://schema.org/" + name].includes(t));
+  function matchesUrl(link, url) {
+    if (typeof link !== "string" || !link) return false;
+    try {
+      return new URL(link, row.url).href === url;
+    } catch {
+      return false;
+    }
+  }
   function inspect(p) {
-    if (p?.["@type"] !== "Product") return;
+    if (!type(p, "Product")) return;
     const v = variants.get(p.sku);
     if (!v) return;
     const list = [p.offers].flat();
-    if (list.length !== 1 || list[0]?.["@type"] !== "Offer") return;
+    if (list.length !== 1 || !type(list[0], "Offer")) return;
     const offer = list[0];
     // Only recognize a product-scoped declaration by exact public variant
     // URL AND SKU. Ignore recommendations and the default product's price.
     const url = row.url + "?variant=" + v.id;
     if (
-      (p.url || offer.url) !== url ||
-      (offer.url && offer.url !== url) ||
+      !matchesUrl(p.url || offer.url, url) ||
+      (offer.url && !matchesUrl(offer.url, url)) ||
       (offer.sku && offer.sku !== v.sku) ||
       (p.color && p.color !== v.color) ||
       (p.size && p.size !== v.size) ||
@@ -164,15 +176,15 @@ function extract(html, row, now = Date.now()) {
     }
     for (const doc of [json].flat()) {
       for (const node of [doc?.["@graph"] || doc].flat()) {
-        if (node?.["@type"] === "ProductGroup") {
+        if (type(node, "ProductGroup")) {
           if (
             String(node.productGroupID) !== String(row.id) ||
-            node.url !== row.url ||
+            !matchesUrl(node.url, row.url) ||
             !Array.isArray(node.hasVariant)
           )
             continue;
           for (const p of node.hasVariant) inspect(p);
-        } else if (node?.["@type"] === "Product" && node.url === row.url && Array.isArray(node.offers)) {
+        } else if (type(node, "Product") && matchesUrl(node.url, row.url) && Array.isArray(node.offers)) {
           // A parent SKU, description or MRP may belong to the default option only.
           // Bind each child offer to its own SKU and exact variant URL.
           if (restrictedPrice(node)) continue;
@@ -237,12 +249,15 @@ async function enrichPrices(source, rows, reader, cache) {
       /* Leave invalid rows to normal validation. */
     }
   }
-  // Bound the extra crawl per catalogue page. Prefer expiring evidence,
-  // then unvisited rows, then the oldest negative check. Rotate across
-  // worker restarts even when the run interval exceeds the cache lifetime.
-  const priority = (p) =>
-    p.pageMrp?.values?.length ? -day : p.pageMrp?.checkedAt || 0;
-  pending.sort((a, b) => priority(a) - priority(b));
+  // Prioritize the nearest expiry, including retail corroboration that
+  // does not carry an MRP. Use the previous check to break ties so one
+  // broken item cannot monopolize the limited page budget.
+  function priority({pageMrp: proof}) {
+    if (!proof?.values?.length && !proof?.matches?.length) return Infinity;
+    return proof.expires || 0;
+  }
+  pending.sort((a, b) => priority(a) - priority(b) ||
+    (a.pageMrp?.checkedAt || 0) - (b.pageMrp?.checkedAt || 0));
   const budget = source.interval >= 60 ? 3 : source.syncPrice ? 5 : 1;
   for (const row of pending.slice(0, budget)) {
     if (Date.now() - now > 4500) break;
@@ -250,7 +265,7 @@ async function enrichPrices(source, rows, reader, cache) {
       row.pageMrp = await check(row, source, reader);
     } catch (error) {
       // Respect a whole-site throttle before making any further requests.
-      if (error.retryAfterMs != null) throw error;
+      if (error.retryAfterMs != null || error.httpStatus === 429) throw error;
       row.pageMrp = {
         ...(row.pageMrp || {
           key: fingerprint(row),
@@ -259,7 +274,9 @@ async function enrichPrices(source, rows, reader, cache) {
         }),
         retryAfter: now + 3600000,
       };
-      break;
+      // Move past a single missing or prohibited URL. A site-wide
+      // network or permissions error stops probing this source.
+      if (![404, 410].includes(error.httpStatus) && error.code !== "ROBOTS_DENIED") break;
     }
   }
 }

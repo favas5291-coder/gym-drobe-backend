@@ -202,7 +202,7 @@ function reconcile(
           ? estimatedContribution
           : null
       : null;
-  if (estimatedContribution != null && estimatedContribution < 0)
+  if ((realizedContribution ?? estimatedContribution) < 0)
     issues.push("Negative contribution");
 
   return {
@@ -227,6 +227,9 @@ function reconcile(
     shipping,
     expenses,
     automaticPurchase,
+    manualPurchase: purchased && !automatic.length,
+    paymentMismatch: !reconciled,
+    refundOpen,
     // Supplier settlement obligations and direct purchase costs are distinct.
     settlementPending: total(settlements.map((s) => s.pendingAmount)),
     settlementOutstanding: total(
@@ -303,6 +306,10 @@ function summary() {
     counts: {
       reconciledOrders: 0,
       automaticPurchase: 0,
+      manualPurchase: 0,
+      paymentMismatch: 0,
+      refundOpen: 0,
+      negativeContribution: 0,
       orders: 0,
       purchased: 0,
       delivered: 0,
@@ -322,12 +329,17 @@ function accumulate({ finance, counts }, entry) {
   counts.orders++;
   for (const name of [
     "automaticPurchase",
+    "manualPurchase",
+    "refundOpen",
+    "paymentMismatch",
     "purchased",
     "delivered",
     "cancelled",
     "unresolvedCosts",
   ])
     if (entry[name]) counts[name]++;
+  if ((entry.realizedContribution ?? entry.estimatedContribution) < 0)
+    counts.negativeContribution++;
   if (entry.returned) counts.returns++;
   if (entry.reasons.length) counts.attention++;
   if (Number.isSafeInteger(entry.realizedContribution)) {
