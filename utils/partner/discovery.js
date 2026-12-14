@@ -109,7 +109,10 @@ async function product(source, url, reader, state) {
     ["text/html", "application/xhtml+xml"],
     reader,
   );
-  return structured(response.buffer.toString(), url);
+  const html = response.buffer.toString();
+  const rows = structured(html, url);
+  if (rows.length || (response.url && response.url !== url)) return rows;
+  return require("./renderedPage").inspect(html, url, source, structured);
 }
 
 // A v2 private scan stored counts instead of rejected URLs. When all

@@ -43,7 +43,10 @@ async function collectionPage(source, state, reader, structured) {
     throw Error(
       "Collection traversal limit reached. Connect a paginated partner feed.",
     );
-  const rows = structured(html, url);
+  let rows = structured(html, url);
+  if (!rows.length && (!result.url || result.url === url) &&
+    /\/(?:products?|p)\/[^/]+\/?$/i.test(new URL(url).pathname))
+    rows = await require("./renderedPage").inspect(html, url, source, structured);
   if (!state.pending.length && state.seen.length === 1 && !rows.length)
     throw Error(
       "No product sitemap or accessible collection links. Connect an authorized product feed.",

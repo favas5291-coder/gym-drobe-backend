@@ -288,3 +288,30 @@ test("capacity labels keep the original decimal and stock selection", () => {
   assert.equal(row.variants[0].size, "1․2 L");
   assert.equal(row.variants[4].availability, false);
 });
+
+test("headless MRP evidence stays with its SKU, while a product declaration covers the product", () => {
+  const { resolve } = require("../utils/partner/mrp");
+  const resolvePage = (fn) =>
+    resolve(parse(render(fn), url, source), source).variants.map((v) => v.mrp);
+  assert.deepEqual(
+    resolvePage((p, d) => {
+      d.offers.maximumRetailPrice = { amount: "1299", currencyCode: "INR" };
+      p.options[0].optionValues[1].firstSelectableVariant.metafields = {
+        nodes: [{ key: "manufacturer_mrp", value: "1399" }],
+      };
+      p.options[0].optionValues[2].firstSelectableVariant.compareAtPrice = {
+        amount: "1599",
+        currencyCode: "INR",
+      };
+    }),
+    [1299, 1399, undefined, undefined, undefined],
+  );
+  assert.deepEqual(
+    resolvePage((p) => (p.maximum_retail_price = "₹1,899")),
+    Array(5).fill(1899),
+  );
+  assert.throws(
+    () => resolvePage((p) => (p.mrp = { amount: "100", currencyCode: "USD" })),
+    /Cannot verify/,
+  );
+});
