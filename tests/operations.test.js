@@ -70,6 +70,8 @@ test("realized contribution requires payment, supplier costs, confirmed expenses
   assert.equal(total.finance.reconciledContribution, 2400);
   assert.equal(total.counts.reconciledOrders, 1);
   assert.equal(total.counts.purchased, 1);
+  assert.equal(total.counts.manualPurchase, 1);
+  assert.equal(total.counts.automaticPurchase, 0);
   assert.equal(total.counts.delivered, 2);
 });
 
@@ -88,7 +90,14 @@ test("confirmed breakdown replaces the grouped expense exactly once and counts s
       .realizedContribution,
     -7600,
   );
+  const risk = summary();
+  const loss = reconcile(refunded, [line], { ...receipt, reimbursementPaise: 169900 });
+  accumulate(risk, loss);
+  assert.equal(risk.counts.negativeContribution, 1);
+  assert.ok(loss.reasons.includes("Negative contribution"));
   const pending = reconcile({ ...base, refund: { status: "pending" } }, [line]);
+  accumulate(risk, pending);
+  assert.equal(risk.counts.refundOpen, 1);
   assert.equal(pending.realizedContribution, null);
   assert.equal(reconcile({ ...base, status: "cancelled" }, [line]).sales, 0);
 });
