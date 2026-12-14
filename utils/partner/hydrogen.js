@@ -156,19 +156,45 @@ function decode(html, url, source) {
           (selected.availableForSale ? "InStock" : "OutOfStock"),
     "price match",
   );
-  // A single axis lets us enumerate every option. Adjacent variants alone are
-  // not a complete cross-product when several independent selectors exist.
+  // A fixed pack/style is safe only when every selected combination
+  // explicitly carries it. Adjacent options cannot prove a size × colour grid.
   const axis = p.options?.[0],
     options = axis?.optionValues;
   verify(
-    p.options?.length === 1 &&
-      /^(size|colou?r|title)$/i.test(axis.name) &&
+    (p.options?.length === 1 || p.options?.length === 2) &&
+      /^(size|colou?r|title|capacity|volume|pack size|net weight|weight|length)$/i.test(
+        axis.name,
+      ) &&
       Array.isArray(options) &&
       options.length &&
       options.length <= 250,
     "variant axis",
   );
-  const color = /^colou?r$/i.test(axis.name) ? "" : p.colorName?.value?.trim();
+  const second = p.options[1];
+  const fixed = second?.optionValues?.[0];
+  if (p.options.length === 2) {
+    verify(
+      /^size$/i.test(axis.name) &&
+        /^(style|colou?r)$/i.test(second?.name) &&
+        Array.isArray(second.optionValues) &&
+        second.optionValues.length === 1 &&
+        typeof fixed?.name === "string" &&
+        fixed.name.trim() &&
+        options.some(
+          (o) =>
+            o?.firstSelectableVariant?.id === fixed.firstSelectableVariant?.id,
+        ),
+      "variant axis",
+    );
+  }
+  const color = second
+    ? /^colou?r$/i.test(second.name)
+      ? fixed.name
+      : ""
+    : /^colou?r$/i.test(axis.name)
+      ? ""
+      : p.colorName?.value?.trim();
+  const extraName = second?.name || (color ? "Color" : "");
   const images = p.images?.nodes;
   verify(
     Array.isArray(images) &&
@@ -183,7 +209,10 @@ function decode(html, url, source) {
       v?.product?.handle === p.handle &&
         typeof opt.name === "string" &&
         opt.name.trim() &&
-        v.selectedOptions?.length === 1 &&
+        v.selectedOptions?.length === p.options.length &&
+        (!second ||
+          (v.selectedOptions[1]?.name === second.name &&
+            v.selectedOptions[1]?.value === fixed.name)) &&
         v.selectedOptions[0]?.name === axis.name &&
         v.selectedOptions[0]?.value === opt.name &&
         typeof v.availableForSale === "boolean" &&
@@ -208,7 +237,7 @@ function decode(html, url, source) {
       price: v.price.amount,
       available: v.availableForSale,
       option1: opt.name,
-      option2: color,
+      option2: fixed?.name || color,
       featured_image: v.image?.url ? { src: v.image.url } : undefined,
       compare_at_price:
         v.compareAtPrice?.currencyCode === "INR"
@@ -230,7 +259,10 @@ function decode(html, url, source) {
       vendor: p.vendor,
       body_html: p.description,
       product_type: p.productType,
-      options: [{ name: axis.name }, ...(color ? [{ name: "Color" }] : [])],
+      options: [
+        { name: axis.name },
+        ...(extraName ? [{ name: extraName }] : []),
+      ],
       variants,
       images: images.map((i) => ({ src: i.url, alt: i.altText })),
       collections: p.collections?.nodes,

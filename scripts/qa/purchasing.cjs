@@ -137,6 +137,8 @@ async function order(brands) {
     orderNumber,
     createdAt: new Date(),
     status: "confirmed",
+    deliveryMethod: "standard",
+    delivery: { method: "standard" },
     metadata: { demo: false, inventoryReserved: true },
     cancellation: { status: "not-cancelled" },
     returnRequest: { status: "not-requested" },
@@ -219,9 +221,121 @@ const states = async (o) =>
   Promise.all(
     o.lines.map(async (l) => (await Attempt.findById(l).lean())?.status),
   );
+async function checkRisk() {
+  const { checkHistory } = require("../../utils/purchasing/history");
+  const brand = await fixture("Review checks");
+  await approve(brand, { ...config, dailyPaise: 1000000 });
+  const start = submissions.length;
+  const quoteStart = quotes.length;
+  const pending = async () => {
+    const entry = await order([brand]);
+    return Order.collection.findOne({ _id: entry.id });
+  };
+  const previous = (current, other = {}) =>
+    Order.collection.insertOne({
+      _id: id(),
+      user: current.user,
+      checkoutToken: randomUUID(),
+      orderNumber: randomUUID(),
+      createdAt: new Date(current.createdAt - 60_000),
+      status: "confirmed",
+      metadata: { demo: false },
+      pricing: current.pricing,
+      payment: { method: "razorpay", status: "paid" },
+      items: current.items,
+      ...other,
+    });
+  const duplicate = await pending();
+  await previous(duplicate);
+  const doublePayment = await pending();
+  await previous(doublePayment, {
+    user: id(),
+    payment: {
+      razorpayOrderId: "order_different",
+      razorpayPaymentId: doublePayment.payment.razorpayPaymentId,
+    },
+  });
+  const cancelled = await pending();
+  const byCustomer = {
+    status: "cancelled",
+    cancellation: { status: "cancelled" },
+    tracking: {
+      events: [
+        { status: "cancelled", description: "Order cancelled by customer." },
+      ],
+    },
+  };
+  for (let i = 0; i < 3; i++) await previous(cancelled, byCustomer);
+  const delivery = await pending();
+  const failed = {
+    status: "shipped",
+    payment: { method: "cod" },
+    tracking: { exception: { type: "delivery-attempt-failed" } },
+  };
+  await previous(delivery, failed);
+  await previous(delivery, {
+    status: "out-for-delivery",
+    payment: { method: "cod-partial" },
+    directShipments: [{ status: "delivery-failed" }],
+  });
+  const express = await pending();
+  await Order.collection.updateOne(
+    { _id: express._id },
+    { $set: { deliveryMethod: "express" } },
+  );
+  await worker.tick();
+  for (const [current, reason] of [
+    [duplicate, /same basket/],
+    [doublePayment, /duplicate provider/],
+    [cancelled, /customer cancellations/],
+    [delivery, /COD delivery/],
+    [express, /delivery service/],
+  ]) {
+    const a = await Attempt.findOne({ order: current._id });
+    assert.equal(a.status, "review");
+    assert.match(a.reason, reason);
+  }
+  assert.equal(submissions.length, start);
+  assert.equal(quotes.length, quoteStart);
+
+  const normal = await pending();
+  await previous(normal, { items: [{ ...normal.items[0], quantity: 2 }] });
+  await previous(normal, {
+    createdAt: new Date(normal.createdAt - 11 * 60_000),
+  });
+  await previous(normal, {
+    items: [{ ...normal.items[0], selectedColor: "Red" }],
+  });
+  await previous(normal, { user: id() });
+  await previous(normal, { metadata: { demo: true } });
+  await previous(normal, byCustomer);
+  await previous(normal, byCustomer);
+  await previous(normal, { ...byCustomer, createdAt: new Date(0) });
+  await previous(normal, { ...byCustomer, tracking: { events: [] } });
+  await previous(normal, failed);
+  await previous(normal, { ...failed, status: "delivered" });
+  await worker.tick();
+  assert.equal(
+    (await Attempt.findOne({ order: normal._id })).status,
+    "purchased",
+  );
+  assert.equal(submissions.length, start + 1);
+  const guest = { ...normal, user: null, guestSession: id() };
+  await previous(guest, { guestSession: id() });
+  await checkHistory(guest);
+  await previous(guest, { guestSession: guest.guestSession });
+  await assert.rejects(checkHistory(guest), /same basket/);
+  await checkHistory({ ...guest, guestSession: null });
+  console.log(
+    "PASS payment replay, same basket, delivery terms, cancellation and COD reviews, quantity and session isolation",
+  );
+}
+
 async function run() {
   await m.connect(
-    "mongodb://127.0.0.1:" + Number(process.env.PARTNER_TEST_PORT || 27157) + "/purchasing_qa_" +
+    "mongodb://127.0.0.1:" +
+      Number(process.env.PARTNER_TEST_PORT || 27157) +
+      "/purchasing_qa_" +
       op.replaceAll("-", "") +
       "?directConnection=true",
     { serverSelectionTimeoutMS: 5000 },
@@ -445,6 +559,9 @@ async function run() {
     console.log(
       "PASS removed administrator, account change, last-moment emergency stop and no retry on unknown receipt",
     );
+    beforeSend = async () => {};
+    await policy.pause(false, token);
+    await checkRisk();
   } finally {
     if (server) server.close();
     await m.connection.dropDatabase();

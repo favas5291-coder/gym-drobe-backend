@@ -174,3 +174,117 @@ test("replay legacy all-404 cursor once, then skip unsupported Ajax URLs and rep
     (e) => e.discoverySummary?.discoverySkipped === 2,
   );
 });
+test("a confirmed fixed style retains its pack label without guessing variant combinations", () => {
+  function pack(p) {
+    const options = p.options[0].optionValues;
+    for (const opt of options)
+      opt.firstSelectableVariant.selectedOptions.push({
+        name: "Style",
+        value: "Pack of 3",
+      });
+    p.options.push({
+      name: "Style",
+      optionValues: [
+        {
+          name: "Pack of 3",
+          firstSelectableVariant: options[0].firstSelectableVariant,
+        },
+      ],
+    });
+  }
+  const row = parse(render(pack), url, source);
+  assert.deepEqual(row.optionNames, ["size", "style"]);
+  assert.equal(row.variants.length, 5);
+  assert.equal(row.variants[4].color, "Pack of 3");
+  assert.equal(row.variants[4].availability, false);
+  for (const change of [
+    (p) => p.options[1].optionValues.push({ name: "Pack of 2" }),
+    (p) =>
+      (p.options[0].optionValues[1].firstSelectableVariant.selectedOptions[1].value =
+        "Pack of 4"),
+    (p) => (p.options[1].optionValues[0].firstSelectableVariant = null),
+  ])
+    assert.throws(
+      () =>
+        parse(
+          render((p) => {
+            pack(p);
+            change(p);
+          }),
+          url,
+          source,
+        ),
+      /Cannot verify variant/,
+    );
+});
+
+test("a private v2 scan can revisit missed option combinations once without repeating saved products", async () => {
+  const { upgradeCursor } = require("../utils/partner/discovery");
+  const known = source.origin + "/products/known";
+  const sitemapUrl = source.origin + "/sitemap.xml";
+  const state = {
+    pageFormats: 2,
+    hydrogen: true,
+    seen: [sitemapUrl],
+    maps: [],
+    checked: 2,
+    found: 1,
+    skipped: 1,
+    reasons: { variant: 1 },
+  };
+  const job = {
+    cursor: JSON.stringify(state),
+    discovered: 1,
+    discoveryMethod: "sitemap",
+  };
+  const partner = { ...source, awaitingPublication: true };
+  const cursor = await upgradeCursor(partner, job, async () => [known]);
+  const batch = await sitemap(partner, cursor, async (_, address) => {
+    if (address.endsWith("robots.txt")) return { buffer: Buffer.from("") };
+    if (address === sitemapUrl)
+      return {
+        buffer: Buffer.from(
+          "<urlset><url><loc>" +
+            known +
+            "</loc></url><url><loc>" +
+            url +
+            "</loc></url></urlset>",
+        ),
+      };
+    assert.equal(address, url);
+    return { buffer: Buffer.from(render()) };
+  });
+  assert.equal(batch.rows.length, 1);
+  assert.equal(batch.total, 2);
+  assert.equal(batch.skipped, 0);
+  assert.equal(await upgradeCursor(source, job, assert.fail), job.cursor);
+  const restricted = JSON.stringify({
+    ...state,
+    checked: 3,
+    skipped: 2,
+    reasons: { variant: 1, policy: 1 },
+  });
+  assert.equal(
+    await upgradeCursor(partner, { ...job, cursor: restricted }, assert.fail),
+    restricted,
+  );
+});
+test("capacity labels keep the original decimal and stock selection", () => {
+  const row = parse(
+    render((p) => {
+      const axis = p.options[0];
+      axis.name = "Capacity";
+      axis.optionValues.forEach((o, i) => {
+        o.name = i + 1 + ".2 L";
+        o.firstSelectableVariant.selectedOptions = [
+          { name: "Capacity", value: o.name },
+        ];
+      });
+    }),
+    url,
+    source,
+  );
+  assert.deepEqual(row.optionNames, ["capacity", "color"]);
+  assert.equal(row.variants[0].size, "1․2 L");
+  assert.equal(row.variants[4].availability, false);
+});

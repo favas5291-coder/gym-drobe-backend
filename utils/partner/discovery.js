@@ -112,12 +112,36 @@ async function product(source, url, reader, state) {
   return structured(response.buffer.toString(), url);
 }
 
+// A v2 private scan stored counts instead of rejected URLs. When all
+// skipped pages were option/product-type mismatches, rebuild the remaining
+// work from the permitted sitemap, keeping every already imported URL.
+// Never replay access denials, throttles, or a partially committed page.
+async function upgradeCursor(source, job, readCompleted) {
+  const cursor = job.cursor;
+  if (!source.awaitingPublication || job.discoveryMethod !== "sitemap" ||
+      source.platform !== "shopify" || job.failed || !cursor?.startsWith("{"))
+    return cursor;
+  const state = JSON.parse(cursor);
+  if (state.pageFormats !== 2 || !state.hydrogen || !state.reasons?.variant ||
+      state.maps?.length || !state.seen?.length || state.seen.length > 20 ||
+      state.checked !== state.found + state.skipped || state.found !== job.discovered ||
+      state.skipped !== state.reasons.variant + (state.reasons.specialProduct || 0) ||
+      state.found > 5000) return cursor;
+  const done = await readCompleted();
+  if (done.length !== state.found || new Set(done).size !== state.found ||
+      !done.every(url => typeof url === "string" && url.startsWith(source.origin + "/products/")))
+    return cursor;
+  return JSON.stringify({
+    pageFormats: 3, hydrogen: true, maps: [state.seen[0]], seen: [],
+    done, checked: 0, pages: state.pages || [], found: state.found, skipped: 0, reasons: {},
+  });
+}
 async function sitemap(source, cursor, reader) {
   const { structured } = require("./adapters");
   const state = cursor
     ? JSON.parse(cursor)
     : {
-        pageFormats: 2,
+        pageFormats: 3,
         maps: [
           secureUrl(
             source.platform === "bigcommerce"
@@ -259,4 +283,4 @@ async function sitemap(source, cursor, reader) {
     next: more ? JSON.stringify(state) : null,
   };
 }
-module.exports = { sitemap, unavailable, locations, xml };
+module.exports = { upgradeCursor, sitemap, unavailable, locations, xml };

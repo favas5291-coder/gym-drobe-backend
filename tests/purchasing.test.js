@@ -53,6 +53,8 @@ const listing = {
 };
 const order = {
   status: "confirmed",
+  deliveryMethod: "standard",
+  delivery: { method: "standard" },
   metadata: { demo: false, inventoryReserved: true },
   refund: { status: "not-requested", submissionState: "not-started" },
   returnRequest: { status: "not-requested" },
@@ -156,6 +158,23 @@ test("Order facts must be reconciled, eligible, fresh and reserved", () => {
     { payment: { ...order.payment, verifiedAt: new Date(0) } },
     { payment: { ...order.payment, amountDue: 1 } },
     { shippingAddress: { ...order.shippingAddress, pincode: "123" } },
+    { shippingAddress: { ...order.shippingAddress, addressLine: "*****" } },
+    { shippingAddress: { ...order.shippingAddress, city: "-" } },
+    { shippingAddress: { ...order.shippingAddress, state: "!" } },
+    { deliveryMethod: "express" },
+    { delivery: { method: "express" } },
+    {
+      shippingSnapshot: {
+        destinationPincode: "654321",
+        paymentMethod: "razorpay",
+      },
+    },
+    {
+      shippingSnapshot: {
+        destinationPincode: "123456",
+        paymentMethod: "cod-partial",
+      },
+    },
   ])
     assert.throws(() =>
       prepare({ ...order, ...change }, line, source, listing),
@@ -272,4 +291,39 @@ test("An uncertain purchase is never manually actionable and overdue shipping is
     ).urgent,
     true,
   );
+});
+test("Address checks support Indian languages and matching delivery snapshots", () => {
+  const { address } = prepare(
+    {
+      ...order,
+      shippingSnapshot: {
+        destinationPincode: "123456",
+        paymentMethod: "razorpay",
+      },
+      shippingAddress: {
+        ...order.shippingAddress,
+        fullName: "അനു",
+        addressLine: "വീട് 12",
+        city: "കൊച്ചി",
+        state: "കേരളം",
+      },
+    },
+    line,
+    source,
+    listing,
+  );
+  assert.equal(address.city, "കൊച്ചി");
+});
+
+test("Duplicate review uses exact variants and quantities and skips unknown buyers", async () => {
+  const { checkHistory, cart } = require("../utils/purchasing/history");
+  const one = order.items[0];
+  const pair = { ...one, quantity: 2 };
+  const blue = { ...one, selectedColor: "Navy" };
+  assert.notEqual(cart([one]), cart([pair]));
+  assert.notEqual(cart([one]), cart([blue]));
+  assert.notEqual(cart([pair]), cart([one, one]));
+  assert.equal(cart([one, blue]), cart([blue, one]));
+  assert.equal(cart([]), null);
+  await checkHistory({ ...order, user: null, guestSession: null });
 });

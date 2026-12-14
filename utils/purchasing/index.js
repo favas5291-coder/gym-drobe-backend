@@ -9,6 +9,7 @@ const User = require("../../models/User");
 const { settings, inScope, transaction } = require("./policy");
 const { check, day, key, prepare, validateQuote, receipt } = require("./rules");
 const vendors = require("./adapter");
+const { checkHistory } = require("./history");
 
 const waiting = "Awaiting purchase",
   locked = "Automatic purchasing",
@@ -211,9 +212,13 @@ async function evidence(attempt, policy, session = null) {
 
   const duplicate = await Order.exists({
     _id: { $ne: order._id },
-    "payment.razorpayOrderId": order.payment.razorpayOrderId,
+    $or: [
+      { "payment.razorpayOrderId": order.payment.razorpayOrderId },
+      { "payment.razorpayPaymentId": order.payment.razorpayPaymentId },
+    ],
   }).session(session);
   check(!duplicate, "Review duplicate provider payment reference.");
+  await checkHistory(order, session);
   return { adapter, order, data: { ...ready, reference: attempt.reference } };
 }
 async function reserve(attempt, policy, input, quote) {

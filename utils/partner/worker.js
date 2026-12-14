@@ -699,7 +699,9 @@ async function processJob(job, reader, role) {
     }
     const data = job.existingOnly ? await checkedPage(job) : await adapters.page(
       source,
-      job.cursor,
+      await require("./discovery").upgradeCursor(source, job, () =>
+        Listing.distinct("canonical", { connection: source._id, lastSeen: job._id }),
+      ),
       reader,
       job.mode === "sync" && !job.page && !source.autoOffers && !source.mrpPolicy &&
       !source.releaseWhenReady && !source.pendingSync
