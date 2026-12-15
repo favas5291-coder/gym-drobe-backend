@@ -52,6 +52,13 @@ function overdue(source, now) {
 
 // Use the source's observation time. A supervisor reading yesterday's
 // record twice is not evidence of a second successful supplier check.
+function mrpObservation(page, now) {
+  if (!["missing", "evidence", "conflict"].includes(page?.outcome) ||
+      !Number.isSafeInteger(page.checkedAt) || page.checkedAt <= 0 ||
+      page.checkedAt > +now || page.attemptedAt > page.checkedAt) return null;
+  return new Date(page.checkedAt);
+}
+
 async function readCatalogue(work, now) {
   const sources = await Connection.find().select(
     "brand name createdAt syncPrice syncStock interval paused lastSuccess lastStockSync lastPriceSync nextRun repairEnabled failures lastError"
@@ -77,7 +84,7 @@ async function readCatalogue(work, now) {
     $or: [{ publicationState: { $in: ["blocked", "approval"] } }, { mrpMissing: true },
       { verificationError: { $gt: "" } }, { problem: { $gt: "" } }],
   }).select("connection problem publicationState mrpMissing lastVerified product verificationError " +
-    "source.pageMrp.outcome source.pageMrp.checkedAt source.pageMrp.values source.variants.id")
+    "source.pageMrp.outcome source.pageMrp.attemptedAt source.pageMrp.checkedAt source.pageMrp.values source.variants.id")
     .sort({ _id: 1 }).maxTimeMS(12000).lean().cursor({ batchSize: 250 });
   for await (const row of rows) {
     const source = connections.get(String(row.connection));
@@ -87,20 +94,23 @@ async function readCatalogue(work, now) {
     group.listings.push(String(row._id));
     group.impact++;
     const page = row.source?.pageMrp;
-    const pageTime = Number.isFinite(page?.checkedAt) ? new Date(page.checkedAt) : null;
-    const at = code === "mrp" ? pageTime || source.lastPriceSync : row.lastVerified;
+    const at = code === "mrp" ? mrpObservation(page, now) : row.lastVerified;
     // A group completes its next pass only when its oldest page has advanced.
     if (at && at <= now && (!group.observedAt || at < group.observedAt)) group.observedAt = at;
     if (code === "mrp" && (!at || at > now)) group.incomplete = true;
     if (code === "mrp") {
       group.parts.push(hash([row._id, row.source?.variants?.map(v => v.id), page?.values]));
-      if (page?.outcome === "failed") group.incomplete = true;
     }
   }
   for (const row of work.values()) {
     if (!row.connection) continue;
-    row.signature = hash([row.listings, row.parts]);
-    if (row.incomplete) row.observedAt = null;
+    // Re-baseline legacy MRP counters once, since they included general price syncs.
+    row.signature = row.code === "mrp" ? hash(["page-v1", row.listings, row.parts]) :
+      hash([row.listings, row.parts]);
+    if (row.incomplete) {
+      row.observedAt = null;
+      row.action = "Official page verification is incomplete. Review source coverage and retry permitted checks.";
+    }
     delete row.incomplete;
     delete row.parts;
   }
@@ -182,7 +192,7 @@ async function plan(groups, responsibilities, now, verify = verifyListing) {
     let attempts = 0;
     const eligible = pending.length && source && !source.paused &&
       (!prior?.nextTry || +prior.nextTry <= +now);
-    if (eligible && groups.paymentsHealthy !== false) {
+    if (eligible && groups.paymentsHealthy === true && budget > 0) {
       const limit = Math.min(pending.length, budget);
       for (let i = 0; i < limit && Date.now() < cutoff; i++) {
         const listing = pending.shift();
@@ -196,6 +206,7 @@ async function plan(groups, responsibilities, now, verify = verifyListing) {
     let verified = !current && prior?.state === "verifying" && !pending.length;
     if (key.connection && (!source || source.paused)) verified = false;
     if (key.code === "delayed" && !(source?.lastSuccess > prior?.lastSeen)) verified = false;
+    if (key.connection && key.code !== "delayed" && groups.paymentsHealthy !== true) verified = false;
     if (["checkout", "quality"].includes(key.code) &&
         (!(groups.qualityCheckedAt > prior?.lastSeen) || groups.checkoutDefects !== 0)) verified = false;
     if (key.code === "payments" && !groups.paymentsHealthy) verified = false;
@@ -234,7 +245,8 @@ async function persist(updates, now, session) {
     writes.push({ replaceOne: { filter: { _id: next._id }, replacement: next, upsert: true } });
     if (!prior || prior.state !== next.state || prior.owner !== next.owner ||
         prior.impact !== next.impact || prior.signature !== next.signature ||
-        prior.escalated !== next.escalated || prior.attempts !== next.attempts) {
+        prior.escalated !== next.escalated || prior.action !== next.action ||
+        (prior.attempts !== next.attempts && next.code !== "mrp")) {
       events.push({ caseId: next._id, at: now, role: next.role, owner: next.owner,
         state: next.state, impact: next.impact, escalated: next.escalated && !prior?.escalated,
         opened: !prior, reopened: next.reopens > (prior?.reopens || 0), verified: next.state === "resolved" });
@@ -274,16 +286,21 @@ async function summary(now, roles = []) {
   ]);
   const asOf = latest?.lastWork || null;
   const open = tasks.filter(t => t.state !== "resolved");
+  const stale = !asOf || asOf > now || now - asOf > 6 * minute;
   const heads = ids.map(id => {
-    const signal = roles.find(r => r.id === (id === "checkout" ? "quality" : id));
     const assigned = open.filter(t => t.role === id);
+    // Only a committed dispatcher pass proves that the activation lead ran.
+    const signal = id === "activation" ? {
+      status: stale ? "No recent signal" : assigned.length ? "Needs review" : "Active",
+      lastWork: asOf, action: "Monitor eligibility and independently verify recovered listings.",
+    } : roles.find(r => r.id === (id === "checkout" ? "quality" : id));
     return { id, ...team(id), status: signal?.status || "No recent signal",
       lastWork: signal?.lastWork || null, open: assigned.length,
       overdue: assigned.filter(t => t.dueAt <= now).length,
       verified24h: events.filter(e => e.role === id && e.verified).length,
       action: assigned.length ? present(assigned[0]).action : signal?.action };
   });
-  return { asOf, stale: !asOf || now - asOf > 6 * minute, heads,
+  return { asOf, stale, heads,
     cases: tasks.map(present), open: open.length,
     overdue: open.filter(t => t.dueAt <= now).length,
     verified24h: events.filter(e => e.verified).length,
@@ -301,4 +318,4 @@ async function metrics(range) {
   return row || { caseOpened: 0, caseVerified: 0, caseReopened: 0, caseEscalated: 0 };
 }
 
-module.exports = { plan, persist, summary, metrics, restore, verifyListing, signals, overdue };
+module.exports = { plan, persist, summary, metrics, restore, verifyListing, signals, overdue, mrpObservation };

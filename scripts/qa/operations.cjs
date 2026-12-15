@@ -124,10 +124,12 @@ async function run() {
     assert.equal(dash.roles.length, 18);
     assert.equal(dash.dispatch.stale, true);
     assert.equal(dash.dispatch.asOf, null);
-    assert.equal(ids.length, 19);
+    assert.equal(ids.length, 20);
     assert.deepEqual(dash.dispatch.heads.map(h => h.id), ids);
     for (const head of dash.dispatch.heads) {
-      const signal = dash.roles.find(role => role.id === (head.id === "checkout" ? "quality" : head.id));
+      const signal = head.id === "activation"
+        ? { status: "No recent signal", lastWork: dash.dispatch.asOf }
+        : dash.roles.find(role => role.id === (head.id === "checkout" ? "quality" : head.id));
       assert.ok(signal, "Expected a health source for " + head.id);
       assert.equal(head.status, signal.status, "Do not invent an active " + head.id + " worker");
       assert.equal(head.lastWork, signal.lastWork);
@@ -206,9 +208,9 @@ async function run() {
     assert.equal(dispatch.heads.reduce((sum, head) => sum + head.open, 0), dispatch.open);
     const mrp = dispatch.cases.find(row => row.id === "mrp:" + connection);
     assert.equal(mrp.brand, "Motion Supply");
-    assert.equal(mrp.owner, team("pricing").lead);
+    assert.equal(mrp.owner, team("activation").lead);
     assert.equal(mrp.impact, 1);
-    assert.equal(mrp.checks, 1);
+    assert.equal(mrp.checks, 0, "A completed price sync cannot stand in for an official page check");
     assert.equal(mrp.state, "assigned");
     assert.doesNotMatch(JSON.stringify(dispatch), /"(?:listings|pending|signature|credential|token)":/);
     assert.equal(health.quality.checked, 3);
@@ -305,7 +307,7 @@ async function run() {
     assert.equal((await api("/founder")).unread, 0);
     await require("./communication-check.cjs")(server, customer, admin, order);
     console.log(
-      "PASS operations access, demo isolation, eighteen health signals, nineteen department leads, private case membership, checkout inspection, supervisor recovery fences, API metrics, overlapping leases, receipt evidence, revision replay, stale costs and privacy.",
+      "PASS operations access, demo isolation, eighteen health signals, twenty department leads, private case membership, checkout inspection, supervisor recovery fences, API metrics, overlapping leases, receipt evidence, revision replay, stale costs and privacy.",
     );
   } finally {
     if (server) server.close();

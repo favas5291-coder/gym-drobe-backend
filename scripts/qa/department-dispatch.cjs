@@ -27,7 +27,7 @@ const fakeQuote = (price = 1199) => async ({ items: [line] }) => ({
 });
 
 async function pass(now, verify = async () => { throw Error("No quote supplied"); }, rollback = false) {
-  const plan = await dispatch.plan({}, {}, now, verify);
+  const plan = await dispatch.plan({ paymentsHealthy: true }, {}, now, verify);
   let result;
   await mongoose.connection.transaction(async session => {
     result = await dispatch.persist(plan, now, session);
@@ -47,7 +47,7 @@ async function evidence() {
   })));
   await pass(at(1));
   const assigned = await read();
-  assert.equal(assigned.owner, team("pricing").lead);
+  assert.equal(assigned.owner, team("activation").lead);
   assert.equal(assigned.state, "assigned");
   assert.equal(assigned.checks, 1);
   assert.equal(assigned.impact, 2);
@@ -69,15 +69,18 @@ async function evidence() {
   const summary = await dispatch.summary(at(11));
   assert.equal(summary.stale, false);
   assert.equal(summary.cases[0].state, "evidence");
-  assert.equal(summary.heads.find(head => head.id === "pricing").open, 1);
-  assert.ok(summary.heads.every(head => head.status === "No recent signal"));
+  assert.equal(summary.heads.find(head => head.id === "activation").open, 1);
+  assert.ok(summary.heads.filter(head => head.id !== "activation").every(head => head.status === "No recent signal"));
+  const activation = summary.heads.find(head => head.id === "activation");
+  assert.equal(activation.status, "Needs review");
+  assert.equal(+activation.lastWork, +at(11));
   assert.doesNotMatch(JSON.stringify(summary), /private-token|"(?:listings|pending|signature)":/);
   assert.equal((await dispatch.summary(at(18))).stale, true);
   assert.equal(await Task.countDocuments({ connection: String(brand._id) }), 1);
   assert.equal((await read()).checks, 2);
   await pass(at(1442));
   const overdue = await read();
-  assert.equal(overdue.owner, team("pricing").backup);
+  assert.equal(overdue.owner, team("activation").backup);
   assert.equal(overdue.escalated, true);
   assert.equal(overdue.state, "evidence");
   assert.equal((await pass(at(1443))).evidence, 1);
@@ -115,6 +118,13 @@ async function evidence() {
   let calls = 0;
   await pass(at(1450), async () => { calls++; return true; });
   assert.equal(calls, 0, "A failed quote must respect the persisted retry delay");
+  for (const flags of [{}, { paymentsHealthy: false }]) {
+    const plan = await dispatch.plan(flags, {}, pending.nextTry, async () => { calls++; return true; });
+    const blocked = plan.find(change => change.row._id === caseId).row;
+    assert.equal(blocked.state, "verifying");
+    assert.deepEqual(blocked.pending, pending.pending);
+    assert.equal(calls, 0, "No independent recovery without confirmed payment readiness");
+  }
   await pass(pending.nextTry, verify);
   assert.equal((await read()).state, "resolved");
   assert.equal(await Event.countDocuments({ caseId, verified: true }), 1);
@@ -131,7 +141,7 @@ async function evidence() {
   const latest = await dispatch.summary(at(1601));
   assert.equal(latest.verified24h, 1);
   assert.equal(latest.reopened24h, 1);
-  assert.equal(latest.heads.find(head => head.id === "pricing").verified24h, 1);
+  assert.equal(latest.heads.find(head => head.id === "activation").verified24h, 1);
   console.log("PASS partial repair, independent quote mismatch, backoff, verified closure and recurrence");
 }
 
@@ -181,7 +191,7 @@ async function run() {
     await Promise.all([Task, Event, Job, Audit, Product, Connection, Listing].map(m => m.init()));
     await evidence();
     await scheduling();
-    assert.equal(ids.length, 19);
+    assert.equal(ids.length, 20);
   } finally {
     if (mongoose.connection.name === db) await mongoose.connection.dropDatabase();
     await mongoose.disconnect();

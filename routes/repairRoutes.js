@@ -96,6 +96,17 @@ async function plan(req, bad, session = null) {
   }
   const target = { ...source, ...settings };
   await feed.attach(target, { session });
+  // Keep the applied feed separate from any draft under review. The report
+  // is read-only and does not participate in publication authorization.
+  let live;
+  if (!session) {
+    const applied = { ...source };
+    if (source.mrpPolicy?.mode === "feed") {
+      if (!source.mrpDraft) applied.mrpBook = target.mrpBook;
+      else await feed.attach(applied);
+    }
+    live = require("../utils/partner/salesReadiness").start(applied);
+  }
   const totals = {
     verified: 0,
     missing: 0,
@@ -130,7 +141,7 @@ async function plan(req, bad, session = null) {
     .populate({
       path: "product",
       select:
-        "price isActive catalogueOnly previewStatus.pending stockStatus variantPrices.size variantPrices.color variantPrices.customerUnitAmount +partnerListing +partnerArchived",
+        "price isActive catalogueOnly previewStatus.pending stockStatus stock availabilityOptions.available availabilityOptions.remaining variantPrices.size variantPrices.color variantPrices.customerUnitAmount +partnerListing +partnerArchived",
       options: { session },
       retainNullValues: true,
       transform: (doc, id) => doc || { _id: id, missing: true },
@@ -138,6 +149,7 @@ async function plan(req, bad, session = null) {
     .lean()
     .cursor({ batchSize: 100 });
   for await (const row of cursor) {
+    live?.add(row);
     const raw = row.prepared?.raw || row.source || {},
       issues = [];
     const key = "p_" + row.externalId;
@@ -377,6 +389,7 @@ async function plan(req, bad, session = null) {
     settings,
     preview: {
       liveChange,
+      ...(live ? { salesReadiness: await live.report(Audit) } : {}),
       catalogue: publication.catalogue(rows, source),
       catalogueAlerts: session
         ? []

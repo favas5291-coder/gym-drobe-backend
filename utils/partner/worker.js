@@ -727,7 +727,9 @@ async function processJob(job, reader, role) {
         ? source.feedEtag
         : null,
     );
-    if (!job.existingOnly) await require("./media").enrich(source, data.rows, reader, Listing);
+    if (!job.existingOnly) await require("./media").enrich(source, data.rows, reader, Listing, {
+      prepare: job.mode === "prepare",
+    });
     if (
       !job.discovered &&
       !source.brand &&
@@ -1071,6 +1073,10 @@ async function processJob(job, reader, role) {
             _id: { $ifNull: ["$inventory.state", "unknown"] },
             products: { $sum: 1 },
             soldVariants: { $sum: "$inventory.sold" },
+            ...Object.fromEntries(["evidence", "missing", "conflict", "failed"].map(outcome => [
+              "page_" + outcome,
+              { $sum: { $cond: [{ $eq: ["$source.pageMrp.outcome", outcome] }, 1, 0] } },
+            ])),
             // Count actual publication decisions separately from missing
             // evidence. A partially approved listing can still take orders.
             blocked: { $sum: { $cond: [{ $eq: ["$publicationState", "blocked"] }, 1, 0] } },
@@ -1081,6 +1087,15 @@ async function processJob(job, reader, role) {
           },
         },
       ]);
+      const outcomes = { evidence: 0, missing: 0, failed: 0, conflict: 0, unrecorded: 0 };
+      for (const group of totals) {
+        outcomes.unrecorded += group.products;
+        for (const key of ["evidence", "missing", "failed", "conflict"]) {
+          outcomes[key] += group["page_" + key] || 0;
+          outcomes.unrecorded -= group["page_" + key] || 0;
+          delete group["page_" + key];
+        }
+      }
       console.info(
         "Inventory check finished",
         JSON.stringify({
@@ -1096,6 +1111,7 @@ async function processJob(job, reader, role) {
           missing: current.mrpMissing || 0,
           next: c.nextRun,
           interval: c.interval,
+          pageOutcomes: outcomes,
           totals,
         }),
       );

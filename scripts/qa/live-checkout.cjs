@@ -86,14 +86,14 @@ async function brandEvidence(readPage = fetchPage) {
   });
 }
 
-function inspectQuote(status, body, size) {
+function inspectQuote(status, body, size, productId = leggingsId, color = 'Lavender') {
   const q = body?.quote;
   if (!q && body?.success === false &&
       ((status === 409 && ['PRODUCT_UNAVAILABLE', 'SUPPLIER_RECHECK_REQUIRED',
         'STOCK_UNAVAILABLE', 'PRODUCT_PRICE_INVALID'].includes(body.code)) ||
        (status === 400 && body.code === 'INVALID_VARIANT')))
     return {ready: false, code: body.code};
-  assert.equal(status, 200, 'Unexpected response to Lavender ' + size);
+  assert.equal(status, 200, 'Unexpected response to ' + color + ' ' + size);
   assert.equal(body.success, true);
   assert.equal(q.inventoryReserved, false);
   assert.equal(q.checkoutPaymentAvailable, true);
@@ -102,8 +102,8 @@ function inspectQuote(status, body, size) {
   assert.equal(q.deliveryReview.ready, true);
   assert.equal(q.items.length, 1);
   const item = q.items[0];
-  assert.equal(item.product, leggingsId);
-  assert.equal(item.selectedColor, 'Lavender');
+  assert.equal(item.product, productId);
+  assert.equal(item.selectedColor, color);
   assert.equal(item.selectedSize, size);
   assert.equal(item.quantity, 1);
   assert.equal(q.pricing.currency, 'INR');
@@ -278,6 +278,46 @@ async function checkCatalogue(data) {
   }
 }
 
+// Report the distinction between a visible listing, a brand stock
+// observation and a customer quote. Never reserve an item or start payment.
+async function checkActivation(data, request = fetch, pause = wait, log = console.log) {
+  const rows = (Array.isArray(data) ? data : data.products || data.data)
+    .filter(p => String(p.brand).trim().toLowerCase() === 'coitonic');
+  const previews = rows.filter(p => p.catalogueOnly);
+  const heldOptions = previews.flatMap(p => p.previewStatus?.options || []);
+  log('LIVE_ACTIVATION', JSON.stringify({at: new Date(), brand: 'COITONIC',
+    visible: rows.length, previews: previews.length,
+    heldOptions: heldOptions.length,
+    heldWithStock: heldOptions.filter(v => v.state === 'available').length,
+    publicRetail: previews.filter(p => p.previewStatus?.options?.some(v => v.retailPaise > 0)).length,
+    candidates: rows.filter(p => !p.catalogueOnly && p.purchasable !== false &&
+      p.price > 0 && ['in-stock', 'low-stock'].includes(p.stockStatus)).length}));
+  const failures = [];
+  for (const [id, selectedColor, selectedSize] of [
+    ['6b1e3a086d59792a103b2a42', 'Grey', 'M'],
+    ['6b1e3a166d59792a103b2a54', 'Black', 'L'],
+  ]) {
+    const p = rows.find(row => row._id === id);
+    const item = { id, quantity: 1, selectedColor, selectedSize };
+    const info = { item, pin, submitted: false };
+    if (!p) {
+      log('LIVE_ACTIVATION_SAMPLE', JSON.stringify({...info, ready: null, reason: 'not-in-catalogue'}));
+      continue;
+    }
+    await pause();
+    const response = await request(quote, {method: 'POST', redirect: 'error',
+      signal: AbortSignal.timeout(12000), headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({items: [item], pincode: pin, deliveryMethod: 'standard',
+        paymentMethod: 'razorpay'})});
+    const result = inspectQuote(response.status, await response.json(), selectedSize, id, selectedColor);
+    const state = p.previewStatus?.options?.find(v => v.color === selectedColor && v.size === selectedSize)?.state;
+    const held = !!p.catalogueOnly || p.purchasable === false;
+    log('LIVE_ACTIVATION_SAMPLE', JSON.stringify({...info, status: response.status, held, state, ...result}));
+    if (held && result.ready) failures.push(id);
+  }
+  assert.deepEqual(failures, [], 'Checkout accepted an option still presented as restricted');
+}
+
 async function run() {
   const response = await fetch(api + '/products', {redirect: 'error', signal: AbortSignal.timeout(40000)});
   assert.ok(response.ok, 'Failed to load the public catalogue');
@@ -295,9 +335,10 @@ async function run() {
   } finally {
     await browser.close();
   }
+  await checkActivation(data);
   await checkCatalogue(data);
   assert.deepEqual(failures, [], 'Review unexpected Lavender quote responses');
 }
 
 if (require.main === module) run().catch(error => { console.error(error); process.exitCode = 1; });
-module.exports = {allowed, chooseProduct, checkCatalogue, checkLavender, brandEvidence, inspectQuote};
+module.exports = {allowed, chooseProduct, checkCatalogue, checkLavender, brandEvidence, inspectQuote, checkActivation};

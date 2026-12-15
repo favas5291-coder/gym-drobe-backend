@@ -149,8 +149,10 @@ function extract(html, row, now = Date.now(), recordConflicts = false) {
       if (hundredths(offer.price, "page price", 1e10) ===
           hundredths(v.sourcePrice, "source price", 1e10)) {
         const found = [...amounts(p), ...amounts(offer)];
-        const explicit = label(p.description);
-        if (explicit) found.push(explicit);
+        for (const description of [p.description, offer.description]) {
+          const explicit = label(description);
+          if (explicit) found.push(explicit);
+        }
         for (const value of found) {
           const price = amount(value);
           if (values.has(id) && values.get(id) !== price)
@@ -281,8 +283,18 @@ async function enrichPrices(source, rows, reader, cache) {
       )
         continue;
       if (row.hydrogen) continue;
-      if (row.offerPage && corroborated(row,source,now)) continue;
-      const saved = cache.get(String(row.id))?.pageMrp;
+      // An offer page can have corroborated selling prices without a
+      // recorded manufacturer check. Never replace a current page with
+      // older evidence, including negative results and conflicts.
+      const direct = row.offerPage && row.pageMrp;
+      const saved = direct || cache.get(String(row.id))?.pageMrp;
+      if (saved?.retryAfter > now && !matchesFingerprint(row, saved.key)) {
+        row.pageMrp = {
+          key: fingerprint(row), disclosureKey: disclosureKey(row), values: [],
+          outcome: "failed", attemptedAt: saved.attemptedAt, retryAfter: saved.retryAfter,
+        };
+        continue;
+      }
       if (saved && matchesFingerprint(row, saved.key)) {
         const changed = saved.disclosureKey && saved.disclosureKey !== disclosureKey(row);
         // A disclosure change invalidates old prices, but cannot bypass the
@@ -303,11 +315,12 @@ async function enrichPrices(source, rows, reader, cache) {
         const refreshAt = saved.conflicts?.length
           ? Math.min(saved.expires, saved.checkedAt + 3600000)
           : saved.expires - ((saved.values?.length || saved.matches?.length) ? lifetime / 4 : 0);
-        // Revisit empty legacy sitemap reads once, using the normal rate
-        // limit, so newly supported manufacturer declarations can recover.
-        const revisit = row.sitemapProduct && !saved.manufacturerChecked &&
-          !saved.values?.length && !saved.matches?.length && !saved.conflicts?.length;
-        if (!revisit && saved.version === 2 && saved.checkedAt <= now &&
+        // Old records could carry exact retail matches without ever
+        // checking manufacturer disclosures. Revisit once within budget.
+        if (saved.manufacturerChecked === true && saved.disclosureKey &&
+            ["evidence", "missing", "conflict"].includes(saved.outcome) &&
+            Number.isFinite(saved.attemptedAt) && saved.attemptedAt <= now &&
+            saved.version === 2 && saved.checkedAt <= now &&
             saved.expires - saved.checkedAt <= day && refreshAt > now) continue;
       }
       pending.push(row);
@@ -319,12 +332,23 @@ async function enrichPrices(source, rows, reader, cache) {
   // does not carry an MRP. Use the previous check to break ties so one
   // broken item cannot monopolize the limited page budget.
   function priority({pageMrp: proof}) {
-    if (!proof?.values?.length && !proof?.matches?.length) return Infinity;
+    if (!(proof?.expires > now) || proof.outcome === "failed" ||
+        (!proof.values?.length && !proof.matches?.length)) return Infinity;
     return proof.expires || 0;
   }
-  pending.sort((a, b) => priority(a) - priority(b) ||
-    (a.pageMrp?.checkedAt || 0) - (b.pageMrp?.checkedAt || 0));
   const budget = source.interval >= 60 ? 3 : source.syncPrice ? 5 : 1;
+  const last = row => row.pageMrp?.attemptedAt || row.pageMrp?.checkedAt || 0;
+  pending.sort((a, b) => priority(a) - priority(b) || last(a) - last(b));
+  // Reserve one slot for the least recently attempted page on busy
+  // batches. A failed fetch must move behind never checked items.
+  if (pending.length > budget) {
+    const oldest = pending.reduce((a, b) => last(a) <= last(b) ? a : b);
+    const index = pending.indexOf(oldest);
+    if (index > (budget === 1 ? 0 : 1)) {
+      pending.splice(index, 1);
+      pending.splice(budget === 1 ? 0 : 1, 0, oldest);
+    }
+  }
   for (const row of pending.slice(0, budget)) {
     if (Date.now() - now > 4500) break;
     try {

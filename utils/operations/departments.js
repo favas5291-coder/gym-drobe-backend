@@ -5,6 +5,8 @@
 const roster = {
   supervision: ["Operations", "Operations director", "Reliability lead", ["Incident triage", "Lease recovery"]],
   research: ["Catalogue", "Catalogue lead", "Merchandising lead", ["Source discovery", "Identity matching"]],
+  activation: ["Product verification and sales activation", "Sales activation lead", "Pricing lead",
+    ["Official MRP verification", "Variant matching", "Publication recovery", "Checkout verification"]],
   pricing: ["Pricing and MRP", "Pricing lead", "Catalogue lead", ["Official evidence", "SKU matching", "Price validation"]],
   inventory: ["Inventory", "Inventory lead", "Reliability lead", ["Stock checks", "Reservation review"]],
   listing: ["Merchandising", "Merchandising lead", "Catalogue lead", ["Listing recovery", "Media checks"]],
@@ -30,7 +32,7 @@ function team(id) {
 const ids = Object.keys(roster);
 
 const catalogue = {
-  mrp: ["pricing", "Verified MRP missing", "Check the official evidence and match the missing variants.", "pricing"],
+  mrp: ["activation", "Verified MRP missing", "Check the official product pages and match exact variants. Use one verified brand price list for gaps.", "pricing"],
   conflict: ["pricing", "Price conflict", "Resolve conflicting sources or a price above the approved ceiling.", "pricing"],
   stock: ["inventory", "Inventory requires verification", "Recheck stock from the connected source.", "inventory"],
   source: ["research", "Source verification incomplete", "Review the source response and the next permitted retry.", "importer"],
@@ -81,7 +83,7 @@ function transition(old, signal, now, verified = false) {
   const newObservation = seen && Boolean(signal.observedAt) && (!same || !old.observedAt || +signal.observedAt > +old.observedAt);
   const checks = (same ? old.checks || 0 : 0) + Number(newObservation);
   let state = opened ? "assigned" : "working";
-  if (key.code === "mrp" && checks >= 2) state = "evidence";
+  if (key.code === "mrp" && signal?.observedAt && checks >= 2) state = "evidence";
   if (["approval", "uncertain", "review", "identity", "conflict", "dispatch"].includes(key.code))
     state = "review";
   if (!seen) state = verified ? "resolved" : "verifying";

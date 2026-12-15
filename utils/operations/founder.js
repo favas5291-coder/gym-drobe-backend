@@ -43,7 +43,7 @@ async function capture(context, watermark) {
       { batchSize: 100 });
   await Event.find({ at: range }).lean().cursor().eachAsync(async rows => {
     const tasks = await Task.find({ _id: { $in: rows.map(e => e.caseId) } })
-      .select("reason action code").lean();
+      .select("reason action code brand").lean();
     const byId = new Map(tasks.map(t => [t._id, t]));
     await save(rows.map(event => caseNote(event, byId.get(event.caseId))), context);
   }, { batchSize: 100 });
