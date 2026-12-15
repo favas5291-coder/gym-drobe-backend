@@ -5,6 +5,13 @@
 function searchCache(build, clock = () => Date.now()) {
   const freshFor = 15000, refreshAt = 90000, maximum = 120000;
   let current, pending, retryAt = 0, generation = 0;
+  // A stock sync can touch hundreds of rows in short succession. Preserve
+  // candidate IDs until the next build. The live card read still enforces
+  // visibility. Direct admin saves keep their hard invalidation.
+  let revision = 0;
+  function markChanged() {
+    revision++;
+  }
   function invalidate() {
     generation++;
     current = undefined;
@@ -12,10 +19,10 @@ function searchCache(build, clock = () => Date.now()) {
   }
   function refresh() {
     if (!pending) {
-      const version = generation;
+      const version = generation, snapshot = revision;
       pending = Promise.resolve().then(build).then(index => {
         if (version === generation) {
-          current = { index, at: clock() };
+          current = { index, at: clock(), snapshot };
           retryAt = 0;
         }
       }).catch(err => {
@@ -27,7 +34,7 @@ function searchCache(build, clock = () => Date.now()) {
   }
   function warm() {
     const now = clock();
-    if (now >= retryAt && (!current || now - current.at >= refreshAt))
+    if (now >= retryAt && (!current || current.snapshot !== revision || now - current.at >= refreshAt))
       return refresh().catch(() => {});
   }
   async function read() {
@@ -35,8 +42,8 @@ function searchCache(build, clock = () => Date.now()) {
     for (let i = 0; i < 2; i++) {
       const now = clock();
       if (current && now - current.at < maximum) {
-        const stale = now - current.at >= freshFor;
-        if (stale && now >= retryAt) void refresh().catch(() => {});
+        const stale = current.snapshot !== revision || now - current.at >= freshFor;
+        if (stale && now >= retryAt && now - current.at >= 3000) void refresh().catch(() => {});
         return {index: current.index, stale};
       }
       if (now < retryAt) throw Error("Search refresh cooling down");
@@ -58,7 +65,7 @@ function searchCache(build, clock = () => Date.now()) {
       await pending?.catch(() => {});
     };
   }
-  return {invalidate, read, start, warm};
+  return {invalidate, markChanged, read, start, warm};
 }
 
 module.exports = {searchCache};
