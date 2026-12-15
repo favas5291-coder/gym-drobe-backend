@@ -149,30 +149,36 @@ function complete(row, detail) {
 }
 
 const nextCandidate = new Map();
-async function enrich(source, rows, reader, Listing, { prepare = false } = {}) {
+async function enrich(source, rows, reader, Listing, { prepare = false, activate = false } = {}) {
   if (source.platform !== "shopify" || !source.repairEnabled) return;
   // Product price checks are independent of gallery readiness.
-  const candidates = rows.filter(row =>
+  let candidates = rows.filter(row =>
     row.id != null && row.inventoryUrl?.endsWith(".json"),
   );
   if (!candidates.length) return;
   const prior = await Listing.find({
-    connection: source._id,
+    ...(activate ? require("./activation").scope(source._id) : { connection: source._id }),
     externalId: { $in: candidates.map((row) => String(row.id)) },
   })
     .select(
       "externalId source.mediaRevision source.colorImages source.videoUrl source.pageMrp" +
-        (prepare ? " prepared.raw.pageMrp" : ""),
+        (prepare || activate ? " prepared.raw.pageMrp" : ""),
     )
     .lean();
   const cache = new Map(prior.map(r => {
-    const draft = prepare && r.prepared?.raw?.pageMrp;
+    const draft = r.prepared?.raw?.pageMrp;
     const live = r.source?.pageMrp;
     // A private preview must rotate past its previous probes, yet never
     // feed unpublished evidence into a live sync or checkout.
-    const useDraft = draft && draft.attemptedAt > (live?.attemptedAt || live?.checkedAt || 0);
-    return [String(r.externalId), useDraft ? { ...r.source, pageMrp: draft } : r.source];
+    const newer = draft && draft.attemptedAt > (live?.attemptedAt || live?.checkedAt || 0);
+    // Newly found evidence during a private check can prompt a fresh official
+    // read. Never apply the draft or bypass a supplier retry window.
+    if (activate && newer && draft.outcome === "evidence" && live?.outcome === "missing" &&
+        !(live.retryAfter > Date.now()))
+      return [String(r.externalId), { ...r.source, pageMrp: undefined }];
+    return [String(r.externalId), prepare && newer ? { ...r.source, pageMrp: draft } : r.source];
   }));
+  if (activate) candidates = candidates.filter(row => cache.has(String(row.id)));
   await require("./pageMrp").enrichPrices(source, candidates, reader, cache);
   const pending = [];
   for (const row of candidates) {

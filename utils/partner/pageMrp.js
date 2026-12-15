@@ -3,6 +3,7 @@ const { createHash } = require("node:crypto");
 const { fetchPage } = require("./crawl");
 const { amount, amounts, label, stats, exempt, shopifyId, shopifyVariantLink } = require("./mrp");
 const { hundredths, restrictedPrice } = require("./pricing");
+const { gtins, conflictingGtin } = require("./mrpIdentity");
 const day = 86400000;
 const manufacturerRevision = 1;
 
@@ -11,7 +12,7 @@ const manufacturerRevision = 1;
 // cannot invalidate exact, unexpired MRP evidence keyed by variant ID.
 function fingerprint(row, inputOrder = false) {
   const variants = row.variants.map(v => [
-    v.id, v.sku, v.size, v.color, hundredths(v.sourcePrice, "source price", 1e10),
+    v.id, v.sku, v.size, v.color, hundredths(v.sourcePrice, "source price", 1e10), ...gtins(v),
   ]);
   if (!inputOrder) variants.sort((a, b) => a[0] - b[0]);
   return createHash("sha256")
@@ -149,7 +150,7 @@ function extract(html, row, now = Date.now(), recordConflicts = false) {
     expires = Math.min(expires, ...ends.map(t => Date.parse(t)));
     if (conflicts.has(id)) return;
     try {
-      if (hundredths(offer.price, "page price", 1e10) ===
+      if (!conflictingGtin(v, p, offer) && hundredths(offer.price, "page price", 1e10) ===
           hundredths(v.sourcePrice, "source price", 1e10)) {
         const found = [...amounts(p), ...amounts(offer)];
         for (const description of [p.description, offer.description]) {

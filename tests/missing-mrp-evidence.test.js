@@ -25,10 +25,49 @@ const raw = {
 };
 const listing = { externalId: raw.id, source: raw, canonical: raw.url };
 const decode = (csv) => feed.decode(Buffer.from(csv), "text/csv");
-async function create(brand, listings) {
-  const report = { excluded: 0, incomplete: 0 };
+async function create(brand, listings, barcodes = false) {
+  const report = { excluded: 0, incomplete: 0, barcodes };
   return packet(brand, await missing(brand, listings, report), report);
 }
+
+test("optional barcodes preserve text, support exact package OCR and reject edited evidence", async () => {
+  const { identifiers, candidate } = require("../scripts/packageMrp.cjs");
+  const product = { ...raw, barcode: "4006381333931", variants: [
+    { ...raw.variants[0], gtin: "00012345600012" },
+    { ...raw.variants[1], ean: "96385074" },
+    { ...raw.variants[2], barcode: "036000291452" },
+    raw.variants[3],
+  ] };
+  const listings = [{ ...listing, source: product }];
+  const legacy = await create(source, listings);
+  assert.equal(Object.keys(decode(legacy.csv)[0]).length, 10);
+  assert.doesNotMatch(legacy.csv, /Barcode|00012345600012/);
+  const result = await create(source, listings, true);
+  const records = decode(result.csv);
+  assert.deepEqual(records.map(r => r.Barcode), ["00012345600012", "96385074", "036000291452", ""]);
+  assert.ok(records.every(r => r.MRP === ""));
+  assert.match(result.draft, /leading zeros/);
+  const book = identifiers(result.csv);
+  assert.equal(candidate("GTIN 00012345600012\nMRP: INR 1399", book)?.row["Variant ID"], "v_100");
+  assert.equal(candidate("GTIN 12345600012\nMRP: INR 1399", book), null);
+  const match = record => feed.match(feed.index([feed.normalize({ ...record, MRP:"1399" },
+    source.origin, false, source.platform)]), product, product.variants[0], source.origin, source.platform);
+  assert.equal(match(records[0]), 1399);
+  assert.throws(() => match({ ...records[0], Barcode:"12345600012" }), /Conflicting/);
+});
+
+test("barcode collisions with a verified variant, aliases and unsafe data keep only stable IDs", async () => {
+  const result = await create(source, [{ ...listing, source: { ...raw, variants:[
+    { ...raw.variants[0], barcode: "00012345678905" },
+    { ...raw.variants[1], barcode: "=PRIVATE()" },
+    { ...raw.variants[2], barcode: "4006381333931", ean: "96385074" },
+    { ...raw.variants[3], barcode: "036000291453" },
+    { id: "500", sku:"priced", gtin: "012345678905", mrp: 1299 },
+  ] } }], true);
+  assert.equal(result.count, 4);
+  assert.match(result.warnings.join(" "), /barcodes omitted · 4/);
+  assert.doesNotMatch(result.csv, /Barcode|PRIVATE|12345678905|4006381333931|96385074|036000291453/);
+});
 
 test("CSV round trip through supplier feed scopes evidence to one size, leaving unverified options in the next export", async () => {
   const out = await create(source, [listing]);
@@ -116,12 +155,14 @@ test("evidence downloads use the existing authenticated admin route and active b
     assert.deepEqual(query, { connection: source._id });
     return {
       select() { return this; }, sort() { return this; }, lean() { return this; },
-      cursor() { return [listing]; },
+      cursor() { return [{ ...listing, source: { ...raw, variants: [
+        { ...raw.variants[0], barcode: "00012345600012" }, ...raw.variants.slice(1),
+      ] } }]; },
     };
   });
   const router = require("../routes/partnerRoutes").router();
-  const request = (headers = {}) => new Promise((resolve, reject) => {
-    const req = { url: "/supplier-request/" + source._id + "/missing-evidence", method: "GET", headers };
+  const request = (headers = {}, query = {}) => new Promise((resolve, reject) => {
+    const req = { url: "/supplier-request/" + source._id + "/missing-evidence", method: "GET", headers, query };
     const res = {
       code: 200, status(n) { this.code = n; return this; },
       set(name, val) { this[name] = val; return this; },
@@ -139,6 +180,10 @@ test("evidence downloads use the existing authenticated admin route and active b
   assert.equal(result.cache, "private, no-store");
   assert.equal(result.data.count, 4);
   assert.equal(result.data.success, true);
+  assert.doesNotMatch(result.data.csv, /Barcode/);
+  const enriched = await request(auth, { barcodes: "1" });
+  assert.equal(enriched.cache, "private, no-store");
+  assert.equal(decode(enriched.data.csv)[0].Barcode, "00012345600012");
 });
 
 test("published subsets retain the entire missing variant scope and separate conflicts from omissions", async () => {

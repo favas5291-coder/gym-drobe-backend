@@ -129,6 +129,7 @@ async function loadBatch(rows, source, mode, session) {
     }
     const fresh = entries.filter(
       (entry) =>
+        mode !== "activate" &&
         !entry.listing?.product &&
         entry.canonical &&
         (entry.listing ||

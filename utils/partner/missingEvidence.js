@@ -4,11 +4,8 @@ const Papa = require("papaparse");
 const feed = require("./mrpFeed");
 const mrp = require("./mrp");
 const { plain } = require("./product");
+const { validGtin } = require("../marketing/feed");
 
-const headings = [
-  "Brand", "Product ID", "Variant ID", "SKU", "Product",
-  "Colour", "Size", "URL", "Currency", "MRP",
-];
 // The importer accepts p_ and v_ keys as text, preserving long identifiers
 // and leading zeros in common spreadsheet editors. Never output formulas.
 const formula = /^[\s\u200b\ufeff]*[=+@\-＝＋－＠]/u;
@@ -18,11 +15,16 @@ const tooLarge = () => Object.assign(
   { status: 413 },
 );
 
-function packet(source, rows, { excluded = 0, incomplete = 0 } = {}) {
+function packet(source, rows, { excluded = 0, incomplete = 0, barcodes = false } = {}) {
   const brand = plain(source.brand || source.name || new URL(source.origin).hostname);
+  const includeBarcode = barcodes && rows.some(row => row.variants.some(v => v.barcode));
+  const headings = [
+    "Brand", "Product ID", "Variant ID", "SKU", "Product",
+    "Colour", "Size", "URL", ...(includeBarcode ? ["Barcode"] : []), "Currency", "MRP",
+  ];
   const lines = [];
   const warnings = [];
-  let products = 0, missingLinks = 0;
+  let products = 0, missingLinks = 0, omittedBarcodes = 0;
   for (const product of rows) {
     const before = lines.length;
     for (const variant of product.variants) {
@@ -35,9 +37,12 @@ function packet(source, rows, { excluded = 0, incomplete = 0 } = {}) {
         continue;
       }
       if (!product.url) missingLinks++;
+      const barcode = includeBarcode && validGtin(variant.barcode) ? variant.barcode : "";
+      if (barcodes && variant.barcode != null && !barcode) omittedBarcodes++;
       lines.push([
         safe(brand), product.key, key, variant.sku, safe(product.name),
-        safe(variant.color), safe(variant.size), product.url, "INR", "",
+        safe(variant.color), safe(variant.size), product.url,
+        ...(includeBarcode ? [barcode] : []), "INR", "",
       ]);
       if (lines.length > 50000) throw tooLarge();
     }
@@ -57,6 +62,8 @@ function packet(source, rows, { excluded = 0, incomplete = 0 } = {}) {
   if (incomplete) warnings.push(incomplete + " product records lack a complete option list.");
   if (excluded) warnings.push(excluded + " options need identity or evidence review and were omitted.");
   if (missingLinks) warnings.push(missingLinks + " options lack a safe public product link.");
+  if (omittedBarcodes)
+    warnings.push("Invalid or ambiguous barcodes omitted · " + omittedBarcodes + ". Use the supplied IDs.");
   if (source.lastError)
     warnings.push("The latest catalogue check was incomplete. This file uses the available records.");
   if (source.mrpPolicy?.mode === "feed" && mrp.current(source.mrpPolicy) && !source.mrpBook)
@@ -72,6 +79,7 @@ function packet(source, rows, { excluded = 0, incomplete = 0 } = {}) {
     "",
     "Please fill only the MRP column in INR, one amount per option. Keep the identifiers unchanged. " +
       "Leave a cell blank if the MRP cannot be confirmed. Please exclude sale prices, coupons and instalments.",
+    ...(includeBarcode ? ["Import SKU and Barcode as text so leading zeros stay intact."] : []),
     "",
     "Please include an official price list or a link to the supporting documentation, " +
       "its effective date and any expiry date. Let us know if an option has been discontinued.",

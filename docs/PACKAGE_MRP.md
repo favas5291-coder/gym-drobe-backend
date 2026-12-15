@@ -12,3 +12,15 @@ The summary reports the number of photos checked, suggestions and failed checks.
 The tool requires an exact, unique identifier and agreement between two text recognition modes. Different readings, duplicate SKUs, unrecognized labels and missing identifiers leave a blank suggestion. Automated suggestions never write to the catalogue. Keep the source documents with the supplier approval record.
 
 Recurring supplier feeds can supply a JSON products array or XML products containing variants. Include the product ID and stable variant ID or SKU, plus an explicit MRP for each distinct option. An invalid amount blocks the matched item. Ambiguous identities and malformed exports can require a corrected feed.
+
+## Official supplier PDF price lists
+
+On a local machine with the backend dependencies and an up-to-date Poppler `pdftotext`, run `node scripts/pdfMrp.cjs template.csv prices.pdf review.csv`. Use the brand's complete variant template and an authorized, text-based PDF, up to 12 MB each. Each page must contain just the same table with at least two spaces between extracted columns. Include SKU, barcode (GTIN or EAN), or both, followed by a clearly labelled INR maximum retail price.
+
+```text
+SKU         GTIN                MRP (INR)
+TEE-XS      00012345600012      1,199.50
+TEE-S       036000291452        899
+```
+
+All identifiers must match the same unique variant exactly. Scans, conflicting columns, repeated variants and ambiguous rows require a corrected list or a supplier CSV. Keep the PDF and reported SHA-256 hash with the evidence. Review each suggestion against the visible page, brand, variant, pack, India market and effective dates. Import identifiers as text to preserve leading zeros. The tool leaves **MRP** empty and publishes nothing. Copy only verified suggestions into **MRP** before uploading and reviewing the supplier price preview. Run `node tests/pdf-mrp.test.js` to check local extraction.

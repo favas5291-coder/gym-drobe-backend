@@ -52,11 +52,12 @@ assert.deepEqual(
   lavender ? ["EML2292103", "Lavender", "M", true, 1099] : ["DWFT1640303", "Grey", "M", true, 699],
 );
 const productPath = "/products/" + item.handle;
+let extraProduct;
 async function reader(_, url) {
   const path = new URL(url, origin).pathname;
   let data;
   if (path === "/robots.txt") data = "User-agent: *\nAllow: /";
-  else if (path === "/products.json") data = { products: [item] };
+  else if (path === "/products.json") data = { products: extraProduct ? [item, extraProduct] : [item] };
   else if (path === productPath) data = lavender ? lavender.page() : "<html></html>";
   else if (path === productPath + ".json")
     data = {
@@ -171,14 +172,48 @@ async function run() {
     );
     return data.product;
   }
-  async function sync() {
-    const id = (await enqueue(source._id, "sync"))._id;
+  const handlers = new Map();
+  require("../../routes/repairRoutes")(
+    { post(path, fn) { handlers.set(path, fn); } }, fn => fn, message => Error(message),
+  );
+  const activate = () => handlers.get("/repair/activate")({
+    body: { source: String(source._id), revision: source.configurationRevision },
+    user: { _id: supplier },
+  });
+  async function sync({ activatedVariants } = {}) {
+    let id;
+    if (activatedVariants == null) id = (await enqueue(source._id, "sync"))._id;
+    else {
+      // An unsaved review cannot supply evidence or be overwritten.
+      const snapshot = await Listing.findOne({ connection: source._id }).lean();
+      const raw = { ...snapshot.source, variants: snapshot.source.variants.map(v => ({ ...v, mrp: 1999 })) };
+      await Listing.updateOne({ _id: snapshot._id }, { $set: { prepared: { raw } } });
+      const queued = await activate();
+      const duplicate = await activate();
+      assert.equal(queued.joined, false);
+      assert.equal(duplicate.joined, true);
+      assert.equal(String(queued.job), String(duplicate.job));
+      id = queued.job;
+      // Simulate a new supplier listing discovered during live activation.
+      extraProduct = {
+        ...item, id: 9998, handle: "unapproved", title: "Unapproved test leggings",
+        variants: [{ ...item.variants[0], product_id: 9998, id: 9999, sku: "UNAPPROVED" }],
+      };
+    }
     for (let i = 0; i < 25; i++) {
       const job = await Job.findById(id);
       if (!job.active) {
         assert.equal(job.failed, 0, job.issues.join(", "));
+        if (activatedVariants != null) {
+          extraProduct = undefined;
+          assert.equal(job.mode, "activate");
+          assert.equal(job.activatedVariants, activatedVariants, JSON.stringify(job));
+          assert.equal(job.outOfScope, 1, JSON.stringify(job));
+          assert.equal(await Listing.countDocuments({ connection: source._id }), 1);
+        }
         const row = await Listing.findOne({ connection: source._id }).lean();
         assert.ok(row?.product, row?.problem || job.issues.join(", "));
+        if (activatedVariants != null) assert.equal(row.prepared.raw.variants[0].mrp, 1999);
         assert.equal(row.externalId, String(productId));
         assert.equal(row.source.variants.length, item.variants.length);
         if (product) assert.equal(String(product._id), String(row.product));
@@ -190,15 +225,23 @@ async function run() {
     }
     throw Error("Sync did not finish");
   }
-  if (lavender) return lavender.verify({
-    item, sync, publicDetail, post, shippingAddress, product: () => product,
-  });
+  if (lavender) {
+    await lavender.verify({
+      item, sync, publicDetail, post, shippingAddress, product: () => product,
+    });
+    const queued = await activate();
+    await Connection.updateOne({ _id: source._id }, { $inc: { configurationRevision: 1 } });
+    await tick(reader);
+    const stale = await Job.findById(queued.job);
+    assert.equal(stale.active, false);
+    assert.equal(stale.status, "needs-review");
+    assert.equal(stale.discovered, 0);
+    assert.deepEqual((await Product.findById(product._id).lean()).sizes, ["M"]);
+    console.log("PASS stale authorization stopped before any catalogue changes. Private draft preserved.");
+    return;
+  }
   // Use the same importer handler, persisted supplier rules, populated
   // products and recovery events as the administrator's review.
-  const handlers = new Map();
-  require("../../routes/repairRoutes")(
-    { post(path, fn) { handlers.set(path, fn); } }, fn => fn, message => Error(message),
-  );
   const readiness = async (mrps = "") => {
     const plan = await handlers.get("/repair/preview")({
       body: { source: source._id, mrps }, user: { _id: supplier },

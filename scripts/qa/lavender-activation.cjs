@@ -45,7 +45,7 @@ async function verify({ item, sync, publicDetail, post, shippingAddress, product
   assert.equal(first.source.pageMrp.outcome, "missing");
   assert.equal((await publicDetail()).purchasable, false);
   await paused(first);
-  const unchanged = await sync();
+  const unchanged = await sync({ activatedVariants: 0 });
   assert.equal(unchanged.source.pageMrp.checkedAt, first.source.pageMrp.checkedAt);
   for (const [label, ...nodes] of [
     ["expired", declaration(1199, { priceValidUntil: "2001-01-01" })],
@@ -58,9 +58,15 @@ async function verify({ item, sync, publicDetail, post, shippingAddress, product
     await paused(row);
     console.log("PASS", label, row.problem);
   }
+  // A known ceiling below the selling price withdraws the listing. Return
+  // to the public, approved MRP-pending state shown in the importer.
+  assert.equal(product().catalogueOnly, false);
+  update("pending");
+  await paused(await sync());
+  assert.equal(product().catalogueOnly, true);
   update("valid", declaration(1199));
-  const active = async () => {
-    const row = await sync();
+  const active = async options => {
+    const row = await sync(options);
     assert.equal(row.source.variants.length, 4);
     assert.equal(row.mrpMissing, true); // siblings still need evidence
     assert.equal(row.publicationState, "published", row.problem);
@@ -74,11 +80,11 @@ async function verify({ item, sync, publicDetail, post, shippingAddress, product
     assert.equal(checked.quote.items[0].price, 1199);
     return row;
   };
-  const initial = await active();
+  const initial = await active({ activatedVariants: 1 });
   for (const size of ["XS", "S", "L"]) await blocked(size);
-  for (let i = 0; i < 2; i++)
-    assert.equal((await active()).source.pageMrp.checkedAt, initial.source.pageMrp.checkedAt);
-  console.log("PASS verified Lavender M alone reached checkout at INR 1199 on three syncs.");
+  for (const options of [{ activatedVariants: 0 }, undefined])
+    assert.equal((await active(options)).source.pageMrp.checkedAt, initial.source.pageMrp.checkedAt);
+  console.log("PASS activation restored Lavender M alone at INR 1199, skipped new products and avoided duplicate work.");
   const low = declaration(1099);
   low.url = low.offers.url = "?variant=46202429734959";
   low.sku = "EML2292104";

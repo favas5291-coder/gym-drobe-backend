@@ -1,6 +1,22 @@
 "use strict";
 const mrp = require("./mrp");
-const { orderable } = require("./variantLedger");
+const { orderable, stockAt, tuple } = require("./variantLedger");
+
+// Count selections on the applied storefront snapshot. A supplier may
+// report stock for a different size, or for an allowance already reserved.
+function saleOptions(p) {
+  if (!Array.isArray(p.variantPrices) || !p.variantPrices.length) return null;
+  const allowances = new Map((p.availabilityOptions || []).map(v => [tuple(v), v]));
+  const options = new Set();
+  for (const price of p.variantPrices) {
+    if (!Number.isSafeInteger(price.customerUnitAmount) || price.customerUnitAmount <= 0) continue;
+    const key = tuple(price);
+    const slot = allowances.get(key);
+    if (slot ? slot.available === true && slot.remaining === 1 : stockAt(p, price) > 0)
+      options.add(key);
+  }
+  return options.size || null;
+}
 
 // IST has no daylight-saving transitions. Calendar week starts on Monday.
 function periods(at) {
@@ -36,7 +52,7 @@ function start(source, asOf = new Date()) {
   const summary = {
     asOf: asOf.toISOString(), visible: 0, shoppable: 0, paused: 0,
     inStockRestricted: 0, soldOut: 0, missingProducts: 0, missingVariants: 0,
-    verifiedVariants: 0, totalVariants: 0,
+    verifiedVariants: 0, totalVariants: 0, shoppableVariants: 0,
     pageOutcomes: { missing: 0, failed: 0, evidence: 0, conflict: 0, unrecorded: 0 },
     autoRelease: !source.paused && !source.awaitingPublication &&
       source.autoPublish === true && source.releaseWhenReady === true,
@@ -75,8 +91,12 @@ function start(source, asOf = new Date()) {
     const preview = linked && p.isActive === false && p.catalogueOnly === true;
     if (active || preview) {
       summary.visible++;
-      if (active && orderable(p)) summary.shoppable++;
-      else if (active && p.stockStatus === "out-of-stock") summary.soldOut++;
+      if (active && orderable(p)) {
+        summary.shoppable++;
+        const count = saleOptions(p);
+        summary.shoppableVariants = count === null || summary.shoppableVariants === null
+          ? null : summary.shoppableVariants + count;
+      } else if (active && p.stockStatus === "out-of-stock") summary.soldOut++;
       else {
         summary.paused++;
         if (["in", "partial"].includes(row.inventory?.state)) summary.inStockRestricted++;

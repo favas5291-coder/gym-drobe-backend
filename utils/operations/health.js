@@ -52,6 +52,10 @@ const deliveryConfigured = () => {
 
 const recent = (time, now, ms = 90000) =>
   time && +time <= now && now - time < ms;
+const delayLabels = {
+  stalled: "stalled", scanning: "with recent page progress", retrying: "retrying",
+  failed: "with errors", scheduled: "scheduled during publication review", overdue: "overdue",
+};
 function roles(data, now) {
   const {
     catalogue,
@@ -94,6 +98,7 @@ function roles(data, now) {
     let status = "Waiting";
     if (!brands) status = "Not configured";
     else if (!recent(runner.heartbeat, now)) status = "No recent signal";
+    else if (pending && runner.delays?.stalled) status = "Delayed";
     else if (pending && recent(latest?.updatedAt, now, 300000))
       status = "Processing";
     else if (pending) status = "Delayed";
@@ -110,7 +115,9 @@ function roles(data, now) {
       id,
       name,
       val.status,
-      val.brands + " enabled · " + val.delayed + " delayed",
+      [val.brands + " enabled", val.delayed + " delayed",
+        ...Object.entries(val.delays || {}).map(([key, n]) => n + " " + delayLabels[key]),
+      ].join(" · "),
       val.heartbeat,
       val.lastWork,
     );
