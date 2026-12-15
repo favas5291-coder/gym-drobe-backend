@@ -14,6 +14,7 @@ const id = "checkout";
 const snapshot = mongoose.model("CheckoutInspection", new mongoose.Schema({
   _id: String, checkedAt: Date, cursor: mongoose.Schema.Types.ObjectId,
   checked: Number, eligible: Number, held: Number, defects: Number,
+  failedIds: { type: [String], select: false },
   examples: [{ _id: false, productId: String, name: String, reason: String }],
 }, { versionKey: false, strict: "throw" }));
 
@@ -45,7 +46,7 @@ function inspect(row) {
   return found ? "eligible" : "No selectable variant for recorded stock";
 }
 
-function summarize(rows, now) {
+function summarize(rows, now, failedIds) {
   const result = { checkedAt: now, checked: rows.length, eligible: 0, held: 0, defects: 0, examples: [] };
   for (const row of rows) {
     let reason;
@@ -54,6 +55,7 @@ function summarize(rows, now) {
     if (reason === "eligible" || reason === "held") result[reason]++;
     else {
       result.defects++;
+      failedIds?.push(String(row._id));
       if (result.examples.length < 5) result.examples.push({
         productId: String(row._id), name: String(row.name || "Product").slice(0, 100), reason,
       });
@@ -64,7 +66,7 @@ function summarize(rows, now) {
 
 const latest = () => snapshot.findById(id).select("-cursor -_id").maxTimeMS(4000).lean();
 async function sample(now) {
-  const previous = await snapshot.findById(id).maxTimeMS(4000).lean();
+  const previous = await snapshot.findById(id).select("+failedIds").maxTimeMS(4000).lean();
   if (previous && now - previous.checkedAt < interval) return { result: previous };
   const read = (after) => Product.find(after ? { ...visible, _id: { $gt: after } } : visible)
     .select("name image images colorImages catalogueOnly previewStatus delivery.available " +
@@ -72,8 +74,22 @@ async function sample(now) {
     .sort({ _id: 1 }).limit(128).maxTimeMS(4000).lean();
   let rows = await read(previous?.cursor);
   if (!rows.length && previous?.cursor) rows = await read();
-  const result = summarize(rows, now);
-  result.cursor = rows.length === 128 ? rows.at(-1)._id : null;
+  // Rotating to another page must not erase a previously failing item.
+  // Recheck the oldest failures first and retain unchecked IDs for later.
+  const cursor = rows.length === 128 ? rows.at(-1)._id : null;
+  const selected = new Set(rows.map(row => String(row._id)));
+  const pending = (previous?.failedIds || []).filter(id => !selected.has(id));
+  if (pending.length) {
+    const retry = await Product.find({ ...visible, _id: { $in: pending.splice(0, 128) } })
+      .select("name image images colorImages catalogueOnly previewStatus delivery.available " +
+        "price discount sizes colors variants availabilityOptions stock stockStatus variantPrices")
+      .maxTimeMS(4000).lean();
+    rows = rows.concat(retry);
+  }
+  const result = summarize(rows, now, pending);
+  result.defects = pending.length;
+  result.failedIds = pending;
+  result.cursor = cursor;
   return { result, save: (session) => snapshot.updateOne(
     { _id: id }, { $set: result }, { session, upsert: true, maxTimeMS: 4000 },
   ) };

@@ -14,10 +14,12 @@ const { shippingAddress } = require("../../tests/fixtures/marketplace-data.cjs")
 const port = Number(process.env.PARTNER_TEST_PORT || 27157);
 assert.ok(Number.isSafeInteger(port) && port > 0 && port < 65536);
 const dbName = "gymdrobe_fixture_drift_" + crypto.randomBytes(8).toString("hex");
-const targetId = 46162888359983,
-  productId = 8470520397871;
+const lavender = process.argv[2] === "--lavender" ? require("./lavender-activation.cjs") : null;
+const targetId = lavender ? 46202429702191 : 46162888359983,
+  productId = lavender ? 8479083561007 : 8470520397871;
 const origin = "https://fixture-drift.gymdrobe.com";
 function sample() {
+  if (lavender) return lavender.sample(origin, productId);
   if (process.argv[2]) {
     const data = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
     const row = (data.products || data).find((v) => v.id === productId);
@@ -47,7 +49,7 @@ const item = sample();
 const target = item.variants.find((v) => v.id === targetId);
 assert.deepEqual(
   [target.sku, target.option1, target.option2, target.available, Number(target.price)],
-  ["DWFT1640303", "Grey", "M", true, 699],
+  lavender ? ["EML2292103", "Lavender", "M", true, 1099] : ["DWFT1640303", "Grey", "M", true, 699],
 );
 const productPath = "/products/" + item.handle;
 async function reader(_, url) {
@@ -55,7 +57,7 @@ async function reader(_, url) {
   let data;
   if (path === "/robots.txt") data = "User-agent: *\nAllow: /";
   else if (path === "/products.json") data = { products: [item] };
-  else if (path === productPath) data = "<html></html>";
+  else if (path === productPath) data = lavender ? lavender.page() : "<html></html>";
   else if (path === productPath + ".json")
     data = {
       product: { ...item, variants: item.variants.map((v) => ({ ...v, price_currency: "INR" })) },
@@ -188,6 +190,9 @@ async function run() {
     }
     throw Error("Sync did not finish");
   }
+  if (lavender) return lavender.verify({
+    item, sync, publicDetail, post, shippingAddress, product: () => product,
+  });
   const held = await sync();
   assert.equal(product.catalogueOnly, true);
   assert.equal(held.mrpMissing, true);

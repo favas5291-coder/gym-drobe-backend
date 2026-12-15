@@ -405,3 +405,78 @@ test("refresh expiring retail evidence first and isolate a missing product page"
   assert.ok(rows[2].pageMrp.retryAfter > now);
   assert.deepEqual(rows[1].pageMrp.matches, []);
 });
+
+test("a failed retrieval is distinct from a negative check and a changed disclosure wakes a cached result", async () => {
+  const { enrichPrices } = require("../utils/partner/pageMrp");
+  const s = { ...source, syncPrice: true, origin: "https://changed-disclosure.example" };
+  const sample = description => shopify({ ...hoodie, body_html: description }, s);
+  let hits = 0;
+  const read = async (_, url) => {
+    if (url.endsWith("robots.txt")) return { buffer: Buffer.from("User-agent: *\nAllow: /") };
+    hits++;
+    if (hits === 1) throw Object.assign(Error("Unavailable"), { httpStatus: 503 });
+    return { buffer: Buffer.from(hits === 2 ? "<html/>" : evidence.replaceAll(source.origin, s.origin)) };
+  };
+  const prior = new Map();
+  async function scan(copy) {
+    const next = sample(copy);
+    await enrichPrices(s, [next], read, prior);
+    prior.set("1", next);
+    return next.pageMrp;
+  }
+  const failed = await scan("A");
+  assert.equal(failed.outcome, "failed");
+  assert.equal(failed.checkedAt, undefined);
+  assert.ok(failed.retryAfter > failed.attemptedAt);
+  await scan("A");
+  assert.equal(hits, 1);
+  // Simulate expiry of the backoff without touching the worker clock.
+  failed.retryAfter = 0;
+  const missing = await scan("A");
+  assert.equal(missing.outcome, "missing");
+  assert.ok(missing.checkedAt);
+  await scan("A");
+  assert.equal(hits, 2);
+  const verified = await scan("B");
+  assert.equal(verified.outcome, "evidence");
+  assert.equal(verified.values.length, 2);
+  assert.equal(hits, 3);
+});
+
+test("malformed exact disclosures revoke old evidence and a failed retry cannot clear the conflict", async () => {
+  const { enrichPrices, readCache } = require("../utils/partner/pageMrp");
+  const s = { ...source, syncPrice: true, origin: "https://invalid-mrp.example" };
+  const sample = description => shopify({ ...hoodie, body_html: description }, s);
+  const prior = new Map();
+  let response = evidence;
+  const read = async (_, url) => {
+    if (url.endsWith("robots.txt")) return { buffer: Buffer.from("User-agent: *\nAllow: /") };
+    if (!response) throw Object.assign(Error("Unavailable"), { httpStatus: 503 });
+    return { buffer: Buffer.from(response.replaceAll(source.origin, s.origin)) };
+  };
+  async function scan(copy) {
+    const next = sample(copy);
+    await enrichPrices(s, [next], read, prior);
+    prior.set("1", next);
+    return next;
+  }
+  const valid = await scan("A");
+  assert.equal(readCache(valid, s).size, 2);
+  valid.pageMrp.checkedAt -= 80000000;
+  valid.pageMrp.expires -= 80000000;
+  response = html({ ...product(), mrp: "invalid" }, { ...product(1), mrp: 2399 });
+  const invalid = await scan("A");
+  assert.equal(invalid.pageMrp.outcome, "conflict");
+  assert.deepEqual(invalid.pageMrp.conflicts, ["21"]);
+  assert.deepEqual([...readCache(invalid, s)], [["22", 2399]]);
+  response = null;
+  for (const copy of ["B", "C"]) {
+    const failure = await scan(copy);
+    assert.equal(failure.pageMrp.outcome, "failed");
+    assert.deepEqual(failure.pageMrp.conflicts, ["21"]);
+    assert.equal(readCache(failure, s), undefined);
+  }
+  response = evidence;
+  prior.get("1").pageMrp.retryAfter = 0;
+  assert.deepEqual((await scan("C")).pageMrp.conflicts, []);
+});

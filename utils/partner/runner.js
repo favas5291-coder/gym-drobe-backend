@@ -76,6 +76,8 @@ async function auditSources(stopping) {
     const count = {
       products: 0,
       explicit: 0,
+      pageOutcomes: { missing: 0, failed: 0, evidence: 0, conflict: 0, unrecorded: 0 },
+      mainHolds: {},
       variants: 0,
       verifiedVariants: 0,
       compareCandidates: 0,
@@ -93,12 +95,17 @@ async function auditSources(stopping) {
       paused: !!c.paused,
     };
     for await (const item of Listing.find({ connection: c._id })
-      .select("source publicationState publicationHold problem")
+      .select("source publicationState publicationHold problem verificationError product discontinued overrides.unpublish")
       .lean()
       .cursor({ batchSize: 50 })) {
       if (stopping()) return;
       const raw = item.source;
       count.products++;
+      const outcome = raw?.pageMrp?.outcome;
+      count.pageOutcomes[Object.hasOwn(count.pageOutcomes, outcome) ? outcome : "unrecorded"]++;
+      const code = require("../operations/departments").hold(item) || (item.publicationState === "published"
+        ? "published" : "other");
+      count.mainHolds[code] = (count.mainHolds[code] || 0) + 1;
       if (item.publicationHold) count.held++;
       if (item.publicationHold && !item.publicationState) count.legacyHolds++;
       if (item.publicationState === "blocked") {

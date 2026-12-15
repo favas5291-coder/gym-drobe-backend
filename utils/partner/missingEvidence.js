@@ -1,0 +1,87 @@
+"use strict";
+
+const Papa = require("papaparse");
+const feed = require("./mrpFeed");
+const mrp = require("./mrp");
+const { plain } = require("./product");
+
+const headings = [
+  "Brand", "Product ID", "Variant ID", "SKU", "Product",
+  "Colour", "Size", "URL", "Currency", "MRP",
+];
+// The importer accepts p_ and v_ keys as text, preserving long identifiers
+// and leading zeros in common spreadsheet editors. Never output formulas.
+const formula = /^[\s\u200b\ufeff]*[=+@\-＝＋－＠]/u;
+const safe = (text) => formula.test(text) ? "'" + text : text;
+const tooLarge = () => Object.assign(
+  Error("This catalogue exceeds one supplier file. Use a connected supplier feed."),
+  { status: 413 },
+);
+
+function packet(source, rows, { excluded = 0, incomplete = 0 } = {}) {
+  const brand = plain(source.brand || source.name || new URL(source.origin).hostname);
+  const lines = [];
+  const warnings = [];
+  let products = 0, missingLinks = 0;
+  for (const product of rows) {
+    const before = lines.length;
+    for (const variant of product.variants) {
+      const key = variant.key === "v_undefined" ? "" : variant.key;
+      // Changing a formula-like SKU would invalidate an exact match. Leave
+      // that row for review instead of silently emitting a different SKU.
+      if (formula.test(variant.sku) ||
+          (!key && !variant.sku && (variant.color || variant.size))) {
+        excluded++;
+        continue;
+      }
+      if (!product.url) missingLinks++;
+      lines.push([
+        safe(brand), product.key, key, variant.sku, safe(product.name),
+        safe(variant.color), safe(variant.size), product.url, "INR", "",
+      ]);
+      if (lines.length > 50000) throw tooLarge();
+    }
+    if (lines.length > before) products++;
+  }
+
+  const csv = Papa.unparse([headings, ...lines], { newline: "\r\n" });
+  if (Buffer.byteLength(csv) > 5000000) throw tooLarge();
+  // Exercise the actual incoming file parser, including blank prices.
+  // Never invent amounts to make an empty template pass price validation.
+  const decoded = feed.decode(Buffer.from(csv), "text/csv");
+  if (decoded.length !== lines.length || decoded.some((record, i) =>
+    headings.some((h, j) => record[h] !== lines[i][j]) ||
+    feed.normalize(record, source.origin, false, source.platform) !== null
+  )) throw Error("Supplier template validation failed.");
+
+  if (incomplete) warnings.push(incomplete + " product records lack a complete option list.");
+  if (excluded) warnings.push(excluded + " options need identity or evidence review and were omitted.");
+  if (missingLinks) warnings.push(missingLinks + " options lack a safe public product link.");
+  if (source.lastError)
+    warnings.push("The latest catalogue check was incomplete. This file uses the available records.");
+  if (source.mrpPolicy?.mode === "feed" && mrp.current(source.mrpPolicy) && !source.mrpBook)
+    warnings.push("The approved feed could not be verified recently. Refresh it before contacting the supplier.");
+  if (!lines.length) warnings.push("No missing MRPs with safe, unique identifiers were found.");
+  const draft = lines.length ? [
+    "Subject — Indian maximum retail prices for " + brand,
+    "",
+    "Hello " + brand + " team,",
+    "",
+    "Could you confirm the current manufacturer-declared Indian MRP, including all taxes, for the " +
+      lines.length + " options in the attached CSV?",
+    "",
+    "Please fill only the MRP column in INR, one amount per option. Keep the identifiers unchanged. " +
+      "Leave a cell blank if the MRP cannot be confirmed. Please exclude sale prices, coupons and instalments.",
+    "",
+    "Please include an official price list or a link to the supporting documentation, " +
+      "its effective date and any expiry date. Let us know if an option has been discontinued.",
+    "",
+    "Thank you,",
+    "GymDrobe",
+  ].join("\n") : "";
+  return {
+    filename: "gymdrobe-" + String(source._id) + "-missing-mrp.csv",
+    csv, draft, count: lines.length, products, excluded, warnings,
+  };
+}
+module.exports = { packet };

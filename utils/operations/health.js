@@ -326,4 +326,4 @@ async function health(now = Date.now()) {
   };
 }
 
-module.exports = { health, roles, accessConcern };
+module.exports = { health, roles, accessConcern, reminderHealth };

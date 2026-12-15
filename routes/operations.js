@@ -5,6 +5,7 @@ const { periodReport, ledger, confirm } = require("../utils/operations");
 const download = require("../utils/operations/export");
 const { startOf, dateKey } = require("../utils/operations/ledger");
 const { health } = require("../utils/operations/health");
+const dispatch = require("../utils/operations/dispatch");
 const supervisor = require("../utils/operations/supervisor");
 const { Daily, Briefing, Revision } = require("../models/Operations");
 
@@ -57,6 +58,7 @@ router.get(
     return {
       ...money,
       roles: ops.roles,
+      dispatch: await dispatch.summary(asOf, ops.roles).catch(() => null),
       counts: { ...ops.counts, ...money.counts },
     };
   }),

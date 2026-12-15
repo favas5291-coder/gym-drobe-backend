@@ -7,6 +7,7 @@ const { plain } = require("../utils/partner/product");
 const { secureUrl } = require("../utils/partner/access");
 const mrp = require("../utils/partner/mrp");
 const feed = require("../utils/partner/mrpFeed");
+const { canonicalUrl } = require("../utils/partner/identity");
 
 const hash = (token) => createHash("sha256").update(token).digest("hex");
 const day = 86400000;
@@ -34,7 +35,23 @@ function link(value, source, photo = false) {
     )
       return "";
     url.search = "";
+    url.hash = "";
     return url.href;
+  } catch {
+    return "";
+  }
+}
+
+// A stripped query might change product identity. When a link cannot be
+// shared and matched unchanged, let the exact product and option keys stand.
+function evidenceLink(listing, raw, source) {
+  const url = link(listing.canonical || raw.url, source);
+  if (!url || !raw.url) return "";
+  try {
+    const canonical = canonicalUrl(url, source.origin);
+    return [raw.url, listing.canonical || raw.url].every(
+      (value) => canonicalUrl(value, source.origin) === canonical,
+    ) ? canonical : "";
   } catch {
     return "";
   }
@@ -42,22 +59,41 @@ function link(value, source, photo = false) {
 
 // Allowlist public product attributes only. Refuse repeated variant IDs even
 // when one holder of that ID is already priced.
-async function missing(source, listings) {
+async function missing(source, listings, report) {
   const rows = [],
     seen = new Set(),
+    seenProducts = new Set(),
+    duplicateProducts = new Set(),
     duplicates = new Set();
+  const identity = (id) => mrp.shopifyId(id, "ProductVariant", source.platform);
+  const productId = (id) => mrp.shopifyId(id, "Product", source.platform);
+  const exclude = (count = 1) => {
+    if (report) report.excluded += count;
+  };
   for await (const listing of listings) {
+    const external = productId(listing.externalId);
+    if (seenProducts.has(external)) duplicateProducts.add(external);
+    seenProducts.add(external);
     const raw = listing.prepared?.raw || listing.source;
-    if (!raw) continue;
-    if (raw.variants && !Array.isArray(raw.variants)) continue;
+    if (!raw || (raw.variants != null && !Array.isArray(raw.variants)) ||
+        raw.variants?.length === 0) {
+      if (report) report.incomplete++;
+      continue;
+    }
     for (const v of raw.variants || []) {
       if (!v?.id) continue;
-      const key = "v_" + v.id;
+      const key = identity(v.id);
       if (seen.has(key)) duplicates.add(key);
       seen.add(key);
     }
+    if (report && listing.prepared?.raw && Array.isArray(listing.source?.variants)) {
+      const present = new Set((raw.variants || []).map((v) => identity(v?.id)));
+      if (listing.source.variants.some((v) => !present.has(identity(v?.id))))
+        report.incomplete++;
+    }
     if (
       listing.discontinued ||
+      listing.publicationState === "excluded" ||
       listing.overrides?.unpublish ||
       raw.discontinued ||
       !source.mrpRequired ||
@@ -65,11 +101,16 @@ async function missing(source, listings) {
     )
       continue;
     const key = "p_" + listing.externalId;
-    if (!keyPattern.test(key)) continue;
+    if (!keyPattern.test(key) || !listing.externalId ||
+        (raw.id != null && productId(raw.id) !== external)) {
+      exclude(raw.variants?.length || 1);
+      continue;
+    }
     let resolved;
     try {
       resolved = mrp.resolve(raw, source);
     } catch {
+      exclude(raw.variants?.length || 1);
       continue;
     }
     const photos = new Map();
@@ -81,10 +122,19 @@ async function missing(source, listings) {
       }
     }
     const variants = [];
+    const conflicts = new Set(Array.isArray(raw.pageMrp?.conflicts)
+      ? raw.pageMrp.conflicts.map(identity) : []);
     for (const v of resolved.variants || [resolved]) {
-      if (v.mrp > 0 || (resolved.variants && !v.id)) continue;
+      if (v.mrp > 0) continue;
       const id = resolved.variants ? "v_" + v.id : key;
-      if (!keyPattern.test(id) || id === "v_undefined") continue;
+      if (!keyPattern.test(id) || id === "v_undefined" ||
+          (report && (conflicts.has(identity(v.id)) ||
+            clean(v.sku) !== String(v.sku ?? "").trim())) ||
+          (resolved.variants && (!v.id ||
+            (typeof v.id !== "string" && !Number.isSafeInteger(v.id))))) {
+        exclude();
+        continue;
+      }
       const size = clean(v.size),
         color = clean(v.color);
       variants.push({
@@ -100,13 +150,19 @@ async function missing(source, listings) {
       rows.push({
         key,
         name: clean(raw.name),
-        url: link(listing.canonical || raw.url, source),
+        url: report ? evidenceLink(listing, raw, source) : link(listing.canonical || raw.url, source),
         image: link(raw.images?.[0] || raw.image, source, true),
         variants,
       });
   }
   for (const row of rows)
-    row.variants = row.variants.filter((v) => !duplicates.has(v.key));
+    row.variants = row.variants.filter((v) => {
+      if (!duplicateProducts.has(productId(row.key.slice(2))) &&
+          (v.key === "v_undefined" || !duplicates.has(identity(v.key.slice(2)))))
+        return true;
+      exclude();
+      return false;
+    });
   return rows.filter((row) => row.variants.length);
 }
 
@@ -130,23 +186,41 @@ function answers(rows, text) {
   return text;
 }
 
-async function requestedRows(source, bad) {
-  source.mrpPolicy = source.mrpDraft || source.mrpPolicy;
+async function requestedRows(source, bad, report) {
+  // Downloads describe current evidence, never an unapproved settings draft.
+  if (!report) source.mrpPolicy = source.mrpDraft || source.mrpPolicy;
   await feed.attach(source);
   const cursor = Listing.find({ connection: source._id })
     .select(
-      "externalId canonical prepared.raw source discontinued overrides.unpublish",
+      "externalId canonical prepared.raw source discontinued overrides.unpublish publicationState",
     )
+    .sort({ _id: 1 })
     .lean()
     .cursor({ batchSize: 100 });
-  const rows = await missing(source, cursor);
-  if (!rows.length)
+  const rows = await missing(source, cursor, report);
+  if (!report && !rows.length)
     throw bad("No missing MRPs with unique item IDs were found.");
   return rows;
 }
 const active = () => ({ expires: { $gt: new Date() }, submittedAt: null });
 function admin(router, handle, bad) {
   const path = "/supplier-request/:source";
+  router.get(
+    path + "/missing-evidence",
+    (_req, res, next) => {
+      res.set("Cache-Control", "private, no-store");
+      next();
+    },
+    handle(async (req) => {
+      const source = await Connection.findById(req.params.source).lean();
+      if (!source) throw bad("Choose a connected brand.");
+      if (source.currency && source.currency !== "INR")
+        throw bad("Verify the brand's INR catalogue first.");
+      const report = { excluded: 0, incomplete: 0 };
+      const rows = await requestedRows(source, bad, report);
+      return require("../utils/partner/missingEvidence").packet(source, rows, report);
+    }),
+  );
   router.get(
     path + "/template",
     handle(async (req) => {

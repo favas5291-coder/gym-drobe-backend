@@ -7,8 +7,9 @@ const { Audit, Job, Connection, Listing } = require("../../models/PartnerImport"
 const { Lease, Observation, Recovery } = require("../../models/Operations");
 const recovery = require("./recovery");
 const quality = require("./quality");
+const dispatch = require("./dispatch");
 const access = require("./access");
-const { accessConcern } = require("./health");
+const { accessConcern, reminderHealth } = require("./health");
 const { collect } = require("./alerts");
 const traffic = require("./traffic");
 const { settings, Snapshot } = require("../reviewImports");
@@ -21,6 +22,9 @@ const timeout = 4000;
 // Order is intentional. A potentially duplicated order takes precedence
 // over a stalled import. Persist only counts and stable categories.
 const responsibilities = {
+  delivery: ["Delivery exceptions", "Review overdue and disrupted shipments before updating tracking.", "purchasing"],
+  reminders: ["Reminder delivery is late", "Review the queue and recheck consent before retrying.", "health"],
+  reporting: ["Daily briefing delayed", "Review the reporting worker and the latest saved briefing.", "health"],
   uncertain: ["Purchasing", "Unconfirmed purchases. Check supplier records before reordering.", "purchasing"],
   payments: ["Payments", "Check payment authentication, capture and webhook health.", "health"],
   security: ["Access monitoring", "Review the access monitor for elevated denials or rate limiting.", "health"],
@@ -58,7 +62,7 @@ function last15(now) {
 async function inspect(now) {
   const old = new Date(+now - 5 * minute);
   const keys = settings().filter((rule) => rule.rights !== "link").map((rule) => rule.key);
-  const [groups, stalled, blocked, recent, reviews, security] = await Promise.all([
+  const [groups, stalled, blocked, recent, reviews, security, delivery, reminders, briefing] = await Promise.all([
     collect(now),
     Job.find({
       active: true,
@@ -78,7 +82,18 @@ async function inspect(now) {
     keys.length ? Snapshot.find({ _id: { $in: keys }, lastFailure: { $type: "date" } })
       .select("_id").limit(101).maxTimeMS(timeout).lean() : [],
     access.summary(last15(now)),
+    require("../../models/ManualFulfilment").Line.find({ open: true, $or: [
+      { status: "Delivery issue" },
+      { status: { $in: ["Shipped", "Out for delivery", "Awaiting dispatch"] },
+        expectedDeliveryDate: { $lt: new Date(+now - 86400000) } },
+    ] }).select("_id").limit(101).maxTimeMS(timeout).lean(),
+    reminderHealth(now),
+    require("../../models/Operations").Briefing.findOne().sort({ _id: -1 })
+      .select("until").maxTimeMS(timeout).lean(),
   ]);
+  if (delivery.length) groups.delivery = delivery;
+  if (reminders?.live && !reminders.paused && reminders.overdue) groups.reminders = { length: reminders.overdue };
+  if ((!briefing && process.uptime() > 900) || now - briefing?.until > 25 * 3600000) groups.reporting = [true];
   if (accessConcern(security)) groups.security = { length: security.denied + security.limited };
   return { ...groups, stalled, blocked, reviews, api: traffic.degradation(recent) ? [true] : [] };
 }
@@ -156,6 +171,14 @@ async function tick(now = new Date()) {
     if (!snapshot) groups.recovery = [true];
     if (!inspection || inspection.result.defects)
       groups.quality = { length: inspection?.result.defects || 1 };
+    groups.checkoutDefects = inspection?.result.defects;
+    groups.qualityCheckedAt = inspection?.result.checkedAt;
+    const payment = require("../paymentHealth").lastObservation();
+    groups.paymentsHealthy = !!(payment?.checkoutEnabled && !payment.alerts && now - payment.checkedAt < 660000);
+    if (process.uptime() > 660 && !groups.paymentsHealthy && !groups.payments.length) groups.payments = [true];
+    const assignments = await dispatch.plan(groups, responsibilities, now).catch(() => null);
+    if (!assignments) groups.recovery = [true];
+    let counts;
     await mongoose.connection.transaction(async (session) => {
       const requeued = groups.stalled.length && process.env.GYMDROBE_SUPERVISOR_REPAIR !== "false"
         ? await restoreSchedules(now, session) : 0;
@@ -167,6 +190,7 @@ async function tick(now = new Date()) {
         { session, maxTimeMS: timeout },
       );
       if (saved.matchedCount !== 1) throw Error("Supervisor lease expired");
+      if (assignments) counts = await dispatch.persist(assignments, now, session);
       const observation = { checkedAt: now, elapsedMs, requeued, ...result };
       if (snapshot) {
         const { restricted, withStock, soldOut, unknown, missingMRP } = snapshot.totals;
@@ -179,6 +203,8 @@ async function tick(now = new Date()) {
       if (inspection?.save) await inspection.save(session);
       await Observation.create([observation], { session });
     }, { maxCommitTimeMS: timeout });
+    if (counts) console.info("Department dispatch", JSON.stringify(counts));
+    else console.warn("Department dispatch deferred.");
     return true;
   } catch (error) {
     await Lease.updateOne(
@@ -209,6 +235,13 @@ async function summary(range) {
     recovery.transitions(range.$gte, range.$lt).catch(() => null),
   ]);
   const totals = row || { checks: 0 };
+  Object.assign(totals, await dispatch.metrics(range).catch(() => null));
+  const counters = ["evidenceGained", "evidenceLost", "optionsEnabled", "optionsDisabled"];
+  const [deltas] = await Audit.aggregate([
+    { $match: { type: "option-coverage", createdAt: range } },
+    { $group: { _id: null, ...Object.fromEntries(counters.map(k => [k, { $sum: "$after." + k }])) } },
+  ]).option({ maxTimeMS: timeout });
+  for (const key of counters) totals[key] = deltas?.[key] || 0;
   if (latest) totals.recovery = latest;
   if (events) {
     totals.purchaseRecovered = 0;
