@@ -1,5 +1,17 @@
 # Operations dashboard and order reconciliation
 
+## Monitoring and reporting
+
+The operations panel shows fifteen responsibilities across shared backend processes. A role only gets an active signal from observed work or a recent heartbeat. Monitoring a payment provider does not establish merchant eligibility or confirm a bank deposit. Spending limits are separate from a provider balance.
+
+The supervisor checks a rotating sample of up to 128 public records every 30 minutes. It checks local stock, variant selection, price and photography metadata without reserving units. A pass means the sampled selection cleared these local checks. Customers still need live stock verification and a successful checkout. Holds include catalogues awaiting evidence and sold out records. The separate recovery report explains preview restrictions. The supervisor commits its cursor and sample together under its lease and stores up to five product examples for the admin. No supplier credentials or customer information go into those examples.
+
+Access monitoring stores anonymous counts for seven days. A 15-minute window with ten rate limits or at least twenty denials affecting at least one request in five prompts review. The signal never changes customer access. Shopping reminder health respects the existing live gate and consent checks.
+
+The daily briefing covers orders from midnight through 9 pm India time and retries after an interruption. Full-day reporting remains separate. Reports group orders by creation time and use known costs. Export from the authenticated dashboard, using the workbook for multilingual names. Keep exported files private.
+
+Use a disposable loopback replica set for the operations, drift checkout and quality scale scripts under `scripts/qa`. The scale script inserts synthetic inventories at four sizes through 100,000 products and measures parallel catalogue samples and full scans. The frontend paired browser check exercises payment recovery in a separate synthetic store.
+
 The API uses the existing admin role and bearer session. The dashboard is available at `/admin/operations`. The team view combines measured worker signals with on-demand support and shipment events. Delivery is event-driven. Brand research shares the inventory worker and product listing shares the pricing worker. A missing signal is shown as unavailable even when the setting is enabled.
 
 ## Order accounting

@@ -12,6 +12,7 @@ const {
 } = require("../../models/Purchasing");
 const { eligible, limits, check, day } = require("./rules");
 const vendors = require("./adapter");
+const { signingConfigured } = require("./shipments");
 
 const supplierFields =
   "status +verification +fulfillment +marketplaceAccount +portalWorkspace";
@@ -158,7 +159,7 @@ async function pause(paused, actor) {
   });
 }
 async function dashboard() {
-  const [control, sources, policies, counts, issues] = await Promise.all([
+  const [control, sources, policies, counts, issues, held, tracking] = await Promise.all([
     Control.findById("global").lean(),
     Connection.find({})
       .select(
@@ -167,11 +168,27 @@ async function dashboard() {
       .lean(),
     Policy.find({}).lean(),
     Attempt.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }]),
-    Attempt.find({ status: { $in: ["review", "uncertain", "submitted"] } })
-      .select("orderNumber brand status reason updatedAt -_id")
+    Attempt.find({
+      $or: [
+        { status: { $in: ["review", "uncertain", "submitted"] } },
+        { status: "purchased", trackingDue: { $exists: true }, trackingFailures: { $gte: 3 } },
+      ],
+    })
+      .select("orderNumber brand status reason updatedAt trackingFailures -_id")
       .sort({ updatedAt: -1 })
       .limit(50)
       .lean(),
+    Attempt.distinct("connection", { status: { $in: ["submitted", "uncertain"] } }),
+    Attempt.aggregate([
+      { $match: { status: "purchased", trackingDue: { $exists: true } } },
+      { $group: {
+        _id: null,
+        monitored: { $sum: 1 },
+        needsReview: { $sum: { $cond: [{ $gte: ["$trackingFailures", 3] }, 1, 0] } },
+        lastSuccess: { $max: "$trackingCheckedAt" },
+      } },
+      { $project: { _id: 0 } },
+    ]),
   ]);
   const [suppliers, budgets] = await Promise.all([
     Supplier.find({ _id: { $in: sources.map((c) => c.supplier) } })
@@ -182,6 +199,7 @@ async function dashboard() {
     }).lean(),
   ]);
   const index = (rows) => new Map(rows.map((r) => [String(r._id), r]));
+  const onHold = new Set(held.map(String));
   const pMap = index(policies),
     sMap = index(suppliers),
     bMap = index(budgets);
@@ -189,7 +207,12 @@ async function dashboard() {
     liveEnabled: vendors.liveEnabled(),
     paused: !!control?.paused,
     lastCheck: control?.lastCheck || null,
-    issues,
+    tracking: tracking[0] || { monitored: 0, needsReview: 0, lastSuccess: null },
+    issues: issues.map(({ trackingFailures, ...issue }) =>
+      issue.status === "purchased" && trackingFailures >= 3
+        ? { ...issue, reason: "Tracking checks failed. Verify the supplier connection and shipment." }
+        : issue,
+    ),
     counts: {
       review: 0,
       uncertain: 0,
@@ -205,6 +228,8 @@ async function dashboard() {
         id,
         brand: c.brand || c.name || c.origin,
         connected: !!adapter,
+        trackingEnabled: !!adapter?.tracking && signingConfigured(id),
+        awaitingReceipt: onHold.has(id),
         directShipping: eligible(c, sMap.get(String(c.supplier))),
         enabled: policy?.enabled === true,
         testedAt:

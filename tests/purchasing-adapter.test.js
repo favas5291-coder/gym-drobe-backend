@@ -181,3 +181,22 @@ test("emergency stop after DNS verification prevents a submission", async (t) =>
   await source.submit(payload, async () => true);
   assert.equal(calls.length, 1);
 });
+
+test("opt-in tracking polls only the bound HTTPS account using opaque GET references", async (t) => {
+  const calls = transport(t, () => ({ data: { status: "pending" } }));
+  configure();
+  const original = adapter(connection);
+  assert.equal(original.tracking, undefined);
+  configure({ pollTracking: "true" });
+  assert.equal(adapter(connection).tracking, undefined);
+  configure({ pollTracking: true });
+  const enabled = adapter(connection);
+  assert.equal(enabled.key, original.key);
+  await assert.rejects(enabled.tracking("../bad"));
+  assert.deepEqual(await enabled.tracking("gd_1"), { status: "pending" });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url.pathname, "/integration/v1/orders/gd_1/tracking");
+  assert.equal(calls[0].opts.method, "GET");
+  assert.equal(calls[0].opts.headers["X-Partner-Account"], account);
+  assert.equal(calls[0].body, null);
+});

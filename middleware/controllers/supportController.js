@@ -212,7 +212,7 @@ exports.createTicket = handle(
     }
 
     // Keep the original ticket even when a secondary lookup is unavailable.
-    const result = await assistance({ subject, category, message:text, productId }, order)
+    const result = await assistance({ subject, category, message: text, productId, language: req.body.language }, order)
       .catch(() => ({ priority:"review" }));
     let ticket;
 

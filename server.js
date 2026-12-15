@@ -125,6 +125,18 @@ app.get("/api/health", (req, res) => {
   });
 });
 
+const accessMetrics = process.env.PARTNER_IMPORT_ENABLED === "true"
+  ? require("./utils/operations/access").meter()
+  : null;
+if (accessMetrics) {
+  app.use([
+    "/api/auth", "/api/admin", "/api/payments", "/api/billing",
+    "/api/brands/admin", "/api/cart-addons/admin", "/api/kits/admin",
+    "/api/marketing/admin", "/api/marketplace/admin", "/api/orders/admin",
+    "/api/products/admin", "/api/reminders/admin", "/api/supplier-portal/admin",
+    "/api/support/admin",
+  ], accessMetrics.observe);
+}
 app.use("/api/reminders",reminders.router);
 const shopMetrics = process.env.PARTNER_IMPORT_ENABLED === "true"
   ? require("./utils/operations/traffic").meter()
@@ -465,7 +477,7 @@ function shutdown() {
     marketingRetry = null;
   }
 
-  const workersStopped = Promise.all([stopPaymentHealth?.(), shopMetrics?.stop(), stopReminderWorker?.(), stopPartnerWorker?.(), stopPurchasing?.(), stopOperations?.(), stopReviews?.()]);
+  const workersStopped = Promise.all([stopPaymentHealth?.(), shopMetrics?.stop(), accessMetrics?.stop(), stopReminderWorker?.(), stopPartnerWorker?.(), stopPurchasing?.(), stopOperations?.(), stopReviews?.()]);
   stopMarketingWorker();
 
   stopping = (async () => {

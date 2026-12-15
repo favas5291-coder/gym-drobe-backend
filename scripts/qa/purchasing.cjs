@@ -3,13 +3,15 @@
 const m = require("mongoose");
 const assert = require("node:assert/strict");
 const express = require("express");
-const { randomUUID } = require("node:crypto");
+const { randomUUID, createHmac } = require("node:crypto");
 const jwt = require("jsonwebtoken");
 const { Line } = require("../../models/ManualFulfilment");
 const Order = require("../../models/Order");
 const Supplier = require("../../models/Supplier");
 const PaymentAttempt = require("../../models/PaymentAttempt");
 const { Connection, Listing } = require("../../models/PartnerImport");
+const DeliveryEvent = require("../../models/DeliveryEvent");
+const { pollTracking } = require("../../utils/purchasing/tracking");
 const {
   Policy,
   Attempt,
@@ -34,6 +36,7 @@ const config = {
   expensesPaise: 1000,
 };
 const receipts = new Map(),
+  trackers = new Map(),
   submissions = [],
   quotes = [];
 let live = false,
@@ -42,8 +45,9 @@ let live = false,
   beforeSend = async () => {},
   account = "A";
 vendors.liveEnabled = () => live;
-vendors.adapter = () => ({
+vendors.adapter = (connection) => ({
   key: account,
+  tracking: trackers.get(String(connection._id)),
   test: async () => true,
   quote: async (payload) => {
     quotes.push(payload);
@@ -348,6 +352,7 @@ async function run() {
         Order,
         Supplier,
         PaymentAttempt,
+        DeliveryEvent,
         Connection,
         Listing,
         Attempt,
@@ -413,6 +418,23 @@ async function run() {
     console.log(
       "PASS admin authentication, disabled default, stale integration test and no retroactive purchases",
     );
+    const trackingKey = randomUUID();
+    process.env.GYMDROBE_DELIVERY_KEYS = JSON.stringify({ [a.connection]: trackingKey });
+    const trackingCalls = [];
+    trackers.set(String(a.connection), async (reference) => {
+      trackingCalls.push(reference);
+      const connection = String(a.connection);
+      const sentAt = Date.now();
+      const payload = JSON.stringify({
+        id: "delivered-1", reference,
+        supplierOrderNumber: receipts.get(reference).supplierOrderNumber,
+        status: "delivered", trackingNumber: "TEST-TRACKING-1",
+        carrier: "Controlled Courier", occurredAt: new Date(sentAt).toISOString(),
+      });
+      const signature = createHmac("sha256", trackingKey)
+        .update(connection + "." + sentAt + "." + payload).digest("hex");
+      return { connection, sentAt, payload, signature };
+    });
     const first = await order([a, b]);
     const pending = await (await call("/manual?orderId=" + first.ref)).json();
     assert.equal(pending.items.length, 2);
@@ -444,6 +466,17 @@ async function run() {
     console.log(
       "PASS concurrent workers, multi-brand payment, one submission per line, blocked manual collision, no receipt PII",
     );
+    assert.equal((await policy.dashboard()).tracking.monitored, 1);
+    assert.equal((await Attempt.findById(first.lines[1])).trackingDue, undefined);
+    await Attempt.updateOne({ _id: first.line }, { $set: { trackingDue: new Date(0) } });
+    await Promise.all([pollTracking(), pollTracking()]);
+    assert.deepEqual(trackingCalls, [(await Attempt.findById(first.line)).reference]);
+    assert.equal((await policy.dashboard()).tracking.monitored, 0);
+    assert.equal((await Line.findById(first.line)).status, "Delivered");
+    assert.equal((await Line.findById(first.lines[1])).status, "Purchased");
+    assert.equal((await Order.findById(first.id)).status, "processing");
+    trackers.clear();
+    console.log("PASS scheduled signed tracking updates one shipment once without completing another brand");
     const fixtureTest = await order([a]);
     await PaymentAttempt.updateOne(
       { _id: fixtureTest.id },
@@ -471,6 +504,14 @@ async function run() {
     await worker.tick();
     mode = "success";
     assert.deepEqual(await states(interrupted), ["uncertain"]);
+    const afterTimeout = await order([a]);
+    const priorQuotes = quotes.length;
+    await worker.tick();
+    assert.deepEqual(await states(afterTimeout), ["review"]);
+    assert.equal(quotes.length, priorQuotes);
+    assert.equal((await policy.dashboard()).brands.find(
+      (brand) => brand.id === String(a.connection),
+    ).awaitingReceipt, true);
     assert.equal(
       (await Line.findById(interrupted.line)).status,
       "Purchase reconciliation",
@@ -482,6 +523,9 @@ async function run() {
     await policy.pause(true, token);
     await worker.tick();
     assert.deepEqual(await states(interrupted), ["purchased"]);
+    assert.equal((await policy.dashboard()).brands.find(
+      (brand) => brand.id === String(a.connection),
+    ).awaitingReceipt, false);
     assert.equal(submissions.length, 3);
     const paused = await order([a]);
     await worker.tick();
@@ -552,9 +596,11 @@ async function run() {
     beforeSend = async () => policy.pause(true, token);
     await worker.tick();
     assert.deepEqual(await states(mid), ["uncertain"]);
+    const lockedVersion = (await Line.findById(mid.line)).version;
     await Attempt.updateOne({ _id: mid.line }, { $set: { due: new Date(0) } });
     await worker.tick();
     assert.deepEqual(await states(mid), ["uncertain"]);
+    assert.equal((await Line.findById(mid.line)).version, lockedVersion);
     assert.equal(submissions.length, 4);
     console.log(
       "PASS removed administrator, account change, last-moment emergency stop and no retry on unknown receipt",
@@ -562,6 +608,30 @@ async function run() {
     beforeSend = async () => {};
     await policy.pause(false, token);
     await checkRisk();
+    const concurrent = await fixture("Concurrent brand");
+    await approve(concurrent);
+    const one = await order([concurrent]), two = await order([concurrent]);
+    let duringQuote;
+    beforeQuote = async () => {
+      beforeQuote = async () => {};
+      await worker.tick();
+      duringQuote = await states(two);
+    };
+    await worker.tick();
+    assert.deepEqual(duringQuote, [undefined]);
+    assert.deepEqual(await states(one), ["purchased"]);
+    assert.deepEqual(await states(two), ["purchased"]);
+    console.log("PASS normal overlapping same-brand orders wait for the active purchase and both complete");
+    live = false;
+    const disabled = await order([a]);
+    const quoteCount = quotes.length;
+    await worker.tick();
+    assert.deepEqual(await states(disabled), ["review"]);
+    assert.equal((await Line.findById(disabled.line)).status, "Awaiting purchase");
+    live = true;
+    await worker.tick();
+    assert.equal(quotes.length, quoteCount);
+    console.log("PASS disabled server hands off to manual review without later automatic spending");
   } finally {
     if (server) server.close();
     await m.connection.dropDatabase();

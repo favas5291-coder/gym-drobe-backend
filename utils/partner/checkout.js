@@ -115,17 +115,16 @@ async function verifyPartnerItems(
       )
         throw unavailable();
       const {fields: live, pricingDetails} = normalized(current, source, listing.overrides);
+      const selected = items.filter(i => String(i.product) === String(product._id));
       if (
         source.mrpRequired &&
         !require("./mrp").exempt(source, current) &&
         live.variantPrices.some((v) => !Number.isSafeInteger(v.mrpUnitAmount) || v.mrpUnitAmount <= 0) &&
-        !require("./verifiedOptions").coversPublished(product, live, source)
+        !require("./verifiedOptions").coversSelection(product, live, source, selected)
       )
         throw unavailable();
       const requirements = new Map();
-      for (const item of items.filter(
-        (i) => String(i.product) === String(product._id),
-      )) {
+      for (const item of selected) {
         const size = item.selectedSize || "",
           color = item.selectedColor || "";
         if (!Number.isSafeInteger(item.quantity) || item.quantity <= 0)

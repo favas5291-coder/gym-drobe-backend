@@ -111,7 +111,7 @@ async function run() {
     const first = await Promise.all([tick(), tick()]);
     assert.equal(first.filter(Boolean).length, 1);
     const dash = await api("/?period=month");
-    assert.equal(dash.roles.length, 8);
+    assert.equal(dash.roles.length, 15);
     assert.equal(dash.counts.orders, 1);
     assert.equal(dash.finance.realizedContribution, null);
     assert.equal((await api("/daily")).reports.length, 1);
@@ -177,6 +177,11 @@ async function run() {
     assert.equal(runs.filter(Boolean).length, 1);
     const health = await api("/supervisor");
     assert.equal(health.stale, false);
+    assert.equal(health.quality.checked, 3);
+    assert.equal(health.quality.held, 3);
+    assert.equal(health.quality.eligible, 0);
+    assert.equal(health.quality.defects, 0);
+    assert.ok(!("cursor" in health.quality));
     assert.equal(health.recent.length, 1);
     assert.equal(health.recent[0].requeued, 2);
     assert.ok(health.recent[0].issues.some((item) => item.code === "api"));
@@ -254,7 +259,7 @@ async function run() {
       1799,
     );
     console.log(
-      "PASS operations access, demo isolation, eight roles, supervisor recovery fences, API metrics, overlapping leases, receipt evidence, revision replay, stale costs and privacy.",
+      "PASS operations access, demo isolation, fifteen roles, checkout inspection, supervisor recovery fences, API metrics, overlapping leases, receipt evidence, revision replay, stale costs and privacy.",
     );
   } finally {
     if (server) server.close();

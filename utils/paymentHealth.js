@@ -181,4 +181,8 @@ function start() {
   };
 }
 
-module.exports = { activeAlerts, inspect, read, recordWebhook, start };
+const lastObservation = () => snapshot ? {
+  checkedAt: new Date(snapshot.checkedAt), alerts: current().alerts.length,
+  mode: snapshot.mode, checkoutEnabled: snapshot.checkoutEnabled,
+} : null;
+module.exports = { activeAlerts, inspect, read, recordWebhook, start, lastObservation };

@@ -44,7 +44,7 @@ function configuration(connection) {
     const key = createHash("sha256")
       .update(JSON.stringify([id, supplier, origin, base, account]))
       .digest("hex");
-    return { key, origin, account, base, token };
+    return { key, origin, account, base, token, pollTracking: map[id].pollTracking === true };
   } catch {
     return null;
   }
@@ -171,6 +171,12 @@ function adapter(connection) {
       if (!identifier(reference)) throw unavailable();
       return request(config, "/orders/" + reference);
     },
+    ...(config.pollTracking ? {
+      async tracking(reference) {
+        if (!identifier(reference)) throw unavailable();
+        return request(config, "/orders/" + reference + "/tracking");
+      },
+    } : {}),
   };
 }
 module.exports = { adapter, liveEnabled };

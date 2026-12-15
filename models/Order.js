@@ -1468,6 +1468,10 @@ orderSchema.index({
   createdAt: -1,
 });
 
+// Finance scans real orders by reporting window and by revision watermark.
+orderSchema.index({ "metadata.demo": 1, createdAt: -1, _id: -1 });
+orderSchema.index({ "metadata.demo": 1, updatedAt: -1 });
+
 orderSchema.pre("save", async function () {
   if (this.isNew && this.items.some(item => item.marketplace)) {
     await require("../utils/marketplace/settlement").initializeOrder(this, this.$session());

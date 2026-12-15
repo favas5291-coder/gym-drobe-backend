@@ -247,6 +247,43 @@ test("only explicitly covered variants of an approved source can pass revalidati
   await assert.rejects(check(line("XL")), recheck);
 });
 
+test("zero inventory counts on sold-out sizes do not stop the verified status-only sizes at payment", async t => {
+  const { line, check, physical, ajax } = fixture(t);
+  physical.variants[0].inventory_quantity = 0;
+  physical.variants[1].inventory_quantity = "0";
+  const l = line("L");
+  assert.equal((await check(l)).get(l).variantId, "43");
+  // Even when the Ajax representation contradicts the explicit zero, the
+  // empty size must not be available through a direct checkout request.
+  ajax.variants[0].available = true;
+  await assert.rejects(check(line("S")), /out of stock/);
+  await assert.rejects(check(l, l), recheck);
+  physical.variants[1].inventory_quantity = 3;
+  await assert.rejects(check(l), recheck);
+});
+
+test("losing a sibling's MRP between syncs does not pause a separately verified active size", async t => {
+  const { source, product, line, check, ajax } = fixture(t);
+  Object.assign(source, {
+    syncStock: true, syncPrice: true, autoPublish: true, releaseWhenReady: true,
+    cataloguePermission: { origin: source.origin, supplier: source.supplier, showPending: true, approvedAt: new Date() },
+    verifiedMrps: { v_43: 999 },
+  });
+  const l = line("L"), xl = line("XL");
+  assert.equal((await check(l)).get(l).variantId, "43");
+  await assert.rejects(check(xl), recheck);
+  await assert.rejects(check(l, xl), recheck);
+  await assert.rejects(check(l, l), recheck);
+  source.syncStock = false;
+  await assert.rejects(check(l), recheck);
+  source.syncStock = true;
+  ajax.variants[2].available = false;
+  await assert.rejects(check(l), /out of stock/);
+  ajax.variants[2].available = true;
+  product.variantPrices[2].mrpUnitAmount = null;
+  await assert.rejects(check(l), recheck);
+});
+
 test("checkout rechecks approved Ajax ceilings by variant and preserves stricter evidence", async t => {
   const { source, line, check, physical, ajax } = fixture(t);
   const l = line("L");

@@ -109,6 +109,54 @@ test("a permitted official page can supply two independently identified ceilings
   raw.variants[0].sku = "different";
   assert.equal(stats(raw, source).verified, false);
 });
+test("reordering the same variants retains exact unexpired page evidence without another request", async () => {
+  const { enrichPrices, fingerprint } = require("../utils/partner/pageMrp");
+  const raw = row();
+  const stamp = extract(evidence, raw);
+  raw.variants.reverse();
+  raw.variants[0].availability = false;
+  const cache = new Map([["1", { pageMrp: stamp }]]);
+  let reads = 0;
+  await enrichPrices({ ...source, syncPrice: true }, [raw], async () => { reads++; }, cache);
+  assert.equal(reads, 0);
+  assert.equal(raw.pageMrp.expires, stamp.expires);
+  assert.deepEqual(resolve(raw, source).variants.map(v => [v.id, v.mrp]), [[22, 2399], [21, 2199]]);
+  assert.equal(resolve(raw, source, stamp.expires).variants[0].mrp, undefined);
+  raw.pageMrp = { ...stamp, key: fingerprint(raw, true) };
+  assert.equal(stats(raw, source).verified, true);
+  for (const patch of [{ sourcePrice: 1798 }, { id: 23 }, { sku: "BLUE-L" }, { size: "L" }, { color: "Grey" }]) {
+    const changed = { ...raw, variants: [{ ...raw.variants[0], ...patch }, raw.variants[1]] };
+    assert.equal(stats(changed, source).missing, 2);
+  }
+});
+test("manufacturer declarations match Shopify product GIDs without accepting variant or unrelated IDs", () => {
+  const read = id => extract(evidence.replace('"productGroupID":"1"', '"productGroupID":"' + id + '"'), row());
+  assert.deepEqual(read("gid://shopify/Product/1").values, [["21", 2199], ["22", 2399]]);
+  for (const id of ["gid://shopify/ProductVariant/1", "gid://shopify/Product/2", "gid://other/Product/1"])
+    assert.deepEqual(read(id).values, []);
+});
+test("a single variant offer on a canonical parent page requires its own evidence", () => {
+  const p = product();
+  const offer = { ...p.offers, sku: p.sku, mrp: 2199 };
+  const read = (change, parent) => extract('<script type="application/ld+json">' + JSON.stringify({
+    "@type": "Product", url: row().url, sku: p.sku, mrp: 9999, ...parent, offers: { ...offer, ...change },
+  }) + "</script>", row());
+  const fresh = read();
+  assert.deepEqual(fresh.matches, ["21"]);
+  assert.deepEqual(fresh.values, [["21", 2199]]);
+  const raw = row();
+  raw.pageMrp = fresh;
+  assert.equal(stats(raw, source).missing, 1);
+  assert.deepEqual(read({ mrp: undefined, compare_at_price: 2199 }).values, []);
+  assert.deepEqual(read({ price: 1599 }).conflicts, ["21"]);
+  for (const change of [
+    { sku: undefined }, { sku: "BLUE-M" }, { color: "Black" }, { size: "L" },
+    { url: row().url }, { url: product(1).url }, { priceCurrency: "USD" },
+    { requiresCoupon: true }, { priceValidUntil: "2000-01-01" },
+  ]) assert.deepEqual(read(change).matches, []);
+  for (const parent of [{ membersOnly: true }, { sku: "BLUE-M" }, { url: "https://other.example" }])
+    assert.deepEqual(read({}, parent).matches, []);
+});
 test("wrong variant, price, product, expiry and comparison data never relax a hold", () => {
   const p = product();
   for (const node of [

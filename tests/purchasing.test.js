@@ -184,6 +184,9 @@ test("Order facts must be reconciled, eligible, fresh and reserved", () => {
     { publicationHold: true },
     { discontinued: true },
     { lastVerified: new Date(0) },
+    { lastVerified: new Date(Date.now() + 86400000) },
+    { lastVerified: "not a date" },
+    { source: { variants: [variant, { ...variant, size: "S" }] } },
     { connection: "untrusted" },
   ])
     assert.throws(() =>
@@ -200,6 +203,7 @@ test("An exact prepaid single-item quote must cover approved overhead and suppli
     { pincode: "123457" },
     { deliverable: false },
     { payment: "cod" },
+    { collectOnDelivery: true },
     { expiresAt: Date.now() },
     { totalPaise: 82901 },
     { currency: "USD" },
@@ -241,7 +245,7 @@ test("Supplier receipt must match reserved reference, paid amount and variant", 
     status: "accepted",
     supplierOrderNumber: "S-1",
   };
-  const attempt = { ...input, totalPaise: 82900 };
+  const attempt = { ...input, purchasePaise: 79900, shippingPaise: 3000, totalPaise: 82900 };
   assert.equal(receipt(attempt, accepted).supplierOrderNumber, "S-1");
   for (const changes of [
     { currency: "USD" },
@@ -250,6 +254,13 @@ test("Supplier receipt must match reserved reference, paid amount and variant", 
     { items: [{ ...input.item, color: "Red" }] },
     { reference: "other" },
     { totalPaise: 1 },
+    { payment: "cod" },
+    { collectOnDelivery: true },
+    { deliveryMethod: "express" },
+    { extras: true },
+    { duePaise: 10 },
+    { subscription: true },
+    { purchasePaise: 79999, shippingPaise: 2901 },
   ]) {
     assert.throws(() => receipt(attempt, { ...accepted, ...changes }));
   }

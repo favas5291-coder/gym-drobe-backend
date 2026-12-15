@@ -157,7 +157,8 @@ test("health never infers active operations from settings alone", () => {
     },
     now,
   );
-  assert.equal(result.length, 8);
+  assert.equal(result.length, 15);
+  assert.ok(result.every(r => r.department && r.action && r.cadence));
   assert.equal(
     result.some((r) => r.status === "Active"),
     false,

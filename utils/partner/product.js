@@ -100,6 +100,12 @@ function normalized(raw, source, overrides = {}, { preview = false } = {}) {
   // observation is a safe zero alongside counted siblings, never permission
   // to infer the quantity of a positive status-only variant.
   const hasCounts = offers.some(v => v?.stock != null);
+  // Conversely, some stores expose a numeric zero only for sold-out sizes
+  // and hide positive counts. Keep the zero unavailable in the status ledger.
+  // A single positive or malformed count still requires the counted ledger.
+  const zero = v => v.stock === 0 || v.stock === "0";
+  const statusWithZeros = hasCounts && offers.every(v => v.stock == null || zero(v)) &&
+    offers.some(v => statusOnly(v, source) && v.availability === true);
   let total = 0, stockPending = false;
   for (const v of offers) {
     const size = plain(v.size, 50),
@@ -124,7 +130,9 @@ function normalized(raw, source, overrides = {}, { preview = false } = {}) {
       ids.add(id);
     }
     const restriction = require("./deferredStock").restriction(v);
-    const status = statusOnly(v, source) && !(hasCounts && v.availability === false);
+    const sold = v.availability === false || v.availability === "out_of_stock";
+    const status = (statusOnly(v, source) && (!hasCounts || statusWithZeros || !sold)) ||
+      (statusWithZeros && zero(v) && v.id != null);
     // Zero in the numeric ledger means no counted inventory. Permission to order
     // one is a separate, locally consumable allowance, never a supplier quantity.
     // Missing quantities can produce a display-only draft. Keep the source
@@ -135,13 +143,15 @@ function normalized(raw, source, overrides = {}, { preview = false } = {}) {
     const deliverable = v?.deliveryAvailable !== false && raw.deliveryAvailable !== false &&
       !v?.discontinued && !v?.publicationRestricted && !raw.discontinued && !raw.publicationRestricted;
     const count = status || pending || !deliverable ? 0 : stock(v);
-    if (status)
+    if (status) {
+      const available = deliverable && !restriction && !zero(v) && v.availability === true;
       allowances.push({
         size,
         color,
-        available: deliverable && !restriction && v.availability,
-        remaining: deliverable && !restriction && v.availability && source.statusSales === true ? 1 : 0,
+        available,
+        remaining: available && source.statusSales === true ? 1 : 0,
       });
+    }
     const { active, comparison } = require("./offers");
     if (!active(raw, v))
       throw Error(

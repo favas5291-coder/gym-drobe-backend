@@ -9,6 +9,7 @@ function startOf(period, now) {
   if (period === "week")
     d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
   if (period === "month") d.setUTCDate(1);
+  if (period === "year") d.setUTCMonth(0, 1);
   return new Date(Number(d) - ist);
 }
 
@@ -41,6 +42,7 @@ function reconcile(
   receipt = null,
   automatic = [],
   settlements = [],
+  awaitingConfirmation = false,
 ) {
   const p = order.payment || {},
     issues = [];
@@ -75,6 +77,7 @@ function reconcile(
         paise(order.refund.amount) <= refunded));
   if (!reconciled) issues.push("Reconcile customer payment");
   if (refundOpen || returned) issues.push("Review returns or refund");
+  if (awaitingConfirmation) issues.push("Verify supplier order before retrying");
   if (cancelled && paid > 0)
     issues.push("Check retained payment after cancellation");
   if (delivered && due > 0) issues.push("Collect outstanding balance");
@@ -185,6 +188,7 @@ function reconcile(
     (delivered || (cancelled && paid === 0)) &&
     sales != null;
   const realizedContribution =
+    !awaitingConfirmation &&
     purchased &&
     purchases != null &&
     costsKnown &&
@@ -204,6 +208,26 @@ function reconcile(
       : null;
   if ((realizedContribution ?? estimatedContribution) < 0)
     issues.push("Negative contribution");
+
+  // Estimate only the items waiting for a supplier purchase. An unknown
+  // purchase state, a missing quantity or an unconfirmed source price must
+  // not become a zero-cost supplier commitment.
+  const fullyPaid = settled && p.status === "paid";
+  const estimatedOutstandingCosts = awaitingConfirmation
+    ? null
+    : failed || cancelled || purchased || returned || refundOpen || refunded > 0
+      ? 0
+      : !complete || !fullyPaid
+        ? null
+        : total(sourced.map((line, index) => {
+            if (line.purchasedAt) return 0;
+            const { quantity, sourcing } = items[index];
+            const unit = sourcing?.sourceUnitPaise;
+            return line.status === "Awaiting purchase" &&
+              integer(quantity) && quantity > 0 && integer(unit) && unit > 0
+              ? unit * quantity
+              : null;
+          }));
 
   return {
     orderId: String(order._id),
@@ -227,7 +251,7 @@ function reconcile(
     shipping,
     expenses,
     automaticPurchase,
-    manualPurchase: purchased && !automatic.length,
+    manualPurchase: purchased && !automatic.length && !awaitingConfirmation,
     paymentMismatch: !reconciled,
     refundOpen,
     // Supplier settlement obligations and direct purchase costs are distinct.
@@ -248,7 +272,7 @@ function reconcile(
     taxes: receipt?.taxPaise ?? null,
     returnShipping: receipt?.returnShippingPaise ?? null,
     reimbursed: receipt?.reimbursementPaise ?? null,
-    canConfirmExpenses: purchases != null && shipping != null && reconciled,
+    canConfirmExpenses: !awaitingConfirmation && purchases != null && shipping != null && reconciled,
     confirmedExpenses: receipt
       ? {
           reference: receipt.reference,
@@ -270,6 +294,10 @@ function reconcile(
         : null,
     estimatedContribution,
     realizedContribution,
+    paid: fullyPaid,
+    awaitingConfirmation,
+    shipped: !cancelled && ["shipped", "out-for-delivery"].includes(order.status),
+    estimatedOutstandingCosts,
     delivered,
     purchased,
     cancelled,
@@ -298,6 +326,7 @@ const fields = [
   "codDue",
   "codAdvances",
   "balancesDue",
+  "estimatedOutstandingCosts",
   "estimatedContribution",
   "realizedContribution",
 ];
@@ -311,6 +340,9 @@ function summary() {
       refundOpen: 0,
       negativeContribution: 0,
       orders: 0,
+      paid: 0,
+      awaitingConfirmation: 0,
+      shipped: 0,
       purchased: 0,
       delivered: 0,
       cancelled: 0,
@@ -333,6 +365,9 @@ function accumulate({ finance, counts }, entry) {
     "refundOpen",
     "paymentMismatch",
     "purchased",
+    "paid",
+    "awaitingConfirmation",
+    "shipped",
     "delivered",
     "cancelled",
     "unresolvedCosts",
