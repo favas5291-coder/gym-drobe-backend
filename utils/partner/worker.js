@@ -242,9 +242,15 @@ async function applyItem(raw, source, job, session, batch, entry) {
     row.applied?.fields &&
     PRICE.some((k) => !same(product.get(k), row.applied.fields[k]));
   const updatePrice = source.syncPrice && !editedPrice;
-  let fields, pricingDetails, stockPending, upstreamStock;
+  const canRelease = updatePrice && row.overrides?.price == null &&
+    !batch.supplier?.marketplaceAccount && isReady(batch.supplier) &&
+    raw.inventoryUrl && raw.fulfillmentReady === true && raw.deliveryAvailable !== false &&
+    !raw.publicationRestricted && !row.mediaHealth?.broken &&
+    require("./publication").decide(row, product || { isActive: false }, source, job, "").active;
+  let fields, pricingDetails, stockPending, upstreamStock, subset, withheld;
   try {
-    ({ fields, pricingDetails, stockPending } = normalized(raw, source, row.overrides, {
+    ({ fields, pricingDetails, stockPending, withheld } = normalized(raw, source, row.overrides, {
+      isolateCeilings: canRelease,
       preview: require("./storeVisibility").authorized(source) && !batch.supplier?.marketplaceAccount,
     }));
     if (!first && !updatePrice)
@@ -258,6 +264,9 @@ async function applyItem(raw, source, job, session, batch, entry) {
       reconcileStock(fields, row.applied?.sourceStock, product, {
         prior, identities: upstreamStock.identities, statusSales: row.applied?.statusSales,
       });
+    subset = canRelease && !stockPending &&
+      require("./verifiedOptions").verifiedOptions(fields, source, raw, product);
+    if (withheld && !subset) throw withheld;
   } catch (error) {
     if (product) {
       // Withdraw identity conflicts and invalid prices. Transport failures
@@ -344,12 +353,6 @@ async function applyItem(raw, source, job, session, batch, entry) {
   // Keep full inventory observations and MRP coverage in the importer.
   // Only the public product receives the covered, orderable subset.
   const allFields = fields;
-  const canRelease = !stockPending && updatePrice && row.overrides?.price == null &&
-    !batch.supplier?.marketplaceAccount && isReady(batch.supplier) &&
-    raw.inventoryUrl && raw.fulfillmentReady === true && raw.deliveryAvailable !== false &&
-    !raw.publicationRestricted && !row.mediaHealth?.broken &&
-    require("./publication").decide(row, product, source, job, "").active;
-  const subset = canRelease && require("./verifiedOptions").verifiedOptions(fields, source, raw, product);
   if (subset) fields = subset;
   const managed = {};
   for (const [key, value] of Object.entries(fields)) {
@@ -553,7 +556,17 @@ async function applyItem(raw, source, job, session, batch, entry) {
     connection: source._id, job: job._id, listing: row._id,
     type: issue.type, message: plain(raw.name) + " · " + issue.message,
   });
+  const coverage = require("./coverage");
+  const measured = coverage.measure(raw, allFields.variantPrices, product);
+  const delta = coverage.changes(row.applied?.coverage, measured);
+  if (delta) batch.events.push({
+    connection: source._id, job: job._id, listing: row._id,
+    type: "option-coverage", after: delta,
+    message: "Variant coverage changed. " + (row.problem || (withheld
+      ? "Price above MRP." : !mrpVerified ? "Partial MRP coverage." : "Stock or selection updated.")),
+  });
   row.applied = {
+    coverage: measured,
     marginRisk: assessment.risk,
     fields: tracked,
     statusSales: source.statusSales,

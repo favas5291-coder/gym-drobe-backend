@@ -114,12 +114,14 @@ async function verifyPartnerItems(
         current.deliveryAvailable === false
       )
         throw unavailable();
-      const {fields: live, pricingDetails} = normalized(current, source, listing.overrides);
+      const {fields: live, pricingDetails, withheld} = normalized(current, source, listing.overrides, {
+        isolateCeilings: manualRetail,
+      });
       const selected = items.filter(i => String(i.product) === String(product._id));
       if (
         source.mrpRequired &&
         !require("./mrp").exempt(source, current) &&
-        live.variantPrices.some((v) => !Number.isSafeInteger(v.mrpUnitAmount) || v.mrpUnitAmount <= 0) &&
+        (withheld || live.variantPrices.some((v) => !Number.isSafeInteger(v.mrpUnitAmount) || v.mrpUnitAmount <= 0)) &&
         !require("./verifiedOptions").coversSelection(product, live, source, selected)
       )
         throw unavailable();

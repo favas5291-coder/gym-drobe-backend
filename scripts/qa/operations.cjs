@@ -11,6 +11,7 @@ const { Line } = require("../../models/ManualFulfilment");
 const models = require("../../models/Operations");
 const { tick } = require("../../utils/operations");
 const supervisor = require("../../utils/operations/supervisor");
+const { ids, team } = require("../../utils/operations/departments");
 const { Connection, Job, Audit, Listing } = require("../../models/PartnerImport");
 const Product = require("../../models/Product");
 const router = require("../../routes/operations");
@@ -112,6 +113,19 @@ async function run() {
     assert.equal(first.filter(Boolean).length, 1);
     const dash = await api("/?period=month");
     assert.equal(dash.roles.length, 15);
+    assert.equal(dash.dispatch.stale, true);
+    assert.equal(dash.dispatch.asOf, null);
+    assert.equal(ids.length, 16);
+    assert.deepEqual(dash.dispatch.heads.map(h => h.id), ids);
+    for (const head of dash.dispatch.heads) {
+      const signal = dash.roles.find(role => role.id === (head.id === "checkout" ? "quality" : head.id));
+      assert.ok(signal, "Expected a health source for " + head.id);
+      assert.equal(head.status, signal.status, "Do not invent an active " + head.id + " worker");
+      assert.equal(head.lastWork, signal.lastWork);
+      assert.equal(head.lead, team(head.id).lead);
+      assert.notEqual(head.backup, head.lead);
+      assert.ok(head.specialists.length);
+    }
     assert.equal(dash.counts.orders, 1);
     assert.equal(dash.finance.realizedContribution, null);
     assert.equal((await api("/daily")).reports.length, 1);
@@ -177,6 +191,17 @@ async function run() {
     assert.equal(runs.filter(Boolean).length, 1);
     const health = await api("/supervisor");
     assert.equal(health.stale, false);
+    const { dispatch } = await api("/?period=month");
+    assert.equal(dispatch.stale, false);
+    assert.equal(dispatch.open, dispatch.cases.length);
+    assert.equal(dispatch.heads.reduce((sum, head) => sum + head.open, 0), dispatch.open);
+    const mrp = dispatch.cases.find(row => row.id === "mrp:" + connection);
+    assert.equal(mrp.brand, "Motion Supply");
+    assert.equal(mrp.owner, team("pricing").lead);
+    assert.equal(mrp.impact, 1);
+    assert.equal(mrp.checks, 1);
+    assert.equal(mrp.state, "assigned");
+    assert.doesNotMatch(JSON.stringify(dispatch), /"(?:listings|pending|signature|credential|token)":/);
     assert.equal(health.quality.checked, 3);
     assert.equal(health.quality.held, 3);
     assert.equal(health.quality.eligible, 0);
@@ -201,6 +226,8 @@ async function run() {
     assert.equal(close.flaggedChecks, 1);
     assert.equal(close.recovery.withStock, 1);
     assert.equal(close.purchaseRecovered, 1);
+    assert.equal(close.caseOpened, dispatch.open);
+    assert.equal(close.caseVerified, 0);
     await models.Lease.updateOne({ _id: "supervisor" }, { $set: { until: new Date(0) } });
     await models.Traffic.deleteMany({});
     assert.ok(await supervisor.tick());
@@ -259,7 +286,7 @@ async function run() {
       1799,
     );
     console.log(
-      "PASS operations access, demo isolation, fifteen roles, checkout inspection, supervisor recovery fences, API metrics, overlapping leases, receipt evidence, revision replay, stale costs and privacy.",
+      "PASS operations access, demo isolation, fifteen health signals, sixteen department leads, private case membership, checkout inspection, supervisor recovery fences, API metrics, overlapping leases, receipt evidence, revision replay, stale costs and privacy.",
     );
   } finally {
     if (server) server.close();

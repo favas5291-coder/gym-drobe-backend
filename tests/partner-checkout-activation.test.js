@@ -344,3 +344,51 @@ test("partial Black L and Navy XL approval cannot activate the two missing cross
   await assert.rejects(check(navy("L")), recheck);
   await assert.rejects(check(line("XL")), recheck);
 });
+
+test("a verified below-price ceiling cannot take a sibling off sale or grant a hidden tuple", async t => {
+  const { source, product, listing, check, line } = fixture(t);
+  const { verifiedOptions } = require("../utils/partner/verifiedOptions");
+  Object.assign(source, {
+    syncStock: true, syncPrice: true, autoPublish: true, releaseWhenReady: true,
+    cataloguePermission: { origin: source.origin, supplier: source.supplier, showPending: true, approvedAt: new Date() },
+    verifiedMrps: { v_43: 899, v_44: 898 },
+  });
+  const normalize = (c, overrides) => normalized(listing.source, c, overrides, { isolateCeilings: true });
+  const { fields, withheld } = normalize(source);
+  assert.match(withheld.message, /exceeds/);
+  assert.equal(fields.variantPrices[3].customerUnitAmount, null);
+  Object.assign(product, verifiedOptions(fields, source, listing.source));
+  assert.deepEqual(product.sizes, ["L"]);
+  assert.equal((await check(line("L"))).size, 1);
+  await assert.rejects(check(line("XL")), recheck);
+  await assert.rejects(check(line("L"), line("XL")), recheck);
+  assert.throws(() => normalize(source, { price: 899 }), /exceeds/);
+  for (const change of [{ syncStock: false }, { paused: true }, { statusSales: false },
+    { reservationUrl: "/reserve" }, { cataloguePermission: null }]) {
+    assert.throws(() => normalize({ ...source, ...change }), /exceeds/);
+  }
+});
+
+test("mixed source amounts with one below-ceiling sibling charge the exact approved variant", async t => {
+  const { source, product, listing, physical, ajax, line, check } = fixture(t);
+  const { verifiedOptions } = require("../utils/partner/verifiedOptions");
+  Object.assign(source, {
+    syncStock: true, syncPrice: true, autoPublish: true, releaseWhenReady: true,
+    cataloguePermission: { origin: source.origin, supplier: source.supplier, showPending: true, approvedAt: new Date() },
+    verifiedMrps: { v_41: 899, v_42: 899, v_43: 1199, v_44: 898 },
+  });
+  physical.variants[2].price = "1099.00";
+  ajax.variants[2].price = 109900;
+  listing.source.variants[2].sourcePrice = "1099.00";
+  const { fields, withheld } = normalized(listing.source, source, {}, { isolateCeilings: true });
+  assert.match(withheld.message, /exceeds/);
+  Object.assign(product, verifiedOptions(fields, source, listing.source));
+  assert.deepEqual(product.sizes, ["S", "M", "L"]);
+  const l = { ...line("L"), price: 1199 };
+  assert.equal((await check(l)).get(l).sourceUnitPaise, 109900);
+  await assert.rejects(check(line("L")), recheck);
+  await assert.rejects(check(line("XL")), recheck);
+  await assert.rejects(check(l, line("XL")), recheck);
+  product.availabilityOptions[2].size = "XL";
+  await assert.rejects(check(l), recheck);
+});

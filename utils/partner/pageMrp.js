@@ -58,6 +58,12 @@ function usable(row, source) {
   return true;
 }
 
+// The brand can update its legal or product details without changing any
+// option price. That should wake a negative result, unlike a stock change.
+const disclosureKey = row => createHash("sha256").update(
+  typeof row.description === "string" ? row.description : "",
+).digest("hex");
+
 function readCache(row, source, now = Date.now()) {
   const stamp = row.pageMrp;
   if (
@@ -68,10 +74,14 @@ function readCache(row, source, now = Date.now()) {
     !(stamp.expires > now) ||
     stamp.expires - stamp.checkedAt > day ||
     !usable(row, source) ||
-    !matchesFingerprint(row, stamp.key)
+    !matchesFingerprint(row, stamp.key) ||
+    (stamp.disclosureKey && stamp.disclosureKey !== disclosureKey(row))
   )
     return;
-  return new Map(stamp.values);
+  const values = new Map(stamp.values);
+  if (values.size !== stamp.values.length) return;
+  for (const id of stamp.conflicts || []) values.delete(String(id));
+  return values;
 }
 
 function corroborated(row, source, now) {
@@ -79,12 +89,13 @@ function corroborated(row, source, now) {
   if (!usable(row,source) || !Number.isFinite(stamp?.checkedAt) ||
       !Number.isFinite(stamp.expires) || stamp.checkedAt > now || stamp.expires <= now ||
       stamp.expires - stamp.checkedAt > day || !matchesFingerprint(row, stamp.key) ||
+      (stamp.disclosureKey && stamp.disclosureKey !== disclosureKey(row)) ||
       !Array.isArray(stamp.matches) || stamp.conflicts?.length) return false;
   const ids = new Set(stamp.matches);
   return row.variants.every(v=>ids.has(String(v.id)));
 }
 
-function extract(html, row, now = Date.now()) {
+function extract(html, row, now = Date.now(), recordConflicts = false) {
   const values = new Map(), matches = new Set(), conflicts = new Set();
   const variants = new Map(row.variants.map((v) => [v.sku, v]));
   let expires = now + day;
@@ -133,25 +144,30 @@ function extract(html, row, now = Date.now()) {
       return;
     const id = String(v.id);
     expires = Math.min(expires, end);
-    if (hundredths(offer.price, "page price", 1e10) !==
-        hundredths(v.sourcePrice, "source price", 1e10)) {
-      conflicts.add(id);
-      values.delete(id);
-      matches.delete(id);
-      return;
-    }
     if (conflicts.has(id)) return;
-    matches.add(id);
-    const found = [...amounts(p), ...amounts(offer)];
-    const explicit = label(p.description);
-    if (explicit) found.push(explicit);
-    for (const value of found) {
-      const price = amount(value);
-      if (values.has(id) && values.get(id) !== price)
-        throw Error("Conflicting variant MRP declarations.");
-      values.set(id, price);
-      expires = Math.min(expires, end);
+    try {
+      if (hundredths(offer.price, "page price", 1e10) ===
+          hundredths(v.sourcePrice, "source price", 1e10)) {
+        const found = [...amounts(p), ...amounts(offer)];
+        const explicit = label(p.description);
+        if (explicit) found.push(explicit);
+        for (const value of found) {
+          const price = amount(value);
+          if (values.has(id) && values.get(id) !== price)
+            throw Error("Conflicting variant MRP declarations.");
+          values.set(id, price);
+        }
+        matches.add(id);
+        return;
+      }
+    } catch (error) {
+      if (!recordConflicts) throw error;
     }
+    // A contradictory or malformed declaration for this exact variant
+    // invalidates previous evidence. It is not a transient transport error.
+    conflicts.add(id);
+    values.delete(id);
+    matches.delete(id);
   }
   // Parse HTML boundaries. Shopify scripts can contain a literal "<template"
   // inside JavaScript which must not swallow the next active product schema.
@@ -223,6 +239,9 @@ function extract(html, row, now = Date.now()) {
   }
   return {
     manufacturerChecked: true,
+    disclosureKey: disclosureKey(row),
+    attemptedAt: now,
+    outcome: conflicts.size ? "conflict" : values.size ? "evidence" : "missing",
     version: 2,
     key: fingerprint(row),
     checkedAt: now,
@@ -241,7 +260,7 @@ async function check(row, source, reader) {
   );
   if (result.url && result.url !== row.url)
     throw Error("The product page moved.");
-  return extract(result.buffer.toString("utf8"), row);
+  return extract(result.buffer.toString("utf8"), row, Date.now(), true);
 }
 // Re-read page-only MRP evidence before accepting an order. Missing or
 // expired evidence fails the existing checkout rules.
@@ -265,16 +284,31 @@ async function enrichPrices(source, rows, reader, cache) {
       if (row.offerPage && corroborated(row,source,now)) continue;
       const saved = cache.get(String(row.id))?.pageMrp;
       if (saved && matchesFingerprint(row, saved.key)) {
-        row.pageMrp = saved;
+        const changed = saved.disclosureKey && saved.disclosureKey !== disclosureKey(row);
+        // A disclosure change invalidates old prices, but cannot bypass the
+        // partner retry window after a failed retrieval.
+        row.pageMrp = changed ? {
+          key: saved.key, disclosureKey: disclosureKey(row), values: [],
+          conflicts: saved.conflicts || [],
+          ...(saved.retryAfter > now ? {
+            outcome: "failed", attemptedAt: saved.attemptedAt, retryAfter: saved.retryAfter,
+          } : {}),
+        } : saved;
         if (saved.retryAfter > now) continue;
+        if (changed) {
+          pending.push(row);
+          continue;
+        }
+        const lifetime = Math.min(day, saved.expires - saved.checkedAt);
         const refreshAt = saved.conflicts?.length
-          ? saved.checkedAt + 240000
-          : saved.expires - ((saved.values?.length || saved.matches?.length) ? day / 4 : 0);
+          ? Math.min(saved.expires, saved.checkedAt + 3600000)
+          : saved.expires - ((saved.values?.length || saved.matches?.length) ? lifetime / 4 : 0);
         // Revisit empty legacy sitemap reads once, using the normal rate
         // limit, so newly supported manufacturer declarations can recover.
         const revisit = row.sitemapProduct && !saved.manufacturerChecked &&
           !saved.values?.length && !saved.matches?.length && !saved.conflicts?.length;
-        if (!revisit && saved.version === 2 && refreshAt > now) continue;
+        if (!revisit && saved.version === 2 && saved.checkedAt <= now &&
+            saved.expires - saved.checkedAt <= day && refreshAt > now) continue;
       }
       pending.push(row);
     } catch {
@@ -302,8 +336,10 @@ async function enrichPrices(source, rows, reader, cache) {
         ...(row.pageMrp || {
           key: fingerprint(row),
           values: [],
-          checkedAt: now,
+          disclosureKey: disclosureKey(row),
         }),
+        attemptedAt: Date.now(),
+        outcome: "failed",
         retryAfter: now + 3600000,
       };
       // Move past a single missing or prohibited URL. A site-wide

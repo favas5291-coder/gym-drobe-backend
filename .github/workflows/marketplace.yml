@@ -60,8 +60,11 @@ jobs:
           node tests/integration/automation-report.cjs
           PARTNER_TEST_PORT=27018 node scripts/qa/partner-import.cjs
           PARTNER_TEST_PORT=27018 node scripts/qa/purchasing.cjs
+          GYMDROBE_WATCHDOG_MONGO_PORT=27018 node --test tests/operations-watchdog.test.js
+          PARTNER_TEST_PORT=27018 node scripts/qa/department-dispatch.cjs
           PARTNER_TEST_PORT=27018 node scripts/qa/operations.cjs
           PARTNER_TEST_PORT=27018 node scripts/qa/drift-checkout.cjs
+          PARTNER_TEST_PORT=27018 node scripts/qa/drift-checkout.cjs --lavender
           PARTNER_TEST_PORT=27018 node scripts/qa/quality-scale.cjs
           PARTNER_TEST_PORT=27018 node scripts/qa/delivery-support.cjs
           PARTNER_TEST_PORT=27018 node scripts/qa/partner-scale.cjs

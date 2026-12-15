@@ -106,7 +106,9 @@ function priorities(counts) {
   if (counts.awaitingConfirmation) tasks.push("Verify supplier orders before submitting a repeat purchase.");
   if (counts.refundOpen) tasks.push("Review open refunds and verify their provider status.");
   if (counts.negativeContribution) tasks.push("Check supplier costs and margins on loss-making orders or forecasts.");
-  if (counts.recovery?.withStock) tasks.push("Check stocked listings with ordering restrictions.");
+  if (counts.caseReopened) tasks.push("Review recurring incidents with the assigned department leads.");
+  if (counts.recovery?.missingMRP) tasks.push("Review the missing variants and connect one verified MRP list per brand.");
+  else if (counts.recovery?.withStock) tasks.push("Check stocked listings with ordering restrictions.");
   if (counts.unresolvedCosts) tasks.push("Record missing supplier invoices, delivery charges and fees.");
   if (counts.serverErrors) tasks.push("Investigate server errors in catalogue requests.");
   if (counts.checks === 0) tasks.push("Check the supervisor schedule. No checks were recorded.");

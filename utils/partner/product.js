@@ -45,7 +45,7 @@ function mediaUrl(value, source) {
     throw Error("Approve the partner media host: " + url.hostname);
   return url.href;
 }
-function normalized(raw, source, overrides = {}, { preview = false } = {}) {
+function normalized(raw, source, overrides = {}, { preview = false, isolateCeilings = false } = {}) {
   if (!raw || raw.unsupported)
     throw Error("A complete variant and current-price feed is required.");
   const { prepare, statusOnly } = require("./repair");
@@ -106,7 +106,9 @@ function normalized(raw, source, overrides = {}, { preview = false } = {}) {
   const zero = v => v.stock === 0 || v.stock === "0";
   const statusWithZeros = hasCounts && offers.every(v => v.stock == null || zero(v)) &&
     offers.some(v => statusOnly(v, source) && v.availability === true);
-  let total = 0, stockPending = false;
+  let total = 0, stockPending = false, withheld;
+  const split = isolateCeilings && source.mrpRequired && overrides?.price == null &&
+    require("./verifiedOptions").canSplit(source) && !require("./mrp").exempt(source, raw);
   for (const v of offers) {
     const size = plain(v.size, 50),
       color = plain(v.color, 80);
@@ -157,14 +159,23 @@ function normalized(raw, source, overrides = {}, { preview = false } = {}) {
       throw Error(
         "Promotion outside its validity window. Refresh the selling price.",
       );
-    const amount = offerQuote(raw, v, source, overrides);
-    pricingDetails.push({ size, color, ...amount });
-    const deal = comparison(raw, v, source, amount.sellingPaise);
+    let amount;
+    try {
+      amount = offerQuote(raw, v, source, overrides);
+    } catch (error) {
+      // Preserve the exact slot for inventory reconciliation but never give
+      // it a price. Callers must prove a separately covered subset or abort.
+      if (!split || !status || !/exceeds (?:the supplied )?MRP/i.test(error.message)) throw error;
+      withheld = error;
+    }
+    pricingDetails.push(amount ? { size, color, ...amount } :
+      { size, color, hold: "Selling price exceeds MRP" });
+    const deal = amount && comparison(raw, v, source, amount.sellingPaise);
     variantPrices.push({
       ...(deal ? { comparison: deal } : {}),
       size,
       color,
-      customerUnitAmount: amount.sellingPaise,
+      customerUnitAmount: amount?.sellingPaise ?? null,
       mrpUnitAmount:
         (v.mrp ?? raw.mrp) != null
           ? Math.round(Number(v.mrp ?? raw.mrp) * 100)
@@ -233,7 +244,7 @@ function normalized(raw, source, overrides = {}, { preview = false } = {}) {
     variantSkus,
     stock: total,
     discount: 0,
-    price: Math.min(...variantPrices.map((v) => v.customerUnitAmount)) / 100,
+    price: withheld ? null : Math.min(...variantPrices.map((v) => v.customerUnitAmount)) / 100,
   };
   if (raw.sizeChart)
     fields.specifications["Size chart"] = plain(raw.sizeChart, 1500);
@@ -279,6 +290,6 @@ function normalized(raw, source, overrides = {}, { preview = false } = {}) {
       })),
       fields.colors,
     );
-  return { canonical, fields, pricingDetails, ...(stockPending ? {stockPending} : {}) };
+  return { canonical, fields, pricingDetails, ...(withheld ? {withheld} : {}), ...(stockPending ? {stockPending} : {}) };
 }
 module.exports = { normalized, stock, plain };

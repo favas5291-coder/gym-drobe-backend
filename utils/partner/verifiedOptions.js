@@ -14,7 +14,8 @@ function canSplit(source) {
 
 const key = v => JSON.stringify([v.color || "", v.size || ""]);
 const verified = v => Number.isSafeInteger(v?.mrpUnitAmount) &&
-  v.customerUnitAmount > 0 && v.mrpUnitAmount >= v.customerUnitAmount;
+  Number.isSafeInteger(v.customerUnitAmount) && v.customerUnitAmount > 0 &&
+  v.mrpUnitAmount >= v.customerUnitAmount;
 
 function verifiedOptions(fields, source, raw, prior) {
   const slots = fields.availabilityOptions;
@@ -59,9 +60,10 @@ function coversSelection(product, live, source, items) {
       product.variantPrices.length > live.variantPrices.length ||
       live.availabilityOptions?.length !== live.variantPrices.length) return false;
   const published = new Map(product.variantPrices.map(v => [key(v), v]));
+  const slots = new Set(product.availabilityOptions.map(key));
   const now = new Map(live.variantPrices.map(v => [key(v), v]));
   if (published.size !== product.variantPrices.length || now.size !== live.variantPrices.length ||
-      !product.variantPrices.every(v => verified(v) && now.has(key(v)))) return false;
+      !product.variantPrices.every(v => verified(v) && slots.has(key(v)) && now.has(key(v)))) return false;
   return items.every(item => {
     const tuple = key({ size: item.selectedSize, color: item.selectedColor });
     const before = published.get(tuple), current = now.get(tuple);
@@ -69,4 +71,4 @@ function coversSelection(product, live, source, items) {
   });
 }
 
-module.exports = { verifiedOptions, coversSelection };
+module.exports = { verifiedOptions, coversSelection, canSplit };
