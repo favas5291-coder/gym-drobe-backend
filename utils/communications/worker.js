@@ -244,6 +244,9 @@ function start() {
     },delay);
     timer.unref();
   }
+  console.info("Customer notification channels", {
+    inbox: true, webPushReady: Boolean(push.config()), nativeReady: Boolean(native.available()),
+  });
   schedule(3000);
   return async () => { done = true; clearTimeout(timer); await pending; };
 }

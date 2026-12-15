@@ -17,7 +17,7 @@ function assess(now, leases, delivery, speed, uptime = process.uptime()) {
     const stale = !unknown && (id === "speed" ? speed.status === "stale" :
       late(heartbeat, now) || late(lastWork, now));
     const recentError = !!(lease?.errorAt && (!lastWork || lease.errorAt > lastWork));
-    const failing = id === "speed" ? (speed?.failing || 0) + (speed?.missed || 0)
+    const failing = id === "speed" ? (speed?.failing || 0) + (speed?.missed || 0) + (speed?.slowApis || 0)
       : id === "communications" ? delivery?.failed || 0 : 0;
     const warming = !lastWork && uptime < 300;
     const starting = warming || (id === "speed" && speed?.status === "starting");
