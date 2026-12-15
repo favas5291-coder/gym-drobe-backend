@@ -23,6 +23,27 @@ function production(env) {
      env.RENDER_SERVICE_ID === "srv-db29gvflot8c73ecndlg");
 }
 
+// The Vite entry in gym-store/index.html mounts React on #app. A 200
+// response with an unrelated HTML error page is still a failed probe.
+async function storefront(path, read = fetch) {
+  if (path !== "/" && path !== "/cart") return false;
+  const initial = "https://www.gymdrobe.com" + path;
+  const canonical = "https://gymdrobe.com" + path;
+  const signal = AbortSignal.timeout(5000);
+  for (const url of [initial, canonical]) {
+    const response = await read(url, {redirect:"manual", credentials:"omit", signal});
+    try {
+      if (url === initial && [301,302,307,308].includes(response.status) &&
+          response.headers.get("location") === canonical) continue;
+      if (!response.ok || !/^text\/html\b/i.test(response.headers.get("content-type") || "")) return false;
+      return /<div\b[^>]*\sid\s*=\s*(?:"app"|'app'|app(?=[\s>]))/i.test(await response.text());
+    } finally {
+      if (!response.bodyUsed) await response.body?.cancel();
+    }
+  }
+  return false;
+}
+
 async function request(url, options, format, timeout = 5000) {
   const response = await fetch(url, {
     ...options, redirect:"error", credentials:"omit", signal:AbortSignal.timeout(timeout),
@@ -31,9 +52,6 @@ async function request(url, options, format, timeout = 5000) {
     if (!response.ok) return null;
     const type = response.headers.get("content-type") || "";
     if (format === "image") return type.startsWith("image/");
-    if (format === "html") {
-      return type.includes("text/html") && /id=["']root["']/.test(await response.text());
-    }
     if (type.includes("application/json")) return await response.json();
   } finally {
     if (!response.bodyUsed) await response.body?.cancel();
@@ -94,7 +112,7 @@ function probes() {
   }).select("image images price sizes colors variants discount variantPrices stock " +
     "availabilityOptions delivery.available").limit(12).maxTimeMS(2000).lean().exec();
   return {
-    home: () => request("https://www.gymdrobe.com/", {}, "html"),
+    home: () => storefront("/"),
     async api() { return (await localApi("health"))?.success === true; },
     async product() {
       const [row] = await rows();
@@ -109,7 +127,7 @@ function probes() {
     async cart() {
       const sample = itemFor(await rows());
       return !!sample && calculateSubtotal([{price:sample.price,quantity:1}]) === sample.price &&
-        request("https://www.gymdrobe.com/cart", {}, "html");
+        storefront("/cart");
     },
     async quote() {
       const sample = itemFor(await rows());
@@ -135,4 +153,4 @@ function probes() {
   };
 }
 
-module.exports = {checks, probes, itemFor, photoUrl, production};
+module.exports = {checks, probes, itemFor, photoUrl, production, storefront};

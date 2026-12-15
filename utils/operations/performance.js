@@ -135,7 +135,9 @@ function start() {
       if (!result) return;
       const {status,failing,missed} = result;
       const count = result.checks.filter(c => c.status === "ok").length;
-      console.info("Performance monitor", {status,failing,missed,ok:count});
+      const samples = result.checks.map(c => c.name + "=" +
+        (c.status === "ok" ? c.ms : c.status + (c.ms == null ? "" : "/" + c.ms)));
+      console.info("Performance monitor", JSON.stringify({status,failing,missed,ok:count,samples}));
     }).catch(() => console.warn("Performance checks could not be committed."))
       .finally(() => {
         if (!stopped) timer = setTimeout(poll,Math.max(5000,minute - (Date.now() - began))).unref();
