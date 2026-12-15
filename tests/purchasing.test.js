@@ -327,3 +327,23 @@ test("Duplicate review uses exact variants and quantities and skips unknown buye
   assert.equal(cart([]), null);
   await checkHistory({ ...order, user: null, guestSession: null });
 });
+
+test("the authorized supplier keeps the same contract with full delivery details and no snapshot mutation", () => {
+  const shippingAddress = Object.freeze({
+    ...order.shippingAddress, locality: "East Side", district: "Example District",
+  });
+  const { address } = prepare({ ...order, shippingAddress }, line, source, listing);
+  assert.equal(address.addressLine, "Sample, East Side, Example District");
+  assert.equal(shippingAddress.addressLine, "Sample");
+  assert.deepEqual(Object.keys(address), Object.keys(input.address));
+  assert.equal(input.address.addressLine, "Sample");
+  for (const change of [
+    { locality: "West\nVillage" },
+    { district: "x".repeat(101) },
+    { addressLine: "x".repeat(495) },
+  ]) {
+    assert.throws(() => prepare({
+      ...order, shippingAddress: { ...shippingAddress, ...change },
+    }, line, source, listing), /Check delivery details/);
+  }
+});

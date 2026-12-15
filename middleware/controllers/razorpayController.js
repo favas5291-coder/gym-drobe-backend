@@ -159,9 +159,9 @@ function bodyOf(req) {
   return req.body;
 }
 
-function configuration() {
+function configuration(options) {
   const keyId =
-    String(getRazorpayKeyId() || "").trim();
+    String(getRazorpayKeyId(options) || "").trim();
 
   const secret =
     String(
@@ -609,6 +609,9 @@ function address(value) {
       "Landmark",
       150,
     ),
+
+    locality: text(value.locality, "Locality", 100),
+    district: text(value.district, "District", 100),
 
     city: text(
       value.city,
@@ -1252,6 +1255,8 @@ async function snapshot(body) {
         [...products.values()],
         items,
         body.shippingAddress?.pincode,
+        method,
+        body.paymentMethod,
       ),
   };
 }
@@ -1394,6 +1399,16 @@ function quote(order) {
   });
 }
 
+function assertOrderMode(order, keyId = getRazorpayKeyId()) {
+  if (order.metadata?.demo !== keyId.startsWith("rzp_test_")) {
+    throw problem(
+      409,
+      "This order belongs to a different payment mode. Contact support before attempting another payment.",
+      "PAYMENT_MODE_CHANGED",
+    );
+  }
+}
+
 function checkPayment(order, payment) {
   if (!order) {
     throw problem(
@@ -1403,6 +1418,7 @@ function checkPayment(order, payment) {
     );
   }
 
+  assertOrderMode(order);
   const expected =
     payable(order);
 
@@ -1413,6 +1429,7 @@ function checkPayment(order, payment) {
     ) ||
     payment.order_id !==
       order.payment.razorpayOrderId ||
+    (payment.status === "captured" && payment.captured === false) ||
     payment.currency !== "INR" ||
     gatewayAmount(payment.amount) !== expected ||
     gatewayAmount(
@@ -2087,9 +2104,11 @@ async function reconcileExistingPayment(
     );
 
   if (
-    !Array.isArray(
-      data?.items,
-    )
+    !Array.isArray(data?.items) ||
+    data.items.length >= 100 ||
+    (data.count != null && data.count !== data.items.length) ||
+    data.items.some(item => !providerId(item?.id, "pay") ||
+      !["created", "authorized", "captured", "failed", "refunded"].includes(item.status))
   ) {
     throw problem(
       502,
@@ -2110,7 +2129,8 @@ async function reconcileExistingPayment(
     );
 
   if (
-    received.length > 1
+    received.length > 1 ||
+    (received.length && data.items.some(item => item.status === "authorized"))
   ) {
     throw problem(
       409,
@@ -2132,6 +2152,9 @@ async function reconcileExistingPayment(
         "razorpay_payment_read",
       );
 
+    if (payment?.id !== received[0].id) {
+      throw problem(409, "Payment history needs review. Do not pay again.", "PAYMENT_MISMATCH");
+    }
     checkPayment(
       order,
       payment,
@@ -2238,7 +2261,7 @@ async function createRazorpayOrder(
     }
 
     const config =
-      configuration();
+      configuration({ forCheckout: true });
 
     let order =
       await measure(
@@ -2254,6 +2277,7 @@ async function createRazorpayOrder(
       );
 
     if (order) {
+      assertOrderMode(order, config.keyId);
       if (
         order.payment.method !==
         body.paymentMethod
@@ -2293,19 +2317,6 @@ async function createRazorpayOrder(
         throw problem(
           409,
           "This order needs payment review. Do not pay again; check My orders.",
-        );
-      }
-
-      if (
-        order.metadata?.demo !==
-        config.keyId.startsWith(
-          "rzp_test_",
-        )
-      ) {
-        throw problem(
-          409,
-          "This checkout belongs to a different payment mode. Check My orders before starting a new checkout.",
-          "PAYMENT_MODE_CHANGED",
         );
       }
 
@@ -2619,6 +2630,7 @@ async function createRazorpayOrder(
       }
     }
 
+    assertOrderMode(order, config.keyId);
     await require("../../utils/partner/reservations").reserve(order._id, current.items);
 
     stage =
@@ -3519,6 +3531,7 @@ async function verifyRazorpayPayment(
     const config =
       configuration();
 
+    assertOrderMode(order, config.keyId);
     const expected =
       crypto
         .createHmac(

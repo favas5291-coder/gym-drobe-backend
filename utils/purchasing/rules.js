@@ -2,6 +2,7 @@
 const { isDeepStrictEqual: same } = require("node:util");
 const crypto = require("node:crypto");
 const { revenue, review, manualItem } = require("../partner/manualLine");
+const { deliveryLine } = require("../supplierAddress");
 const keys = [
   "perOrderPaise",
   "dailyPaise",
@@ -109,6 +110,14 @@ function destination(order) {
         order.shippingSnapshot.destinationPincode === pincode),
     "Check delivery details.",
   );
+  const { locality = "", district = "" } = order.shippingAddress;
+  check(
+    [locality, district].every(value =>
+      typeof value === "string" && value.length <= 100 && !/[\x00-\x1f\x7f]/.test(value)),
+    "Check delivery details.",
+  );
+  const street = deliveryLine(order.shippingAddress);
+  check(street.length <= 500, "Check delivery details.");
   // The ordering contract only supports standard delivery. Never silently
   // downgrade an express order or change the purchased payment terms.
   check(
@@ -121,7 +130,7 @@ function destination(order) {
   return {
     fullName,
     phone,
-    addressLine,
+    addressLine: street,
     landmark,
     city,
     state,

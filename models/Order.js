@@ -428,6 +428,9 @@ const shippingAddressSchema = new mongoose.Schema(
       default: "",
     },
 
+    locality: { type: String, maxlength: 100 },
+    district: { type: String, maxlength: 100 },
+
     city: {
       type: String,
       required: true,

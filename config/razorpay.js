@@ -3,6 +3,61 @@ const Razorpay = require("razorpay");
 let client = null;
 let cachedKeyId = "";
 let cachedKeySecret = "";
+let rejectedCredentials = null;
+
+const value = (input) => String(input || "").trim();
+
+function getRazorpayMode(env = process.env) {
+  return /^rzp_(test|live)_[A-Za-z0-9]+$/.exec(value(env.RAZORPAY_KEY_ID))?.[1] || "unverified";
+}
+
+function isRazorpayProduction(env = process.env) {
+  const stage = value(env.GYMDROBE_ENV).toLowerCase();
+  // The dedicated test host runs NODE_ENV=production. Its database, UI,
+  // credentials and notifications are isolated by assertStagingIsolation.
+  if (stage === "staging") return false;
+  return stage === "production" ||
+    value(env.NODE_ENV).toLowerCase() === "production" ||
+    value(env.RENDER).toLowerCase() === "true" ||
+    /^https?:\/\/(?:(?:www\.)?gymdrobe\.com|gym-store-xi\.vercel\.app)\.?(?:[/:]|$)/i.test(value(env.FRONTEND_URL));
+}
+
+function usableSecret(secret) {
+  return secret.length > 0 &&
+    !/^(?:(?:your|paste|replace|example)(?:[_ -]|$)|changeme$|password$|secret$|<|\$\{)/i.test(secret);
+}
+
+function hasRazorpayWebhookSecret(env = process.env) {
+  const secret = value(env.RAZORPAY_WEBHOOK_SECRET);
+  return usableSecret(secret) && secret !== value(env.RAZORPAY_KEY_SECRET);
+}
+
+function isRazorpayConfigured(env = process.env) {
+  const secret = value(env.RAZORPAY_KEY_SECRET);
+  const mode = getRazorpayMode(env);
+  return mode === (isRazorpayProduction(env) ? "live" : "test") &&
+    usableSecret(secret) && !/^rzp_(test|live)_/i.test(secret);
+}
+
+// A key prefix says nothing about the validity of its secret. A rejected
+// credential pair pauses new checkout attempts while existing payment
+// verification remains available. A new key or successful check clears it.
+function recordRazorpayAuth(verified, env = process.env) {
+  if (env !== process.env) return;
+  rejectedCredentials = verified ? null : {
+    id: value(env.RAZORPAY_KEY_ID),
+    secret: value(env.RAZORPAY_KEY_SECRET),
+    until: Date.now() + 60_000,
+  };
+}
+
+function checkoutPaymentAvailable(env = process.env) {
+  if (!isRazorpayConfigured(env)) return false;
+  if (isRazorpayProduction(env) && !hasRazorpayWebhookSecret(env)) return false;
+  return !(rejectedCredentials && rejectedCredentials.until > Date.now() &&
+    rejectedCredentials.id === value(env.RAZORPAY_KEY_ID) &&
+    rejectedCredentials.secret === value(env.RAZORPAY_KEY_SECRET));
+}
 
 function configurationError(message) {
   return Object.assign(new Error(message), {
@@ -12,33 +67,16 @@ function configurationError(message) {
   });
 }
 
-function getCredentials() {
-  const keyId = String(
-    process.env.RAZORPAY_KEY_ID || "",
-  ).trim();
-
-  const keySecret = String(
-    process.env.RAZORPAY_KEY_SECRET || "",
-  ).trim();
-
-  if (!keyId || !keySecret) {
-    throw configurationError(
-      "Online payment is temporarily unavailable. Please contact support.",
-    );
-  }
-
-  if (
-    !/^rzp_(test|live)_[A-Za-z0-9]+$/.test(keyId) ||
-    /^(your_|paste_)/i.test(keySecret)
-  ) {
+function getCredentials({ forCheckout = false } = {}) {
+  if (!(forCheckout ? checkoutPaymentAvailable() : isRazorpayConfigured())) {
     throw configurationError(
       "Online payment is temporarily unavailable. Please contact support.",
     );
   }
 
   return {
-    keyId,
-    keySecret,
+    keyId: value(process.env.RAZORPAY_KEY_ID),
+    keySecret: value(process.env.RAZORPAY_KEY_SECRET),
   };
 }
 
@@ -69,6 +107,7 @@ function paymentOrderError(error) {
     providerStatus === 401 ||
     providerStatus === 403
   ) {
+    recordRazorpayAuth(false);
     return Object.assign(
       new Error(
         "The payment service could not authenticate. Please contact support.",
@@ -147,11 +186,17 @@ function getRazorpayClient() {
   return client;
 }
 
-function getRazorpayKeyId() {
-  return getCredentials().keyId;
+function getRazorpayKeyId(options) {
+  return getCredentials(options).keyId;
 }
 
 module.exports = {
   getRazorpayClient,
   getRazorpayKeyId,
+  getRazorpayMode,
+  isRazorpayProduction,
+  isRazorpayConfigured,
+  hasRazorpayWebhookSecret,
+  checkoutPaymentAvailable,
+  recordRazorpayAuth,
 };

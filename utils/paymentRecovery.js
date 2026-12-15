@@ -180,6 +180,32 @@ function createPaymentRecovery({
       );
     }
 
+    // A stored simulated success must not be presented as a live confirmation.
+    const keyId = getRazorpayKeyId();
+
+    if (
+      !/^rzp_(test|live)_[A-Za-z0-9]+$/.test(
+        keyId || "",
+      )
+    ) {
+      throw problem(
+        "RAZORPAY_NOT_CONFIGURED",
+        "Razorpay is not configured on this server. Contact support.",
+        503,
+      );
+    }
+
+    if (
+      typeof order.metadata?.demo !== "boolean" ||
+      order.metadata.demo !==
+        keyId.startsWith("rzp_test_")
+    ) {
+      throw problem(
+        "PAYMENT_MODE_CHANGED",
+        "The server payment mode differs from this order. Support must check the original Razorpay account. Do not pay again.",
+      );
+    }
+
     if (received(order)) {
       const paid = cents(order.payment.amountPaid);
       const due = cents(order.payment.amountDue);
@@ -236,31 +262,6 @@ function createPaymentRecovery({
       throw problem(
         "PAYMENT_ORDER_NOT_LINKED",
         "No Razorpay order is linked to this order. Contact support with your receipt; do not pay again.",
-      );
-    }
-
-    const keyId = getRazorpayKeyId();
-
-    if (
-      !/^rzp_(test|live)_[A-Za-z0-9]+$/.test(
-        keyId || "",
-      )
-    ) {
-      throw problem(
-        "RAZORPAY_NOT_CONFIGURED",
-        "Razorpay is not configured on this server. Contact support.",
-        503,
-      );
-    }
-
-    if (
-      typeof order.metadata?.demo !== "boolean" ||
-      order.metadata.demo !==
-        keyId.startsWith("rzp_test_")
-    ) {
-      throw problem(
-        "PAYMENT_MODE_CHANGED",
-        "The server payment mode differs from this order. Support must check the original Razorpay account. Do not pay again.",
       );
     }
 
@@ -412,6 +413,7 @@ function createPaymentRecovery({
 
     if (
       payment.status !== "captured" ||
+      payment.captured === false ||
       !Number.isSafeInteger(
         payment.amount_refunded ?? 0,
       ) ||
