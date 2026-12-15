@@ -61,8 +61,10 @@ router.post("/search-suggestions", async (req, res) => {
   }
   try {
     const start = performance.now();
-    const result = await require("../utils/publicSearch").suggestions(term.trim());
-    res.set("Server-Timing", `search;dur=${(performance.now() - start).toFixed(1)}`);
+    const timing = {};
+    const result = await require("../utils/publicSearch").suggestions(term.trim(), timing);
+    res.set("Server-Timing", Object.entries({search: performance.now() - start, ...timing})
+      .map(([name,ms]) => name + ";dur=" + ms.toFixed(1)).join(", "));
     return res.json({ success: true, result });
   } catch {
     return res.status(503).json({ success: false, message: "Search is temporarily unavailable." });
