@@ -193,9 +193,27 @@ async function run() {
   if (lavender) return lavender.verify({
     item, sync, publicDetail, post, shippingAddress, product: () => product,
   });
+  // Use the same importer handler, persisted supplier rules, populated
+  // products and recovery events as the administrator's review.
+  const handlers = new Map();
+  require("../../routes/repairRoutes")(
+    { post(path, fn) { handlers.set(path, fn); } }, fn => fn, message => Error(message),
+  );
+  const readiness = async (mrps = "") => {
+    const plan = await handlers.get("/repair/preview")({
+      body: { source: source._id, mrps }, user: { _id: supplier },
+    });
+    return plan.salesReadiness;
+  };
   const held = await sync();
   assert.equal(product.catalogueOnly, true);
   assert.equal(held.mrpMissing, true);
+  const draft = await readiness("v_" + targetId + ",999");
+  assert.equal(draft.shoppable, 0);
+  assert.equal(draft.inStockRestricted, 1);
+  assert.equal(draft.missingVariants, item.variants.length);
+  assert.equal(draft.verifiedVariants, 0);
+  assert.equal(draft.recovered.today, 0);
   const preview = await publicDetail();
   assert.equal(preview.purchasable, false);
   assert.equal(
@@ -236,6 +254,13 @@ async function run() {
   assert.equal(product.price, 799);
   assert.equal(product.availabilityOptions.length, 1);
   assert.equal(product.availabilityOptions[0].remaining, 1);
+  const applied = await readiness();
+  assert.equal(applied.shoppable, 1);
+  assert.equal(applied.inStockRestricted, 0);
+  assert.equal(applied.missingVariants, item.variants.length - 1);
+  assert.equal(applied.verifiedVariants, 1);
+  assert.equal(applied.recovered.today, 1);
+  console.log("PASS applied MRP report excludes drafts and counts only a real storefront recovery.");
   const active = await publicDetail();
   assert.equal(active.price, 799);
   assert.deepEqual(active.colors, ["Grey"]);

@@ -307,7 +307,7 @@ async function run() {
     assert.equal((await api("/founder")).unread, 0);
     await require("./communication-check.cjs")(server, customer, admin, order);
     console.log(
-      "PASS operations access, demo isolation, eighteen health signals, nineteen department leads, private case membership, checkout inspection, supervisor recovery fences, API metrics, overlapping leases, receipt evidence, revision replay, stale costs and privacy.",
+      "PASS operations access, demo isolation, eighteen health signals, twenty department leads, private case membership, checkout inspection, supervisor recovery fences, API metrics, overlapping leases, receipt evidence, revision replay, stale costs and privacy.",
     );
   } finally {
     if (server) server.close();
