@@ -52,6 +52,15 @@ async function request(url, options, format, timeout = 5000) {
     if (!response.ok) return null;
     const type = response.headers.get("content-type") || "";
     if (format === "image") return type.startsWith("image/");
+    if (format === "json" && url.endsWith("/api/products/search-suggestions")) {
+      const values = {};
+      const timing = response.headers.get("server-timing") || "";
+      for (const entry of timing.split(",")) {
+        const match = /^(index|rank|cards|search);dur=([0-9]{1,6}(?:\.[0-9]+)?)$/.exec(entry.trim());
+        if (match) values[match[1]] = Math.round(Number(match[2]));
+      }
+      console.info("Performance monitor search (ms)", JSON.stringify(values));
+    }
     if (type.includes("application/json")) return await response.json();
   } finally {
     if (!response.bodyUsed) await response.body?.cancel();

@@ -110,3 +110,45 @@ test("reused suggestions check live visibility, descriptions and price before re
   assert.equal(reads,5);
   await settle();
 });
+
+test("partner writes retain candidate IDs during refresh and flag changed metadata",async () => {
+  let now = 0, calls = 0;
+  const cache = searchCache(() => ++calls,() => now);
+  await cache.warm();
+  for (let n=0;n<100;n++) cache.markChanged();
+  assert.deepEqual(await cache.read(),{index:1,stale:true});
+  assert.equal(calls,1);
+  now = 5000;
+  assert.deepEqual(await cache.read(),{index:1,stale:true});
+  await settle();
+  assert.deepEqual(await cache.read(),{index:2,stale:false});
+});
+
+test("only four live cards are needed unless a leading result becomes hidden", async t => {
+  const Product = require("../models/Product");
+  const {suggestions, invalidate, markChanged} = require("../utils/publicSearch");
+  invalidate();
+  t.after(invalidate);
+  const rows = Array.from({length:12},(_,i) => ({
+    _id:String(i),name:"Blue shirt",brand:"Test",category:"Apparel",price:599,
+    sizes:["S"],colors:["Blue"],stock:1,variants:{Blue:{S:1}},isActive:true,
+  }));
+  const reads = [];
+  let hide = false;
+  t.mock.method(Product,"aggregate", pipeline => ({
+    option: async () => {
+      const ids = pipeline[0].$match._id?.$in;
+      if (!ids) return rows;
+      reads.push(ids);
+      return rows.filter(item => ids.includes(item._id) && (!hide || item._id !== reads[0][0]));
+    },
+  }));
+  assert.equal((await suggestions("shirt")).matches.length,4);
+  assert.deepEqual(reads.map(ids => ids.length),[4]);
+  hide = true;
+  markChanged();
+  const result = await suggestions("shirt");
+  assert.equal(result.matches.length,4);
+  assert.ok(!result.matches.some(r => r.product.id === reads[0][0]));
+  assert.deepEqual(reads.map(ids => ids.length),[4,4,8]);
+});

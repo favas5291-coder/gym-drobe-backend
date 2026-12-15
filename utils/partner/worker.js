@@ -811,7 +811,7 @@ async function processJob(job, reader, role) {
         locked.leaseUntil = new Date(Date.now() + 60000);
         await locked.save({ session });
         return batch.changed.length;
-      }).then(changes => { if (changes) require("../publicSearch").invalidate(); });
+      }).then(changes => { if (changes) require("../publicSearch").markChanged(); });
     } catch (error) {
       if (
         error.errorLabels?.length ||
