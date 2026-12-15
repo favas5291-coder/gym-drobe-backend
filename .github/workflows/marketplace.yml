@@ -61,6 +61,8 @@ jobs:
           PARTNER_TEST_PORT=27018 node scripts/qa/partner-import.cjs
           PARTNER_TEST_PORT=27018 node scripts/qa/purchasing.cjs
           PARTNER_TEST_PORT=27018 node scripts/qa/operations.cjs
+          PARTNER_TEST_PORT=27018 node scripts/qa/drift-checkout.cjs
+          PARTNER_TEST_PORT=27018 node scripts/qa/quality-scale.cjs
           PARTNER_TEST_PORT=27018 node scripts/qa/delivery-support.cjs
           PARTNER_TEST_PORT=27018 node scripts/qa/partner-scale.cjs
           node tests/integration/shopping-reminder-worker.cjs
