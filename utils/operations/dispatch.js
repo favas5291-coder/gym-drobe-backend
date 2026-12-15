@@ -199,6 +199,11 @@ async function plan(groups, responsibilities, now, verify = verifyListing) {
     if (["checkout", "quality"].includes(key.code) &&
         (!(groups.qualityCheckedAt > prior?.lastSeen) || groups.checkoutDefects !== 0)) verified = false;
     if (key.code === "payments" && !groups.paymentsHealthy) verified = false;
+    if (["communications", "founder", "speed"].includes(key.code)) {
+      // Require newly completed work after the first clean observation.
+      const service = groups.services?.[key.code];
+      if (!service?.healthy || !(service.lastWork > prior?.updatedAt)) verified = false;
+    }
     const row = transition(prior, current, now, verified);
     row.listings = [...members];
     row.pending = pending;

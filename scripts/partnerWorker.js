@@ -14,6 +14,8 @@ async function run() {
   if (!hello.setName && hello.msg !== "isdbgrid")
     throw Error("Partner imports require MongoDB transactions.");
   await Promise.all([...Object.values(models), ...Object.values(require("../models/Operations")),
+    ...Object.values(require("../models/FounderInbox")), ...Object.values(require("../models/Performance")),
+    ...Object.values(require("../models/Communication")), ...Object.values(require("../models/NativeNotification")),
     ...Object.values(require("../models/Purchasing")), require("../models/DeliveryEvent"), ...Object.values(require('../models/ManualFulfilment')), require('../models/Order')].map((m) => m.createIndexes()));
   const stop = startPartnerWorker();
   const stopPurchasing = require("../utils/purchasing").start();

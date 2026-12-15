@@ -7,7 +7,7 @@ const { signals, overdue } = require("../utils/operations/dispatch");
 const { measure, changes } = require("../utils/partner/coverage");
 const now = new Date("2026-10-04T00:00:00Z");
 
-test("all 16 leads receive real incident categories with a backup and specialists", () => {
+test("all 19 leads receive real incident categories with a backup and specialists", () => {
   const groups = Object.fromEntries(Object.keys(leads).map(code => [code, [true]]));
   groups.workers = ["finance", "pricing", "inventory", "fulfilment"];
   const duties = Object.fromEntries(Object.keys(leads).map(code => [code, [code, "Check", "health"]]));
@@ -15,7 +15,7 @@ test("all 16 leads receive real incident categories with a backup and specialist
   const check = [...signals({ quality: [true], checkoutDefects: 1, qualityCheckedAt: now }, duties, now).values()];
   const assigned = new Set([...routed, ...check].map(r => r.role));
   assigned.add(catalogue[hold({ publicationState: "approval" })][0]);
-  assert.equal(ids.length, 16);
+  assert.equal(ids.length, 19);
   assert.deepEqual(assigned, new Set(ids));
   for (const id of ids) {
     const { lead, backup, specialists } = team(id);

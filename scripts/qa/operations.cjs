@@ -76,7 +76,9 @@ async function run() {
       purchasedAt: new Date(),
     });
     const app = express();
-    app.use(express.json(), router);
+    app.use(express.json());
+    app.use("/messages", require("../../routes/notificationRoutes"));
+    app.use(router);
     await new Promise((resolve) => {
       server = app.listen(0, "127.0.0.1", resolve);
     });
@@ -108,14 +110,21 @@ async function run() {
     }
     await api("/", null, null, 401);
     await api("/ledger", null, customer, 403);
+    for (const endpoint of ["/founder", "/performance"]) {
+      await api(endpoint, null, null, 401);
+      await api(endpoint, null, customer, 403);
+      await api(endpoint);
+    }
     await api("/?period=weekend", null, admin, 400);
+    await api("/founder/settings", { emailEnabled: false, urgentOnly: true }, customer, 403);
+    await api("/founder/read", { all: true }, customer, 403);
     const first = await Promise.all([tick(), tick()]);
     assert.equal(first.filter(Boolean).length, 1);
     const dash = await api("/?period=month");
-    assert.equal(dash.roles.length, 15);
+    assert.equal(dash.roles.length, 18);
     assert.equal(dash.dispatch.stale, true);
     assert.equal(dash.dispatch.asOf, null);
-    assert.equal(ids.length, 16);
+    assert.equal(ids.length, 19);
     assert.deepEqual(dash.dispatch.heads.map(h => h.id), ids);
     for (const head of dash.dispatch.heads) {
       const signal = dash.roles.find(role => role.id === (head.id === "checkout" ? "quality" : head.id));
@@ -285,8 +294,18 @@ async function run() {
       (await Order.collection.findOne({ _id: order._id })).payment.amountPaid,
       1799,
     );
+    const founder = require("../../utils/operations/founder");
+    const founderRuns = await Promise.all([founder.tick(), founder.tick()]);
+    assert.equal(founderRuns.filter(Boolean).length, 1);
+    const inbox = await api("/founder");
+    assert.ok(inbox.unread > 0 && inbox.settings.emailEnabled === false);
+    assert.ok(inbox.messages.every(note => note.delivery === "inbox"));
+    assert.doesNotMatch(JSON.stringify(inbox), /undefined|NaN|@example|test-private/i);
+    await api("/founder/read", { all: true });
+    assert.equal((await api("/founder")).unread, 0);
+    await require("./communication-check.cjs")(server, customer, admin, order);
     console.log(
-      "PASS operations access, demo isolation, fifteen health signals, sixteen department leads, private case membership, checkout inspection, supervisor recovery fences, API metrics, overlapping leases, receipt evidence, revision replay, stale costs and privacy.",
+      "PASS operations access, demo isolation, eighteen health signals, nineteen department leads, private case membership, checkout inspection, supervisor recovery fences, API metrics, overlapping leases, receipt evidence, revision replay, stale costs and privacy.",
     );
   } finally {
     if (server) server.close();

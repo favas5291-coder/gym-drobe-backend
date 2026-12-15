@@ -18,6 +18,9 @@ const roster = {
   security: ["Security", "Security lead", "Reliability lead", ["Access monitoring", "Privacy review"]],
   reminders: ["Retention", "Retention lead", "Support lead", ["Consent checks", "Reminder scheduling"]],
   quality: ["Quality assurance", "QA lead", "Reliability lead", ["Independent verification", "Regression checks"]],
+  communications: ["Customer communications", "Customer communication manager", "Support lead", ["Consent and preferences", "Delivery retries"]],
+  founder: ["Founder updates", "Founder personal assistant", "Reporting lead", ["Incident messages", "Executive digests"]],
+  speed: ["Speed and reliability", "Performance and speed manager", "Reliability lead", ["Storefront checks", "Latency analysis"]],
   reporting: ["Reporting", "Reporting lead", "Finance lead", ["Daily briefing", "Outcome analysis"]],
 };
 function team(id) {
@@ -45,6 +48,7 @@ const leads = {
   stalled: "performance", api: "performance", reviews: "research", integrations: "research",
   recovery: "supervision", slow: "performance", delivery: "delivery",
   reminders: "reminders", reporting: "reporting",
+  communications: "communications", founder: "founder", speed: "speed",
 };
 function hold(row) {
   const problem = row.problem || "";
