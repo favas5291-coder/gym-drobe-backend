@@ -47,13 +47,18 @@ const latest = (asOf) => Sweep.findOne({completedAt:{$lte:asOf,$type:"date"}})
 
 // Only timings measured on this server can trigger departmental recovery.
 // Submitted browser data is useful for diagnosis, never a control signal.
+function overTarget(row) {
+  return row.samples >= 20 && row.p75 > row.target;
+}
 function regressions(apis) {
-  return apis.filter(row => row.samples >= 20 && row.p75 > row.target).length;
+  return apis.filter(overTarget).length;
 }
 
 function current(row, asOf, recentApis) {
   const result = summarize(row,asOf);
   result.slowApis = regressions(recentApis);
+  result.slowGroups = recentApis.filter(overTarget)
+    .map(({name,samples,p75,target}) => ({name,samples,p75,target}));
   if (result.status === "healthy" && result.slowApis) result.status = "degraded";
   if (!result.lastCheckAt && production(process.env) && process.uptime() > 180) result.status = "stale";
   return result;

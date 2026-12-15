@@ -38,3 +38,15 @@ test("do not take over live leases or assume that a standby attempt resolved a c
   assert.ok(Object.values(stale).every(signal => signal.alert && !signal.healthy));
   assert.equal(assess(now, [], delivery, speed, 25).founder.retry, false);
 });
+
+test("a traffic alert identifies the affected group even when the synthetic sweep is green", () => {
+  const group = {name:"Product",samples:23,p75:490,target:300};
+  const report = assess(now, ok, delivery, {...speed,slowApis:1,slowGroups:[
+    group, {...group,name:"Search",samples:19}, {...group,name:"/private/123"},
+    {...group,name:"Quote",p75:1}, {...group,name:"Catalogue",p75:"unknown"},
+  ]}, 600);
+  assert.equal(report.speed.status,"Needs review");
+  assert.match(report.speed.detail,/15 min p75 · Product 490 ms vs 300 ms target \(23 requests\)/);
+  assert.doesNotMatch(report.speed.detail,/private|Search|Quote|Catalogue|unknown/);
+  assert.equal(assess(now, ok, delivery, speed, 600).speed.alert,false);
+});
