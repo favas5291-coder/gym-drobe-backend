@@ -294,6 +294,7 @@ async function checkActivation(data, request = fetch, pause = wait, log = consol
       p.price > 0 && ['in-stock', 'low-stock'].includes(p.stockStatus)).length}));
   const failures = [];
   for (const [id, selectedColor, selectedSize] of [
+    ['6b1e3a136d59792a103b2a51', 'Black', 'XS'],
     ['6b1e3a086d59792a103b2a42', 'Grey', 'M'],
     ['6b1e3a166d59792a103b2a54', 'Black', 'L'],
   ]) {
@@ -322,7 +323,13 @@ async function run() {
   const response = await fetch(api + '/products', {redirect: 'error', signal: AbortSignal.timeout(40000)});
   assert.ok(response.ok, 'Failed to load the public catalogue');
   const data = await response.json();
-  const failures = await checkLavender();
+  let sourceProbeBlocked = false;
+  const failures = await checkLavender({
+    readPage: async (...args) => {
+      try { return await fetchPage(...args); }
+      catch (error) { sourceProbeBlocked = true; throw error; }
+    },
+  });
   const product = chooseProduct(data);
   if (product._id !== preferred || !product.colors?.includes('Brown')) {
     console.log('::warning::Brown Signature Cap control unavailable. Testing another selection.');
@@ -332,11 +339,43 @@ async function run() {
   try {
     await check(browser, product, false);
     await check(browser, product, true);
+    const id = '6b1e3a136d59792a103b2a51';
+    const rows = Array.isArray(data) ? data : data.products || data.data;
+    if (rows.some(row => row._id === id)) {
+      for (const width of [390, 1440]) {
+        const context = await browser.newContext({viewport: {width, height: 940}, isMobile: width === 390,
+          hasTouch: width === 390, serviceWorkers: 'block'});
+        try {
+          await context.route('**/*', route => route.request().method() === 'GET' &&
+            allowed(route.request(), id) ? route.continue() : route.abort());
+          const page = await context.newPage();
+          await page.goto(site + '/product/' + id + '?colour=Black&size=XS', {waitUntil:'domcontentloaded'});
+          const area = page.locator('.product-detail-layout');
+          const buy = area.getByRole('button', {name: /^buy now$/i}).first();
+          const held = area.locator('.gd-preview-actions');
+          await held.or(buy).first().waitFor({timeout: 30000});
+          await page.evaluate(() => document.fonts.ready.then(() => true));
+          await page.screenshot({path: 'test-results/live-inbox/bold-arc-' + width + '.png',fullPage:true});
+          console.log('LIVE_BOLD_ARC', JSON.stringify({width, held: await held.isVisible(),
+            buyNow: await buy.isVisible(), submitted:false}));
+        } finally { await context.close(); }
+      }
+    }
   } finally {
     await browser.close();
   }
   await checkActivation(data);
   await checkCatalogue(data);
+  // Supplier availability cannot turn a production quote failure into a pass.
+  // Share the crawler's rate limit and never retry a throttled source here.
+  if (!sourceProbeBlocked) {
+    try {
+      await require('./official-evidence.cjs').audit(source);
+    } catch (e) {
+      console.log('::warning::Official sample incomplete. Review supplier access and evidence.');
+      console.log('OFFICIAL_REVIEW', JSON.stringify({status:e.httpStatus, policy:e.code === 'ROBOTS_DENIED'}));
+    }
+  }
   assert.deepEqual(failures, [], 'Review unexpected Lavender quote responses');
 }
 

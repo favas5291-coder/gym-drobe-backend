@@ -243,12 +243,7 @@ async function summary(range) {
   ]);
   const totals = row || { checks: 0 };
   Object.assign(totals, await dispatch.metrics(range).catch(() => null));
-  const counters = ["evidenceGained", "evidenceLost", "optionsEnabled", "optionsDisabled"];
-  const [deltas] = await Audit.aggregate([
-    { $match: { type: "option-coverage", createdAt: range } },
-    { $group: { _id: null, ...Object.fromEntries(counters.map(k => [k, { $sum: "$after." + k }])) } },
-  ]).option({ maxTimeMS: timeout });
-  for (const key of counters) totals[key] = deltas?.[key] || 0;
+  Object.assign(totals, await coverageEvents(range));
   if (latest) totals.recovery = latest;
   if (events) {
     totals.purchaseRecovered = 0;
@@ -310,4 +305,15 @@ function start() {
   };
 }
 
-module.exports = { start, tick, summary, history, evaluate, restrictions };
+async function coverageEvents(range) {
+  const totals = {};
+  const counters = ["evidenceGained", "evidenceLost", "optionsEnabled", "optionsDisabled"];
+  const [deltas] = await Audit.aggregate([
+    { $match: { type: "option-coverage", createdAt: range } },
+    { $group: { _id: null, ...Object.fromEntries(counters.map(k => [k, { $sum: "$after." + k }])) } },
+  ]).option({ maxTimeMS: timeout });
+  for (const key of counters) totals[key] = deltas?.[key] || 0;
+  return totals;
+}
+
+module.exports = { start, tick, summary, history, evaluate, restrictions, coverageEvents };

@@ -74,7 +74,11 @@ async function missing(source, listings, report) {
     const external = productId(listing.externalId);
     if (seenProducts.has(external)) duplicateProducts.add(external);
     seenProducts.add(external);
-    const raw = listing.prepared?.raw || listing.source;
+    // A preparation job can contain an unapplied MRP or a different variant
+    // set. Use the linked storefront listing for the current evidence export.
+    // Keep the supplier draft workflow and unlinked imports unchanged.
+    const current = Boolean(report && listing.product);
+    const raw = current ? listing.source : listing.prepared?.raw || listing.source;
     if (!raw || (raw.variants != null && !Array.isArray(raw.variants)) ||
         raw.variants?.length === 0) {
       if (report) report.incomplete++;
@@ -87,8 +91,10 @@ async function missing(source, listings, report) {
       seen.add(key);
     }
     if (report && listing.prepared?.raw && Array.isArray(listing.source?.variants)) {
-      const present = new Set((raw.variants || []).map((v) => identity(v?.id)));
-      if (listing.source.variants.some((v) => !present.has(identity(v?.id))))
+      const staged = listing.prepared.raw.variants;
+      const present = new Set((Array.isArray(staged) ? staged : []).map(v => identity(v?.id)));
+      if (listing.source.variants.some(v => !present.has(identity(v?.id))) ||
+          (current && present.size !== listing.source.variants.length))
         report.incomplete++;
     }
     if (
@@ -192,7 +198,7 @@ async function requestedRows(source, bad, report) {
   await feed.attach(source);
   const cursor = Listing.find({ connection: source._id })
     .select(
-      "externalId canonical prepared.raw source discontinued overrides.unpublish publicationState",
+      "externalId canonical product prepared.raw source discontinued overrides.unpublish publicationState",
     )
     .sort({ _id: 1 })
     .lean()

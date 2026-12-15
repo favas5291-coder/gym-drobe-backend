@@ -115,6 +115,7 @@ test("restricted sample quotes use the selected option and never submit payment"
   assert.equal(logs[0].heldWithStock, 1);
   assert.equal(logs[0].candidates, 0);
   assert.equal(logs[1].ready, null);
-  assert.equal(logs[2].ready, false);
-  assert.equal(logs[2].submitted, false);
+  assert.equal(logs[2].ready, null);
+  assert.equal(logs[3].ready, false);
+  assert.equal(logs[3].submitted, false);
 });

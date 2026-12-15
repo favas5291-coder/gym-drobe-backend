@@ -122,3 +122,21 @@ test("supplier rows use only matching variant photographs from authorized hosts"
   assert.equal(data[0].variants[0].image, "https://brand.example/black.jpg");
   assert.equal(data[0].variants[1].image, undefined);
 });
+
+test("the export for a linked listing ignores staged MRPs and new variant IDs", async () => {
+  const report = {excluded:0, incomplete:0};
+  const listing = {
+    ...row, product: "linked",
+    source: {...row.source, variants: [row.source.variants[0]]},
+    prepared: {raw:{...row.source, variants:[
+      {...row.source.variants[0], mrp:999}, {id:"staged",sku:"STAGED"},
+    ]}},
+  };
+  const current = await missing(source, [listing], report);
+  assert.deepEqual(current[0].variants.map(v => v.sku), ["SKU-1"]);
+  assert.equal(report.incomplete, 1);
+  const draft = await missing(source, [listing]);
+  assert.deepEqual(draft[0].variants.map(v => v.sku), ["STAGED"]);
+  assert.deepEqual(await missing(source, [{...listing,source:null}], report), []);
+  assert.equal(report.incomplete, 2);
+});

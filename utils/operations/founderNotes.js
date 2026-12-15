@@ -54,6 +54,12 @@ function digest(slot, main, supplemental, open, catalogue) {
   if (Number.isInteger(catalogue?.recovered24h) && Number.isInteger(catalogue.paused24h))
     parts.push("Last 24 hours · " + catalogue.recovered24h + " listings returned to sale, " +
       catalogue.paused24h + " paused. Check individual cases for checkout verification.");
+  const { evidenceGained, evidenceLost, optionsEnabled, optionsDisabled } = main.counts;
+  if ([evidenceGained, evidenceLost, optionsEnabled, optionsDisabled]
+    .every(n => Number.isSafeInteger(n) && n >= 0))
+    parts.push("Variant changes today · MRP evidence gained " + evidenceGained +
+      ", lost " + evidenceLost + ". Purchase options enabled " + optionsEnabled +
+      ", disabled " + optionsDisabled + ". Counts include repeat changes.");
   if (main.counts.requests > 0) parts.push(
     "Catalogue API · " + main.counts.requests + " requests, " + main.counts.slowResponses +
       " slow, " + main.counts.serverErrors + " server errors.");

@@ -1073,6 +1073,11 @@ async function processJob(job, reader, role) {
             _id: { $ifNull: ["$inventory.state", "unknown"] },
             products: { $sum: 1 },
             soldVariants: { $sum: "$inventory.sold" },
+            manufacturerChecks: { $sum: { $cond: [{ $and: [
+              { $eq: ["$source.pageMrp.manufacturerRevision", require("./pageMrp").manufacturerRevision] },
+              { $in: ["$source.pageMrp.outcome", ["evidence", "missing", "conflict"]] },
+              { $gt: ["$source.pageMrp.expires", Date.now()] },
+            ] }, 1, 0] } },
             ...Object.fromEntries(["evidence", "missing", "conflict", "failed"].map(outcome => [
               "page_" + outcome,
               { $sum: { $cond: [{ $eq: ["$source.pageMrp.outcome", outcome] }, 1, 0] } },
@@ -1112,6 +1117,7 @@ async function processJob(job, reader, role) {
           next: c.nextRun,
           interval: c.interval,
           pageOutcomes: outcomes,
+          recheckedPages: totals.reduce((sum, x) => sum + (x.manufacturerChecks || 0), 0),
           totals,
         }),
       );

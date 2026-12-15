@@ -83,13 +83,17 @@ function transition(old, signal, now, verified = false) {
   const newObservation = seen && Boolean(signal.observedAt) && (!same || !old.observedAt || +signal.observedAt > +old.observedAt);
   const checks = (same ? old.checks || 0 : 0) + Number(newObservation);
   let state = opened ? "assigned" : "working";
-  if (key.code === "mrp" && signal?.observedAt && checks >= 2) state = "evidence";
+  // Only a fully matched, current negative scan qualifies on the first
+  // pass. Keep the normal two-observation escalation for other gaps.
+  const { completeMissing, ...record } = key;
+  if (key.code === "mrp" && signal?.observedAt && (completeMissing === true || checks >= 2))
+    state = "evidence";
   if (["approval", "uncertain", "review", "identity", "conflict", "dispatch"].includes(key.code))
     state = "review";
   if (!seen) state = verified ? "resolved" : "verifying";
   const owner = !seen ? "QA lead" : overdue ? backup : lead;
   return {
-    ...key,
+    ...record,
     state, owner, checks, openedAt: first, dueAt, updatedAt: now,
     escalated: state !== "resolved" && (critical || overdue),
     lastSeen: seen ? now : old.lastSeen,

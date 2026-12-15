@@ -100,6 +100,14 @@ async function prepareReport(context, state) {
   const catalogue = now - recovery?.checkedAt < 10 * minute ? recovery.totals : null;
   if (slot.h !== 21) Object.assign(main.counts,
     await require("./traffic").summary({ $gte: slot.since, $lt: slot.at }).catch(() => null));
+  // Use the same window as the briefing and reuse the closing snapshot if
+  // available. Missing measurements must never read as zero changes.
+  if (!Number.isInteger(main.counts.evidenceGained)) {
+    const delta = await require("./supervisor").coverageEvents({
+      $gte: slot.since, $lt: slot.at,
+    }).catch(() => null);
+    if (delta) Object.assign(main.counts, delta);
+  }
   await save([digest(slot, main, supplemental, open, catalogue)], context);
   return slot.at.toISOString();
 }

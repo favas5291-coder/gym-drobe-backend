@@ -35,6 +35,8 @@ function manufacturerPrice(html, row) {
     "noscript",
     "iframe",
     "textarea",
+    "title",
+    "xmp",
     "style",
     "s",
     "strike",
@@ -47,8 +49,8 @@ function manufacturerPrice(html, row) {
       if (
         excluded.has(tag) ||
         Object.hasOwn(attrs, "hidden") ||
-        attrs["aria-hidden"] === "true" ||
-        /line-through|display\s*:\s*none/i.test(attrs.style || "")
+        /^true$/i.test(attrs["aria-hidden"] || "") ||
+        /line-through|display\s*:\s*none|visibility\s*:\s*hidden/i.test(attrs.style || "")
       ) {
         skip = depth;
         return;
@@ -75,20 +77,35 @@ function manufacturerPrice(html, row) {
           picker = { depth, text: "" };
         else skip = depth;
       }
-      if (tag === "accordeon-component")
-        section = { depth, title: "", body: "" };
+      // Support a native manufacturer disclosure in the same validated
+      // product panel. A nested disclosure cannot establish product scope.
+      if (tag === "accordeon-component" || tag === "details") {
+        if (section) {
+          section.ambiguous = true;
+          skip = depth;
+          return;
+        }
+        section = { depth, native: tag === "details", title: "", body: "", headings: 0 };
+        return;
+      }
       if (!section) return;
-      if (tag === "accordeon-btn") section.heading = depth;
-      if (Object.hasOwn(attrs, "data-accordeon-content"))
+      if (section.native ? tag === "summary" && depth === section.depth + 1 : tag === "accordeon-btn") {
+        section.headings++;
+        section.heading = depth;
+      }
+      if (!section.native && Object.hasOwn(attrs, "data-accordeon-content"))
         section.content = depth;
-      if (section.content && ["p", "li", "br", "div"].includes(tag))
+      if (section.content && tag === "tr") section.row = depth;
+      if (section.content && ["p", "li", "br", "div", "tr", "dt"].includes(tag))
         section.body += "\n";
+      if (section.content && ["th", "td", "dd"].includes(tag)) section.body += " ";
     },
     ontext(text) {
       if (skip) return;
       if (picker) picker.text += text;
       else if (section?.heading) section.title += text;
-      else if (section?.content) section.body += text;
+      else if (section?.content)
+        section.body += section.row && /^\s+$/.test(text) ? " " : text;
     },
     onclosetag() {
       if (depth === skip) skip = 0;
@@ -96,15 +113,19 @@ function manufacturerPrice(html, row) {
         pickers.push(picker.text);
         picker = undefined;
       }
-      if (depth === section?.heading) section.heading = 0;
+      if (depth === section?.heading) {
+        section.heading = 0;
+        if (section.native) section.content = section.depth;
+      }
+      if (depth === section?.row) section.row = 0;
       if (depth === section?.content) section.content = 0;
       if (depth === section?.depth) {
         if (
-          /^manufactured(?:\s+(?:and|&)\s+marketed)?\s+by$/i.test(
+          /^(?:manufactured(?:\s+(?:and|&)\s+marketed)?\s+by|manufacturer\s+(?:details|information))$/i.test(
             section.title.trim(),
           )
         )
-          disclosures.push(section.body);
+          disclosures.push(section.ambiguous || section.headings !== 1 ? "" : section.body);
         section = undefined;
       }
       if (depth === scope) scope = 0;
@@ -121,7 +142,8 @@ function manufacturerPrice(html, row) {
     currencies.some((c) => c !== "INR") ||
     disclosures.length !== 1 ||
     pickers.length !== 1 ||
-    /[<>]/.test(disclosures[0])
+    /[<>]/.test(disclosures[0]) ||
+    /\b(?:sizes?|colou?rs?|variants?|sku)\b/i.test(disclosures[0])
   )
     return;
   // Do not interpret a size-dependent price or an incomplete picker as a
@@ -152,7 +174,8 @@ function manufacturerPrice(html, row) {
       !variant.sku ||
       item.sku !== variant.sku ||
       (item.product_id != null && item.product_id !== row.id) ||
-      (item.price_currency && item.price_currency !== "INR") ||
+      [item.price_currency, item.priceCurrency, item.currency, item.currencyCode]
+        .some(code => code != null && code !== "INR") ||
       item.price !== unit ||
       hundredths(variant.sourcePrice, "source price", 1e10) !== unit ||
       item.requires_selling_plan ||
