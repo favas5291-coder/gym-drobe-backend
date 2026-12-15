@@ -236,7 +236,7 @@ let startup = null;
 let stopping = null;
 let shuttingDown = false;
 let marketingRetry = null;
-let stopReminderWorker, stopPaymentHealth, stopNotifications;
+let stopReminderWorker, stopPaymentHealth, stopNotifications, stopSearchWarmup;
 let stopPartnerWorker, stopPurchasing, stopOperations, stopReviews;
 
 async function initializeMarketing(attempt = 1) {
@@ -441,6 +441,8 @@ async function boot() {
 
   // Serve shopping first.
   // Start marketing after its indexes are ready.
+  if (speed && require("./utils/operations/speedProbes").production(process.env))
+    stopSearchWarmup = require("./utils/publicSearch").start();
   void initializeMarketing();
   stopPaymentHealth = require("./utils/paymentHealth").start();
   if (process.env.PARTNER_IMPORT_ENABLED === "true" && process.env.PARTNER_IMPORT_EMBEDDED === "true") {
@@ -491,7 +493,7 @@ function shutdown() {
     marketingRetry = null;
   }
 
-  const workersStopped = Promise.all([stopPaymentHealth?.(), shopMetrics?.stop(), accessMetrics?.stop(), stopNotifications?.(), stopReminderWorker?.(), stopPartnerWorker?.(), stopPurchasing?.(), stopOperations?.(), stopReviews?.()]);
+  const workersStopped = Promise.all([stopSearchWarmup?.(), stopPaymentHealth?.(), shopMetrics?.stop(), accessMetrics?.stop(), stopNotifications?.(), stopReminderWorker?.(), stopPartnerWorker?.(), stopPurchasing?.(), stopOperations?.(), stopReviews?.()]);
   stopMarketingWorker();
 
   stopping = (async () => {

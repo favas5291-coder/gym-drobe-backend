@@ -2375,6 +2375,7 @@ async function createProduct(
     );
 
     await product.save();
+    require("../../utils/publicSearch").invalidate();
     await recordEditorPrice(req,product,null);
 
     return res.status(201).json({
@@ -2486,6 +2487,7 @@ async function updateProduct(
     }
 
     await product.save();
+    require("../../utils/publicSearch").invalidate();
     await recordEditorPrice(req,product,previousPrice);
 
     return res.json({
@@ -2603,6 +2605,7 @@ async function updateProductInventory(
     }
 
     await product.save();
+    require("../../utils/publicSearch").invalidate();
 
     return res.json({
       success: true,
@@ -2665,6 +2668,7 @@ async function setVisibility(
     }
 
     await product.save();
+    require("../../utils/publicSearch").invalidate();
 
     return res.json({
       success: true,
