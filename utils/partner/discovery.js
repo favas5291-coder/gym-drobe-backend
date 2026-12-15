@@ -18,6 +18,36 @@ function xml(buffer) {
       : buffer;
   return require("./adapters").xmlTree(bytes.toString());
 }
+
+// Revalidate the actual sitemap on each scan. Never use a sitemap validator
+// as evidence that a product price or stock level is unchanged. Keep at most
+// 8 MB of anonymous XML (gzip stays compressed), with no stale-on-error path.
+const maps = new Map();
+const xmlTypes = [
+  "application/xml", "text/xml", "application/rss+xml", "application/atom+xml",
+  "application/gzip", "application/x-gzip",
+];
+async function readMap(source, url, reader) {
+  const entry = !source.credential && maps.get(url);
+  const etag = entry?.until > Date.now() ? entry.etag : undefined;
+  const result = await fetchPage(source, url, xmlTypes, reader, etag);
+  if (result.notModified) {
+    if (result.cacheable === false || result.etag !== etag) maps.delete(url);
+    if (!etag || result.etag !== etag || result.url !== url)
+      throw Error("Cannot confirm the official sitemap response.");
+    return xml(entry.bytes);
+  }
+  const root = xml(result.buffer);
+  if (!source.credential) {
+    maps.delete(url);
+    if (result.url === url && result.buffer.length <= 1000000 &&
+        /^"[!#-~]{1,256}"$/.test(result.etag)) {
+      if (maps.size >= 8) maps.delete(maps.keys().next().value);
+      maps.set(url, { etag: result.etag, bytes: result.buffer, until: Date.now() + 6 * 3600000 });
+    }
+  }
+  return root;
+}
 function locations(root, source, state) {
   const index = root.name === "sitemapindex";
   if (!index && root.name !== "urlset") throw connectionError();
@@ -201,20 +231,7 @@ async function sitemap(source, cursor, reader) {
     const url = secureUrl(state.maps.shift(), source.origin);
     state.seen.push(url);
     try {
-      const res = await fetchPage(
-        source,
-        url,
-        [
-          "application/xml",
-          "text/xml",
-          "application/rss+xml",
-          "application/atom+xml",
-          "application/gzip",
-          "application/x-gzip",
-        ],
-        reader,
-      );
-      locations(xml(res.buffer), source, state);
+      locations(await readMap(source, url, reader), source, state);
     } catch (e) {
       if (!unavailable(e)) throw e;
       if (!cursor && source.platform === "bigcommerce")
@@ -232,14 +249,19 @@ async function sitemap(source, cursor, reader) {
   const rows = [];
   const start = Date.now();
   const policy = (await rules(source, reader)).policy;
-  const batch =
+  // Amortize the inventory/pricing lease handoff. Hydrogen needs one
+  // request per item, standard Shopify needs two plus up to five separate
+  // MRP reads per batch. Keep every individual crawl reservation and give
+  // explicit slow-crawl sites only one item per lease.
+  const standard =
     source.platform === "shopify" &&
-    !policy.getCrawlDelay("GymDrobePartnerImporter")
-      ? 3
-      : 1;
+    !policy.getCrawlDelay("GymDrobePartnerImporter");
+  const pairedLimit = source.syncPrice === false || source.interval >= 60 ? 3 : 5;
+  let bytes = 0;
   for (
     let i = 0;
-    i < batch &&
+    i < (standard ? (state.hydrogen ? 10 : pairedLimit) : 1) &&
+    bytes < 1000000 &&
     !state.maps.length &&
     state.pages.length &&
     Date.now() - start < 10000;
@@ -249,6 +271,7 @@ async function sitemap(source, cursor, reader) {
     state.done.push(url);
     try {
       const products = await product(source, url, reader, state);
+      bytes += Buffer.byteLength(JSON.stringify(products));
       rows.push(...products);
       state.found += products.length;
     } catch (e) {

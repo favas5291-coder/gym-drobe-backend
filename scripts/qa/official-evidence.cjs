@@ -13,6 +13,8 @@ const sample = [
   "bold arc oversized t shirt", "easy move leggings", "drift oversize waffle tank",
   "flagship straight fit trackpants", "compression half sleeves t shirt",
   "compression full sleeves t shirt", "dry fit delt tank top",
+  "curves flex crop compression t shirt", "nova racerback sports bra tank",
+  "coitonic signature cap",
   "velocity wind cheater", "old school raw wash hoodie", "flex belle crop top",
 ];
 const clean = s => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();

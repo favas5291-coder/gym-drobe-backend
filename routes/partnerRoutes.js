@@ -13,6 +13,7 @@ const {
 const Product = require("../models/Product");
 const Supplier = require("../models/Supplier");
 const { enqueue } = require("../utils/partner/worker");
+const { snapshot } = require("../utils/partner/scanProgress");
 const { secureUrl, encrypt, decrypt } = require("../utils/partner/access");
 const { quote, estimateProfit } = require("../utils/partner/pricing");
 const { plain } = require("../utils/partner/product");
@@ -196,10 +197,34 @@ const sourceFor = async (id) => {
     throw Object.assign(Error("Connection not found."), { status: 404 });
   return row;
 };
-const jobSelect = "-staged -lease -cursor";
+const jobSelect = "-staged -lease -cursor -sourceEtag";
+const progressFields = "active status mode scanStartedAt scanFinishedAt inspectedProducts inspectedVariants " +
+  "inspectionErrors notModified activatedProducts activatedVariants leaseUntil createdAt updatedAt due " +
+  "attempts scanError discoveryMethod discoverySkipped discoveryReasons expected discovered published " +
+  "review imported skipped failed outOfScope existingOnly remaining activeOnly repaired previews updated " +
+  "mrpVerified mrpMissing";
 function router() {
   const r = express.Router();
   r.use(protect, adminOnly, limit);
+  // A live poll must not recalculate prices, traverse product records or
+  // retrieve source credentials, private drafts or the staged catalogue.
+  r.get("/repair/progress", (req, res, next) => {
+    res.set("Cache-Control", "private, no-store");
+    next();
+  }, handle(async (req) => {
+    const id = req.query.source;
+    if (typeof id !== "string" || !/^[a-f\d]{24}$/i.test(id))
+      throw bad("Select a saved brand connection.");
+    const [source, latest] = await Promise.all([
+      Connection.findById(id).select("configurationRevision paused lastStockSync nextRun").lean(),
+      Job.findOne({ connection: id }).select(progressFields).sort({ _id: -1 }).lean(),
+    ]);
+    if (!source) throw Object.assign(Error("Connection not found."), { status: 404 });
+    return {
+      scan: snapshot(source, latest),
+      job: latest, revision: source.configurationRevision,
+    };
+  }));
   r.get("/automation", handle(async () => {
     const [catalogue, orders] = await Promise.all([
       require("../utils/partner/operators").overview(),
@@ -343,6 +368,7 @@ function router() {
       ]);
       return {
         source: { ...publicConfig(s), logoCandidate: s.logoCandidate },
+        scan: snapshot(s, jobs[0]),
         jobs,
         events,
         total, review,
@@ -430,7 +456,7 @@ function router() {
             action === "pause"
               ? { status: "paused" }
               : action === "cancel"
-                ? { active: false, status: "cancelled", staged: null }
+                ? { active: false, status: "cancelled", staged: null, scanFinishedAt: new Date() }
                 : { status: "queued", due: new Date() };
           await Job.updateOne(
             {

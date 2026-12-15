@@ -553,7 +553,11 @@ async function page(source, cursor, reader = read, etag) {
       [...JSON_TYPES, ...XML_TYPES, "text/csv", "application/csv"],
       { etag },
     );
-    if (result.notModified) return { rows: [], next: null, etag: result.etag };
+    if (result.notModified) {
+      if (!etag || cursor || result.etag !== etag)
+        throw Error("Unexpected conditional catalogue response.");
+      return { rows: [], next: null, etag, notModified: true };
+    }
     const data = decodeRows(result.buffer, result.type, source, url);
     if (data.rows.length > 2000)
       throw Error("Split large feeds into pages of 2,000 products or fewer.");
@@ -561,7 +565,8 @@ async function page(source, cursor, reader = read, etag) {
       total: data.total,
       rows: data.rows,
       next: data.next ? secureUrl(data.next, source.origin) : null,
-      etag: data.next ? null : result.etag,
+      // An empty HTTP 200 response with an ETag cannot refresh prior stock.
+      etag: data.next || !data.rows.length ? null : result.etag,
     };
   }
   const linkedCursor = cursor && /^https:\/\//i.test(cursor);

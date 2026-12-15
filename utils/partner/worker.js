@@ -1,5 +1,6 @@
 "use strict";
 const crypto = require("node:crypto");
+const { wake } = require("./queueWake");
 const mongoose = require("mongoose");
 const { isDeepStrictEqual } = require("node:util");
 const {
@@ -13,6 +14,7 @@ const Product = require("../../models/Product");
 const Supplier = require("../../models/Supplier");
 const adapters = require("./adapters");
 const activation = require("./activation");
+const progress = require("./scanProgress");
 const { batchEnd, loadBatch } = require("./batch");
 const { identities, reconcileStock, orderable, transition } = require("./variantLedger");
 const { normalized, plain } = require("./product");
@@ -48,7 +50,7 @@ const fieldsOf = (doc, keys) =>
   Object.fromEntries(keys.map((k) => [k, doc.get(k)]));
 async function enqueue(connection, mode = "sync", actor) {
   try {
-    return await Job.create({
+    const created = await Job.create({
       connection,
       mode,
       active: true,
@@ -56,6 +58,8 @@ async function enqueue(connection, mode = "sync", actor) {
       due: new Date(),
       createdBy: actor,
     });
+    if (actor) wake("inventory");
+    return created;
   } catch (error) {
     if (error.code !== 11000) throw error;
     return Job.findOne({ connection, active: true });
@@ -362,7 +366,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
   // Only the public product receives the covered, orderable subset.
   const allFields = fields;
   const coverage = require("./coverage");
-  const priorOptions = job.mode === "activate" && wasOrderable
+  const priorOptions = wasOrderable
     ? coverage.measure(raw, allFields.variantPrices, product) : undefined;
   if (subset) fields = subset;
   const managed = {};
@@ -568,7 +572,8 @@ async function applyItem(raw, source, job, session, batch, entry) {
     type: issue.type, message: plain(raw.name) + " · " + issue.message,
   });
   const measured = coverage.measure(raw, allFields.variantPrices, product);
-  if (job.mode === "activate" && orderable(product)) {
+  if (orderable(product)) {
+    if (!wasOrderable && job.activatedProducts != null) job.activatedProducts++;
     // Count real changes to orderable selections, including partial releases
     // on a product that was already active. Evidence alone never counts.
     job.activatedVariants += wasOrderable
@@ -668,7 +673,7 @@ async function processJob(job, reader, role) {
     if (issue || !await readySupplier(source.supplier)) {
       await Job.updateOne(fence(job), { $set: {
         active: false, status: "needs-review", staged: null, lease: null, leaseUntil: null,
-        scanError: issue || "Confirm supplier readiness before activation.",
+        scanFinishedAt: new Date(), scanError: issue || "Confirm supplier readiness before activation.",
       } });
       return;
     }
@@ -702,7 +707,7 @@ async function processJob(job, reader, role) {
     await mongoose.connection.transaction(async session => {
       const retired = await Job.updateOne(fence(job), { $set: {
         active: false, status: "partial", staged: null, lease: null, leaseUntil: null,
-        scanError: "Source check expired or settings changed. Refreshing from the brand.",
+        scanFinishedAt: new Date(), scanError: "Source check expired or settings changed. Refreshing from the brand.",
       } }, { session });
       if (retired.modifiedCount && job.mode !== "prepare") {
         await Connection.updateOne({_id:source._id,paused:{$ne:true}},
@@ -796,10 +801,14 @@ async function processJob(job, reader, role) {
         } : {}),
         offset: 0,
         sourceEtag: !job.page && !data.next ? data.etag : null,
+        notModified: data.notModified === true,
       },
     });
     if (!saved.modifiedCount) return;
-    if (role === "inventory") return;
+    if (role === "inventory") {
+      wake("pricing");
+      return;
+    }
     job.staged = data;
     job.offset = 0;
   }
@@ -825,7 +834,7 @@ async function processJob(job, reader, role) {
             }).session(session))) {
           await Job.updateOne(fence(job), { $set: {
             active: false, status: "needs-review", staged: null, lease: null, leaseUntil: null,
-            scanError: "Supplier or brand settings changed. Review the connection and retry.",
+            scanFinishedAt: new Date(), scanError: "Supplier or brand settings changed. Review the connection and retry.",
           } }, { session });
           return 0;
         }
@@ -843,6 +852,7 @@ async function processJob(job, reader, role) {
           } catch {
             // An invalid declaration cannot support an MRP claim.
           }
+          progress.inspect(locked, item, evidence);
           if (evidence?.verified) locked.mrpVerified++;
           else if (source.mrpRequired && !evidence?.exempt) locked.mrpMissing++;
           if (entry.record && locked.mode !== "prepare")
@@ -969,13 +979,14 @@ async function processJob(job, reader, role) {
     await require("./discoveryReport").report(source).catch(()=>console.warn("Discovery audit deferred."));
   if (current.offset < job.staged.rows.length || job.staged.next) {
     const advance = current.offset === job.staged.rows.length;
-    await Job.updateOne(fence(job), {
+    const wait = advance && !current.existingOnly ? 1000 : 0;
+    const handoff = await Job.updateOne(fence(job), {
       $set: {
         status: "queued",
         lease: null,
         leaseUntil: null,
         // Only external pagination needs a delay between requests.
-        due: new Date(Date.now() + (advance && !current.existingOnly ? 1000 : 0)),
+        due: new Date(Date.now() + wait),
         ...(advance
           ? {
               cursor: job.staged.next,
@@ -986,6 +997,7 @@ async function processJob(job, reader, role) {
           : {}),
       },
     });
+    if (handoff.modifiedCount && advance) wake("inventory", wait);
     return;
   }
   const mismatch =
@@ -996,9 +1008,10 @@ async function processJob(job, reader, role) {
     !!current.discoverySkipped || mismatch ||
     (current.mode !== "retry" &&
       !current.discovered &&
-      !current.sourceEtag &&
+      !current.notModified &&
       current.expected !== 0);
-  await mongoose.connection.transaction(async (session) => {
+  let scanFinishedAt;
+  const committed = await mongoose.connection.transaction(async (session) => {
     const catalogue = ["publish","import","activate"].includes(current.mode)
       ? await require("./publication").snapshot(source._id, session)
       : null;
@@ -1006,11 +1019,13 @@ async function processJob(job, reader, role) {
       current.discovered === current.outOfScope;
     const stillWaiting = noTargets || current.mode === "publish" &&
       !current.published && catalogue?.waiting > 0;
+    scanFinishedAt = new Date();
     const done = await Job.updateOne(
       fence(job),
       {
         $set: {
           ...(catalogue ? { catalogue } : {}),
+          scanFinishedAt,
           ...(noTargets ? { scanError: "No approved linked storefront listings matched this check." } : {}),
           status: partial
             ? "partial"
@@ -1049,7 +1064,7 @@ async function processJob(job, reader, role) {
     // 304 is a fresh verification for this single-page feed.
     if (
       !current.discovered &&
-      current.sourceEtag &&
+      current.notModified && current.sourceEtag &&
       !partial &&
       source.syncStock
     )
@@ -1108,8 +1123,9 @@ async function processJob(job, reader, role) {
       },
       { session },
     );
+    return true;
   });
-  if (!current.remaining && !current.activeOnly && source.syncStock && !["retry", "prepare"].includes(current.mode)) {
+  if (committed && !current.remaining && !current.activeOnly && source.syncStock && !["retry", "prepare"].includes(current.mode)) {
     try {
       const c = await Connection.findById(source._id)
         .select("lastStockSync lastPriceSync nextRun interval")
@@ -1149,10 +1165,18 @@ async function processJob(job, reader, role) {
           delete group["page_" + key];
         }
       }
+      const measured = progress.snapshot(source, current, scanFinishedAt);
       console.info(
         "Inventory check finished",
         JSON.stringify({
           partial,
+          inspectedProducts: measured.inspectedProducts,
+          inspectedVariants: measured.inspectedVariants,
+          inspectionErrors: current.inspectionErrors,
+          elapsedMs: measured.elapsedMs,
+          productsPerMinute: measured.productsPerMinute,
+          queueMs: measured.startedAt && current.createdAt
+            ? Math.max(0, Date.parse(measured.startedAt) - current.createdAt) : null,
           failed: current.failed,
           review: current.review,
           discovered: current.discovered,
@@ -1242,6 +1266,7 @@ async function tick(reader, role = "combined") {
       ],
     },
     {
+      $min: { scanStartedAt: now },
       $set: {
         status: "running",
         lease: crypto.randomUUID(),
@@ -1272,6 +1297,7 @@ async function tick(reader, role = "combined") {
         held.leaseUntil = null;
         if (!retry && source?.mrpDraft)
           await Connection.updateOne({_id:source._id},{$set:{"mrpDraft.check":"failed"}},{session});
+        if (!held.active) held.scanFinishedAt = new Date();
         await held.save({session});
         return;
       }
@@ -1310,6 +1336,7 @@ async function tick(reader, role = "combined") {
       held.due = new Date(Date.now() + delay);
       held.lease = null;
       held.leaseUntil = null;
+      if (!held.active) held.scanFinishedAt = new Date();
       await held.save({ session });
       await source.save({ session });
       if ([1, 3, 10].includes(source.failures))

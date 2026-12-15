@@ -175,7 +175,7 @@ async function enrich(source, rows, reader, Listing, { prepare = false, activate
     // read. Never apply the draft or bypass a supplier retry window.
     if (activate && newer && draft.outcome === "evidence" && live?.outcome === "missing" &&
         !(live.retryAfter > Date.now()))
-      return [String(r.externalId), { ...r.source, pageMrp: undefined }];
+      return [String(r.externalId), { ...r.source, pageMrp: undefined, recheck: true }];
     return [String(r.externalId), prepare && newer ? { ...r.source, pageMrp: draft } : r.source];
   }));
   if (activate) candidates = candidates.filter(row => cache.has(String(row.id)));

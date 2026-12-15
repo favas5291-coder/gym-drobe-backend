@@ -101,3 +101,17 @@ test("only labelled MRP on an exact, matching offer counts and contradictory evi
   variant.description = "MRP: ₹899";
   assert.deepEqual(parse().conflicts, ["106"]);
 });
+
+test("limited manufacturer reads favor a stock-positive option with a new lead and do not apply the hint itself", async () => {
+  const items = [7, 8, 9].map(row);
+  items[0].variants[0].availability = false;
+  items[1].variants[0].availability = true;
+  items[2].variants[0].availability = true;
+  const requests = [];
+  const limited = { ...source, syncPrice: false, origin: "https://priority.gymdrobe.example" };
+  for (const item of items) item.url = limited.origin + item.inventoryUrl.slice(0,-5);
+  await enrichPrices(limited, items, read(requests), new Map([["9", { recheck: true }]]));
+  assert.deepEqual(requests, [items[2].url]);
+  assert.equal(items[2].pageMrp.outcome, "missing");
+  assert.equal(readCache(items[2], limited), undefined);
+});
