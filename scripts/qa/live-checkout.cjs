@@ -92,10 +92,41 @@ async function check(browser, product, bag) {
   }
 }
 
+// One option per candidate, capped regardless of catalogue size. A product-level stock
+// flag does not prove that the sampled colour and size are also available.
+async function checkCatalogue(data) {
+  const rows = Array.isArray(data) ? data : data.products || data.data;
+  const candidates = rows.filter(p => !p.catalogueOnly && p.purchasable !== false &&
+    p.price > 0 && ['in-stock', 'low-stock'].includes(p.stockStatus));
+  console.log('LIVE_CATALOGUE', JSON.stringify({at: new Date(), visible: rows.length,
+    preview: rows.filter(p => p.catalogueOnly).length, candidates: candidates.length}));
+  const offset = Math.floor(Date.now() / 86400000) * 10;
+  for (let i = 0; i < Math.min(10, candidates.length); i++) {
+    const p = candidates[(offset + i) % candidates.length];
+    const item = {id: p._id, quantity: 1, selectedColor: p.colors?.[0] || '',
+      selectedSize: p.sizes?.includes('M') ? 'M' : p.sizes?.[0] || ''};
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    const response = await fetch(quote, {method: 'POST', redirect: 'error',
+      signal: AbortSignal.timeout(12000), headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({items: [item], pincode: pin, deliveryMethod: 'standard',
+        paymentMethod: 'razorpay'})});
+    const {quote: q, code} = await response.json();
+    const ready = response.ok && q?.checkoutPaymentAvailable && q?.deliveryReview?.available &&
+      q?.inventoryReserved === false && q?.pricing?.finalTotal > 0;
+    console.log('LIVE_QUOTE', JSON.stringify({at: new Date(), item, pin, status: response.status,
+      code, ready: !!ready, total: q?.pricing?.finalTotal, shipping: q?.pricing?.shipping}));
+    if (!ready) console.log('::warning::Review sampled option of ' + p._id + ' at PIN ' + pin);
+    if ([401, 403, 429].includes(response.status) || response.status >= 500) {
+      throw new Error('Stopping quote checks on HTTP ' + response.status);
+    }
+  }
+}
+
 async function run() {
   const response = await fetch(api + '/products', {signal: AbortSignal.timeout(40000)});
   assert.ok(response.ok, 'Failed to load the public catalogue');
-  const product = chooseProduct(await response.json());
+  const data = await response.json();
+  const product = chooseProduct(data);
   const browser = await chromium.launch({channel: 'chrome'});
   try {
     await check(browser, product, false);
@@ -103,7 +134,8 @@ async function run() {
   } finally {
     await browser.close();
   }
+  await checkCatalogue(data);
 }
 
 if (require.main === module) run().catch(error => { console.error(error); process.exitCode = 1; });
-module.exports = {allowed, chooseProduct};
+module.exports = {allowed, chooseProduct, checkCatalogue};
