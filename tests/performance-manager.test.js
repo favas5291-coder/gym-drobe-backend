@@ -6,7 +6,7 @@ const {valid, meter, apiName, isProbe, probeId, distributions, accumulate} =
   require("../utils/operations/speedSamples");
 const {sweep, measure, summarize, availability, regressions} =
   require("../utils/operations/performance");
-const {checks, production, photoUrl, itemFor} = require("../utils/operations/speedProbes");
+const {checks, production, photoUrl, itemFor, storefront} = require("../utils/operations/speedProbes");
 
 const validBody = {page:"home",device:"mobile",metrics:{LCP:1234, CLS:0.01}};
 
@@ -136,4 +136,33 @@ test("only the winning lease can report a verified result",async () => {
   assert.equal(reads,checks.length);
   db.updateOne = async () => ({matchedCount:1});
   assert.equal((await sweep(now,null,db,run)).status,"healthy");
+});
+
+test("home and cart look for the real #app mount and permit only the same path on the apex",async () => {
+  const html = body => new Response(body,{headers:{"content-type":"text/html; charset=utf-8"}});
+  for (const path of ["/","/cart"]) {
+    assert.equal(await storefront(path,async () => html('<div id="app"></div>')),true);
+    const calls = [];
+    assert.equal(await storefront(path,async (url,options) => {
+      calls.push(url);
+      assert.equal(options.redirect,"manual");
+      assert.equal(options.credentials,"omit");
+      return calls.length === 1 ? Response.redirect("https://gymdrobe.com"+path,308) :
+        html('<div class="layout" id=app></div>');
+    }),true);
+    assert.deepEqual(calls,["https://www.gymdrobe.com"+path,"https://gymdrobe.com"+path]);
+  }
+  for (const location of ["https://gymdrobe.com/login","https://example.org/",
+    "http://gymdrobe.com/","https://gymdrobe.com/?test=1"]) {
+    let calls = 0;
+    assert.equal(await storefront("/",async () => {
+      calls++;
+      return Response.redirect(location,302);
+    }),false);
+    assert.equal(calls,1);
+  }
+  assert.equal(await storefront("/",async () => html('<div id="root"></div>')),false);
+  assert.equal(await storefront("/",async () => html('<div data-id="app"></div>')),false);
+  assert.equal(await storefront("/",async () => new Response('<div id="app"></div>')),false);
+  assert.equal(await storefront("/other",async () => {throw Error("unexpected access");}),false);
 });
