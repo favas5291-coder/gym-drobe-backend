@@ -1,0 +1,27 @@
+name: Live checkout through quote
+on:
+  pull_request:
+    paths: ['scripts/qa/live-checkout.cjs', '.github/workflows/live-checkout.yml']
+  workflow_dispatch:
+  schedule:
+    - cron: '43 23 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: checkout-quote-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  checkout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install browser driver outside the application
+        run: npm install --prefix "$RUNNER_TEMP/probe" --no-save --ignore-scripts playwright-core@1.56.1
+      - name: Verify public Buy Now and bag flows without submitting payment
+        run: NODE_PATH="$RUNNER_TEMP/probe/node_modules" node scripts/qa/live-checkout.cjs
