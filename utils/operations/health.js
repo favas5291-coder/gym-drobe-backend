@@ -28,6 +28,9 @@ const duties = {
   performance: ["Technology", "Per minute during traffic", "Review response times and errors"],
   security: ["Security", "Per minute during traffic", "Review denied or rate-limited requests"],
   reminders: ["Customer retention", "Scheduled by customer preference", "Review reminder delivery settings"],
+  communications: ["Customer communications", "Every minute", "Check consent and the delivery queue"],
+  founder: ["Founder updates", "Every minute", "Review the private inbox and alert settings"],
+  speed: ["Speed and reliability", "Every minute", "Inspect checks and page timings"],
   reporting: ["Business intelligence", "9 PM IST", "Review sales, losses and priorities"],
 };
 
@@ -70,6 +73,7 @@ function roles(data, now) {
     security,
     briefing,
     reminders,
+    services = {},
     deliveryEnabled,
     purchasingEnabled,
   } = data;
@@ -215,6 +219,15 @@ function roles(data, now) {
         !reminders.live ? "Test mode" : reminders.overdue ? "Needs review" : "Waiting",
       reminders ? reminders.overdue + " overdue opted-in reminders. No campaigns started from this panel."
         : "No reminder settings recorded."),
+    ...[
+      ["communications", "Customer communication manager"],
+      ["founder", "Founder personal assistant"],
+      ["speed", "Performance and speed manager"],
+    ].map(([id, name]) => {
+      const pulse = services[id];
+      return role(id, name, pulse?.status || "No recent signal",
+        pulse?.detail || "Awaiting the first check.", pulse?.heartbeat, pulse?.lastWork);
+    }),
     role("reporting", "Daily business analysis",
       !briefing ? "Waiting" : recent(briefing.until, now, 25 * 3600000) ? "Up to date" : "Delayed",
       "Ranks confirmed sales and identifies losses where costs are known.",
@@ -260,6 +273,7 @@ async function health(now = Date.now()) {
     security,
     briefing,
     reminders,
+    services,
   ] = await Promise.all([
     overview(+now),
     Connection.countDocuments(),
@@ -285,6 +299,7 @@ async function health(now = Date.now()) {
     access.summary(range).catch(() => null),
     Briefing.findOne().sort({ _id: -1 }).select("recordedAt until").maxTimeMS(2500).lean(),
     reminderHealth(now),
+    require("./serviceMonitor").read(new Date(now)),
   ]);
   return {
     roles: roles(
@@ -308,6 +323,7 @@ async function health(now = Date.now()) {
         security,
         briefing,
         reminders,
+        services,
         deliveryEnabled: deliveryConfigured(),
         purchasingEnabled: liveEnabled(),
       },

@@ -97,6 +97,13 @@ app.use("/api", (_req, res, next) => {
   next();
 });
 
+const speed = process.env.PARTNER_IMPORT_ENABLED === "true"
+  ? require("./utils/operations/performance") : null;
+if (speed) {
+  app.post("/api/performance/vitals", express.json({ limit: "1kb" }), speed.vitals);
+  app.use(speed.observe);
+}
+
 // Razorpay signature verification requires the exact raw body.
 // Keep this before express.json().
 app.use(
@@ -135,13 +142,16 @@ if (accessMetrics) {
     "/api/marketing/admin", "/api/marketplace/admin", "/api/orders/admin",
     "/api/products/admin", "/api/reminders/admin", "/api/supplier-portal/admin",
     "/api/support/admin",
-  ], accessMetrics.observe);
+  ], (req, res, next) => speed.isProbe(req) ? next() : accessMetrics.observe(req, res, next));
 }
+app.use("/api/notifications/devices", require("./routes/nativeNotificationRoutes")());
+app.use("/api/messages", require("./routes/notificationRoutes"));
 app.use("/api/reminders",reminders.router);
 const shopMetrics = process.env.PARTNER_IMPORT_ENABLED === "true"
   ? require("./utils/operations/traffic").meter()
   : null;
-if (shopMetrics) app.use(["/api/products", "/api/brands"], shopMetrics.observe);
+if (shopMetrics) app.use(["/api/products", "/api/brands"],
+  (req, res, next) => speed.isProbe(req) ? next() : shopMetrics.observe(req, res, next));
 app.use("/api/products", productRoutes);
 if (process.env.PARTNER_IMPORT_ENABLED === "true") {
   app.use("/api/admin/purchasing", require("./routes/purchasing"));
@@ -226,7 +236,7 @@ let startup = null;
 let stopping = null;
 let shuttingDown = false;
 let marketingRetry = null;
-let stopReminderWorker, stopPaymentHealth;
+let stopReminderWorker, stopPaymentHealth, stopNotifications;
 let stopPartnerWorker, stopPurchasing, stopOperations, stopReviews;
 
 async function initializeMarketing(attempt = 1) {
@@ -353,8 +363,11 @@ async function boot() {
   await initializeIndexes([
     require("./models/Address"),
     ...Object.values(require("./models/ShoppingReminder")),
+    ...Object.values(require("./models/Communication")),
+    ...Object.values(require("./models/NativeNotification")),
     Brand,
     ...(process.env.PARTNER_IMPORT_ENABLED === "true" ? [...Object.values(require("./models/PartnerImport")), ...Object.values(require("./models/ManualFulfilment")),
+      ...Object.values(require("./models/FounderInbox")), ...Object.values(require("./models/Performance")),
       ...Object.values(require("./models/Operations")), ...Object.values(require("./models/Purchasing")),
       require("./models/DeliveryEvent"), require("./models/SupplierPriceRequest")] : []),
     ...(process.env.PARTNER_IMPORT_ENABLED === "true" && process.env.MARKETPLACE_ENABLED !== "true"
@@ -436,6 +449,7 @@ async function boot() {
     stopReviews = require("./utils/reviewImports").start();
     stopPartnerWorker = require("./utils/partner/runner").startPartnerWorker();
   }
+  stopNotifications = require("./utils/communications/worker").start();
   stopReminderWorker = require("./utils/reminders/worker").startReminderWorker();
   // No outbound messages: report only provider readiness after the listener is up.
   void Promise.all(["email","whatsapp"].map(async channel=>{
@@ -477,7 +491,7 @@ function shutdown() {
     marketingRetry = null;
   }
 
-  const workersStopped = Promise.all([stopPaymentHealth?.(), shopMetrics?.stop(), accessMetrics?.stop(), stopReminderWorker?.(), stopPartnerWorker?.(), stopPurchasing?.(), stopOperations?.(), stopReviews?.()]);
+  const workersStopped = Promise.all([stopPaymentHealth?.(), shopMetrics?.stop(), accessMetrics?.stop(), stopNotifications?.(), stopReminderWorker?.(), stopPartnerWorker?.(), stopPurchasing?.(), stopOperations?.(), stopReviews?.()]);
   stopMarketingWorker();
 
   stopping = (async () => {

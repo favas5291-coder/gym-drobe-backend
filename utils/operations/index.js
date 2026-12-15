@@ -404,6 +404,9 @@ async function tick() {
 function start() {
   const stopAlerts = require("./alerts").start();
   const stopSupervisor = supervisor.start();
+  const stopFounder = require("./founder").start();
+  const stopSpeed = require("./performance").start();
+  const stopStandby = require("./serviceMonitor").start();
   const stopWatchdog = require("./watchdog").start();
   const stopBriefing = startBriefing();
   let stopped = false,
@@ -426,7 +429,7 @@ function start() {
   return async () => {
     stopped = true;
     clearTimeout(timer);
-    await Promise.all([stopAlerts(), stopSupervisor(), stopWatchdog(), stopBriefing(), work]);
+    await Promise.all([stopFounder(), stopSpeed(), stopStandby(), stopAlerts(), stopSupervisor(), stopWatchdog(), stopBriefing(), work]);
   };
 }
 const invalid = (status, message) =>

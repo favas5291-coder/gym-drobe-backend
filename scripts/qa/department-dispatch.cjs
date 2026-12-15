@@ -181,7 +181,7 @@ async function run() {
     await Promise.all([Task, Event, Job, Audit, Product, Connection, Listing].map(m => m.init()));
     await evidence();
     await scheduling();
-    assert.equal(ids.length, 16);
+    assert.equal(ids.length, 19);
   } finally {
     if (mongoose.connection.name === db) await mongoose.connection.dropDatabase();
     await mongoose.disconnect();

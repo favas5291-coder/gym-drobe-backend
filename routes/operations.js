@@ -19,6 +19,8 @@ router.use(
   adminOnly,
 );
 
+router.use("/founder", require("./founder"));
+
 const periods = ["today", "week", "month", "year"];
 const read = (fn) => async (req, res) => {
   const { period = "today", limit = "25" } = req.query;
@@ -63,6 +65,8 @@ router.get(
     };
   }),
 );
+router.get("/performance", read(({ asOf }) =>
+  require("../utils/operations/performance").report(asOf)));
 router.get(
   "/recovery",
   read(({ asOf }) => supervisor.restrictions(asOf)),

@@ -32,6 +32,9 @@ const responsibilities = {
   urgent: ["Fulfilment", "Urgent order lines. Review stock, cost and delivery changes.", "purchasing"],
   support: ["Customer support", "Escalated tickets awaiting a response.", "support"],
   review: ["Purchasing", "Purchases awaiting a decision.", "purchasing"],
+  communications: ["Customer messages", "Check delivery failures and preference changes before retrying.", "health"],
+  founder: ["Founder updates", "Check report generation and the private delivery channel.", "health"],
+  speed: ["Storefront speed", "Inspect slow or overdue checks and verify the affected route.", "health"],
   workers: ["Technical maintenance", "Missing or failed worker signals. Check automation health.", "health"],
   stalled: ["Recovery", "Overdue catalogue jobs. Check the last successful sync.", "inventory"],
   api: ["Store performance", "Elevated slow responses or server errors in the catalogue API.", "history"],
@@ -62,7 +65,7 @@ function last15(now) {
 async function inspect(now) {
   const old = new Date(+now - 5 * minute);
   const keys = settings().filter((rule) => rule.rights !== "link").map((rule) => rule.key);
-  const [groups, stalled, blocked, recent, reviews, security, delivery, reminders, briefing] = await Promise.all([
+  const [groups, stalled, blocked, recent, reviews, security, delivery, reminders, briefing, services] = await Promise.all([
     collect(now),
     Job.find({
       active: true,
@@ -90,7 +93,11 @@ async function inspect(now) {
     reminderHealth(now),
     require("../../models/Operations").Briefing.findOne().sort({ _id: -1 })
       .select("until").maxTimeMS(timeout).lean(),
+    require("./serviceMonitor").read(now),
   ]);
+  groups.services = services;
+  for (const [code, signal] of Object.entries(services))
+    if (signal.alert) groups[code] = { length: signal.count };
   if (delivery.length) groups.delivery = delivery;
   if (reminders?.live && !reminders.paused && reminders.overdue) groups.reminders = { length: reminders.overdue };
   if ((!briefing && process.uptime() > 900) || now - briefing?.until > 25 * 3600000) groups.reporting = [true];
