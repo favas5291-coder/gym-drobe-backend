@@ -32,6 +32,18 @@ router.use((req, res, next) => {
   next();
 });
 
+// Mode, provider observations and operational warnings are admin-only.
+router.get(
+  "/admin/health",
+  protect,
+  adminOnly,
+  paymentRecoveryRateLimit,
+  async (_req, res) => {
+    const health = await require("../utils/paymentHealth").read();
+    res.json({ success: true, health });
+  },
+);
+
 // Recover an existing customer's payment.
 // Authentication and ownership checks are required.
 // This does not create another payment.

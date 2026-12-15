@@ -1,8 +1,9 @@
 "use strict";
 
 const { createHash, randomUUID } = require("node:crypto");
-const { Revision, Daily, Lease, Receipt } = require("../../models/Operations");
+const { Revision, Daily, Lease, Receipt, Briefing } = require("../../models/Operations");
 const Order = require("../../models/Order");
+const Supplier = require("../../models/Supplier");
 const { Line } = require("../../models/ManualFulfilment");
 const {
   dateKey,
@@ -16,6 +17,7 @@ const { Attempt } = require("../../models/Purchasing");
 const { Entitlement } = require("../../models/Marketplace");
 const { activity } = require("../partner/automationReport");
 const { Audit, Listing, Job } = require("../../models/PartnerImport");
+const { nameOf, leaders, previousWindow, briefingWindow, priorities } = require("./insights");
 const supervisor = require("./supervisor");
 const traffic = require("./traffic");
 
@@ -41,11 +43,13 @@ const reference = (value) => (value ? digest(value) : undefined);
 
 // Read only necessary fields from non-test orders. Both automatic purchases and
 // manual purchases share one line ledger. Summing attempts would count retries.
-async function scan(filter, consume, limit = 0) {
+async function scan(filter, consume, limit = 0, { ranking, aggregate } = {}) {
   const cursor = Order.collection.find(
     { ...filter, "metadata.demo": false },
     {
-      projection,
+      projection: ranking
+        ? { ...projection, "items.brand": 1, "items.name": 1, "items.product": 1, "items.sourcing.supplier": 1 }
+        : projection,
       batchSize: 100,
       ...(limit ? { limit, sort: { createdAt: -1, _id: -1 } } : {}),
     },
@@ -70,9 +74,9 @@ async function scan(filter, consume, limit = 0) {
     const inBatch = { order: { $in: orders.map((o) => o._id) } };
     const [receipts, attempts, settlements] = await Promise.all([
       Receipt.find(inBatch).sort({ order: 1, sequence: -1 }).lean(),
-      Attempt.find({ ...inBatch, status: "purchased" })
+      Attempt.find({ ...inBatch, status: { $in: ["purchased", "submitted", "uncertain"] } })
         .select(
-          "order line purchasePaise shippingPaise expensesPaise supplierOrderNumber",
+          "order line purchasePaise shippingPaise expensesPaise supplierOrderNumber status",
         )
         .lean(),
       Entitlement.find(inBatch)
@@ -90,7 +94,9 @@ async function scan(filter, consume, limit = 0) {
       const purchases = groups.get(String(order._id)) || [];
       const previous = latest.get(String(order._id));
       // Edits to prices, refunds or purchase amounts invalidate old confirmations.
-      const source = digest([
+      // Summaries do not persist order revisions. Only calculate a digest
+      // for them if a saved receipt actually needs verification.
+      const source = aggregate && !previous ? null : digest([
         order._id,
         order.pricing,
         order.payment,
@@ -106,19 +112,23 @@ async function scan(filter, consume, limit = 0) {
         ]),
       ]);
       const current = previous?.source === source ? previous : null;
+      const orderAttempts = attemptsByOrder.get(String(order._id)) || [];
       const entry = reconcile(
         order,
         purchases,
         current,
-        attemptsByOrder.get(String(order._id)),
+        orderAttempts.filter(attempt => attempt.status === "purchased"),
         settlementsByOrder.get(String(order._id)),
+        orderAttempts.some(attempt => ["submitted", "uncertain"].includes(attempt.status)),
       );
-      entry.evidenceVersion = digest([source, previous?._id, order.updatedAt]);
       if (previous && !current) {
         entry.realizedContribution = null;
         entry.unresolvedCosts = true;
         entry.reasons.push("Reconfirm costs after the order changed");
       }
+      ranking?.consume(entry, order.items);
+      if (aggregate) return { entry };
+      entry.evidenceVersion = digest([source, previous?._id, order.updatedAt]);
       const refs = {
         source,
         sequence: previous?.sequence || 0,
@@ -156,13 +166,32 @@ async function scan(filter, consume, limit = 0) {
   if (batch.length) await consumeBatch(batch);
 }
 
-async function report(since, until, renew) {
+async function report(since, until, renew, rank = true) {
   const result = summary();
+  const ranking = rank ? leaders() : null;
   await scan({ createdAt: { $gte: since, $lt: until } }, async (rows) => {
     for (const { entry } of rows) accumulate(result, entry);
     if (renew) await renew();
-  });
-  return result;
+  }, 0, { ranking, aggregate: true });
+  if (!ranking) return result;
+  const supplier = ranking.supplier();
+  const supplierName = supplier &&
+    nameOf((await Supplier.findById(supplier.id).select("name -_id").lean())?.name);
+  return {
+    ...result,
+    ...ranking.result(),
+    lossSupplier: supplierName ? { name: supplierName, orders: supplier.orders } : null,
+    priorities: priorities(result.counts),
+  };
+}
+
+async function periodReport(period, asOf) {
+  const { since, until } = previousWindow(period, asOf);
+  const [current, previous] = await Promise.all([
+    report(startOf(period, asOf), asOf),
+    report(since, until, null, false),
+  ]);
+  return { ...current, comparison: { since, until, ...previous } };
 }
 
 async function ledger(since, until, limit) {
@@ -177,8 +206,7 @@ async function ledger(since, until, limit) {
   return entries;
 }
 
-async function closeDay(start, renew) {
-  const until = new Date(+start + day);
+async function closeDay(start, renew, until = new Date(+start + day), target = Daily) {
   const result = await report(start, until, renew);
   const range = { $gte: start, $lt: until };
   const [imported, events, jobs, technical, responses] = await Promise.all([
@@ -207,13 +235,80 @@ async function closeDay(start, renew) {
     imported,
     repaired: jobs[0]?.repaired || 0,
   });
-  await Daily.updateOne(
+  result.priorities = priorities(result.counts);
+  await renew();
+  await target.updateOne(
     { _id: dateKey(start) },
     {
-      $setOnInsert: { ...result, recordedAt: new Date() },
+      $setOnInsert: { ...result, until, recordedAt: new Date() },
     },
     { upsert: true },
   );
+}
+
+// Run the 21:00 digest independently of the regular four-minute ledger lease.
+// The unique day id makes retries after shutdown and lease expiry idempotent.
+async function briefing(now = new Date()) {
+  const { since, until } = briefingWindow(now);
+  const key = dateKey(since);
+  const id = "operations-briefing";
+  const token = randomUUID();
+  const extend = () => new Date(Date.now() + 120000);
+  try {
+    await Lease.findOneAndUpdate(
+      { _id: id, until: { $lte: new Date() }, lastDay: { $ne: key } },
+      { $set: { token, heartbeat: now, until: extend() } },
+      { upsert: true, returnDocument: "after" },
+    ).lean();
+  } catch (error) {
+    if (error.code === 11000) return false;
+    throw error;
+  }
+  async function renew() {
+    const result = await Lease.updateOne(
+      { _id: id, token },
+      { $set: { until: extend(), heartbeat: new Date() } },
+    );
+    if (!result.matchedCount) throw Error("Briefing lease expired.");
+  }
+  try {
+    await closeDay(since, renew, until, Briefing);
+    await Lease.updateOne(
+      { _id: id, token },
+      { $set: { lastDay: key, lastWork: new Date(), until: new Date(0) } },
+    );
+    return true;
+  } catch (error) {
+    await Lease.updateOne(
+      { _id: id, token },
+      { $set: { until: new Date(0), errorAt: new Date() } },
+    );
+    throw error;
+  }
+}
+
+function startBriefing() {
+  let stopped = false, timer, work;
+  function schedule() {
+    const now = new Date();
+    const { since, next } = briefingWindow(now);
+    work = briefing(now)
+      .then(async (done) => done || Boolean(await Briefing.exists({ _id: dateKey(since) })))
+      .catch(() => {
+        console.warn("Evening operations report deferred.");
+        return false;
+      })
+      .then((done) => {
+        const wait = Math.max(1000, +next - Date.now());
+        if (!stopped) timer = setTimeout(schedule, done ? wait : Math.min(wait, 180000)).unref();
+      });
+  }
+  schedule();
+  return async () => {
+    stopped = true;
+    clearTimeout(timer);
+    await work;
+  };
 }
 
 const id = "finance";
@@ -261,6 +356,7 @@ async function tick() {
       for (const [Source, field] of [
         [Receipt, "at"],
         [Line, "updatedAt"],
+        [Attempt, "updatedAt"],
         [Entitlement, "updatedAt"],
       ]) {
         await Source.find({ [field]: { $gte: since, $lte: now } })
@@ -308,6 +404,7 @@ async function tick() {
 function start() {
   const stopAlerts = require("./alerts").start();
   const stopSupervisor = supervisor.start();
+  const stopBriefing = startBriefing();
   let stopped = false,
     timer,
     work;
@@ -328,7 +425,7 @@ function start() {
   return async () => {
     stopped = true;
     clearTimeout(timer);
-    await Promise.all([stopAlerts(), stopSupervisor(), work]);
+    await Promise.all([stopAlerts(), stopSupervisor(), stopBriefing(), work]);
   };
 }
 const invalid = (status, message) =>
@@ -394,4 +491,4 @@ async function confirm(orderId, actor, input) {
     throw error;
   }
 }
-module.exports = { start, tick, report, ledger, confirm };
+module.exports = { start, tick, briefing, report, periodReport, ledger, confirm };

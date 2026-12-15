@@ -6,13 +6,17 @@ const Review = require("../models/Review");
 const { getProducts } = require("../middleware/controllers/productController");
 
 test("public catalogue uses lean read and excludes confidential product fields", async () => {
-  const originalFind = Product.find;
+  const originalAggregate = Product.aggregate;
   const originalReviewFind = Review.find;
   const id = new mongoose.Types.ObjectId();
   let leanCalls = 0;
   let response = null;
   let cacheHeader = "";
-  Product.find = (query, fields, options) => {
+  Product.aggregate = ([{ $match: query }, trim, { $project: fields }]) => ({ option: async options => {
+    const [, preview, active] = trim.$replaceWith.$cond;
+    assert.equal(preview.previewStatus, "$previewStatus");
+    assert.equal(preview.variantPrices, undefined);
+    assert.equal(active, "$$ROOT");
     assert.equal(fields.reviews, 0);
     assert.equal(fields.purchaseCost, 0);
     assert.equal(fields["previewStatus.options.estimatePaise"], 0);
@@ -20,14 +24,12 @@ test("public catalogue uses lean read and excludes confidential product fields",
     assert.equal(options.limit, undefined);
     assert.deepEqual(query.$or[0], {isActive:true,catalogueOnly:{$ne:true}});
     assert.deepEqual(query.$or[1], {isActive:false,catalogueOnly:true,partnerArchived:{$ne:true},partnerListing:{$type:"objectId"}});
-    return { lean: async () => {
       leanCalls++;
       return [{_id:id,name:"Gym T-Shirt",isActive:true,stock:5,price:950,
         variantPrices:[{size:"S", customerUnitAmount:95000, supplierAmount:10000}],
         delivery:{available:true},supplier:new mongoose.Types.ObjectId(),
         purchaseCost:200,fulfillment:{stockSource:"supplier"},meeshoProductLink:"https://example.org/private"}];
-    }};
-  };
+  }});
   Review.find = query => {
     assert.equal(String(query.product.$in[0]),String(id));
     return { sort: () => ({lean: async()=>[]}) };
@@ -51,7 +53,7 @@ test("public catalogue uses lean read and excludes confidential product fields",
     assert.equal(response.products[0].fulfillment,undefined);
     assert.equal(response.products[0].meeshoProductLink,undefined);
   } finally {
-    Product.find=originalFind;
+    Product.aggregate=originalAggregate;
     Review.find=originalReviewFind;
   }
 });

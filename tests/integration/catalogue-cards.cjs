@@ -163,6 +163,24 @@ async function run() {
       assert.equal((await fetch(base + "?view=cards&" + q)).status, 400, q);
     }
     console.log("Passed curated Home order, new-arrival reservation, best sellers, category representatives and placement caps.");
+    // Preview stock and confidential calculations must stay off the wire.
+    const previewId = new mongoose.Types.ObjectId();
+    const until = Date.now() + 60000;
+    await Product.collection.insertOne({
+      ...rows[0], _id: previewId, name: "Public preview", slug: "public-preview", sku: "PREVIEW-001",
+      productCode: "TEST-PREVIEW", isActive: false, catalogueOnly: true, partnerListing: new mongoose.Types.ObjectId(),
+      previewStatus: { pending: "price", expires: until, retailUntil: until,
+        options: [{ color: "Black", size: "M", state: "available", estimatePaise: 89900, retailPaise: 89900 }] },
+    });
+    const preview = (await read()).products.find(p => p.id === String(previewId));
+    assert.equal(preview.previewStatus.options[0].retailPaise, 89900);
+    assert.equal(preview.previewStatus.options[0].estimatePaise, undefined);
+    assert.equal(preview.purchasable, false);
+    assert.equal(preview.price, null);
+    assert.equal(preview.stock, 0);
+    assert.equal(preview.variantPrices, undefined);
+    assert.equal(preview.supplier, undefined);
+    assert.equal(preview.images.length, 3);
     console.log("Passed card ranking, cursors, filtered totals, literal category, private-field projection, review equivalence and three direct product identifiers.");
   } finally {
     await new Promise(resolve => server.close(resolve));

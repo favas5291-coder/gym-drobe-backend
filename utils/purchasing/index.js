@@ -10,6 +10,7 @@ const { settings, inScope, transaction } = require("./policy");
 const { check, day, key, prepare, validateQuote, receipt } = require("./rules");
 const vendors = require("./adapter");
 const { checkHistory } = require("./history");
+const tracking = require("./tracking");
 
 const waiting = "Awaiting purchase",
   locked = "Automatic purchasing",
@@ -50,6 +51,19 @@ async function claim(line, connection) {
     if (!order || !inScope(policy, control, order)) return;
     const item = order.items[line.index];
     if (String(item?.sourcing?.connection) !== String(connection)) return;
+    // A normal concurrent quote is not an anomaly. Leave other lines queued
+    // while a replica is checking or submitting for this supplier. Writing
+    // the policy fence serializes claims for different lines on this brand.
+    const busy = await Attempt.exists({
+      connection,
+      status: { $in: ["checking", "submitted"] },
+    }).session(session);
+    if (busy) return;
+    await Policy.updateOne(
+      { _id: connection },
+      { $inc: { fence: 1 } },
+      { session },
+    );
     const changed = await Line.updateOne(
       {
         _id: line._id,
@@ -109,13 +123,22 @@ async function reviewOnly(id, reason) {
 }
 async function uncertain(id) {
   await transaction(async (session) => {
+    // Repeated lookups only renew the deadline. Keep the original alert
+    // and avoid appending the same event to the manual ledger indefinitely.
+    const due = new Date(Date.now() + 300000);
+    const renewed = await Attempt.updateOne(
+      { _id: id, status: "uncertain" },
+      { $set: { due } },
+      { session },
+    );
+    if (renewed.matchedCount) return;
     const changed = await Attempt.updateOne(
-      { _id: id, ...active },
+      { _id: id, status: "submitted" },
       {
         $set: {
           status: "uncertain",
           reason: heldMessage,
-          due: new Date(Date.now() + 300000),
+          due,
         },
         $push: { history: { $each: [audit("uncertain")], $slice: -50 } },
       },
@@ -131,14 +154,21 @@ async function uncertain(id) {
       );
   });
 }
-async function complete(attempt, response) {
+async function complete(attempt, response, adapter) {
   const confirmation = receipt(attempt, response);
   await transaction(async (session) => {
     const purchasedAt = new Date();
     const applied = await Attempt.updateOne(
       { _id: attempt._id, ...active },
       {
-        $set: { ...confirmation, status: "purchased", purchasedAt },
+        $set: {
+          ...confirmation,
+          status: "purchased",
+          purchasedAt,
+          ...(adapter.tracking
+            ? { trackingDue: new Date(+purchasedAt + tracking.interval) }
+            : {}),
+        },
         $unset: { reason: 1, due: 1 },
         $push: { history: audit("purchased") },
       },
@@ -146,13 +176,13 @@ async function complete(attempt, response) {
     );
     if (!applied.modifiedCount) return;
     // Policy overhead is a conservative estimate, never book it as a realized fee.
-    const { paymentStatus, ...tracking } = confirmation;
+    const { paymentStatus, ...details } = confirmation;
     await changeLine(
       attempt.line,
       [locked, reconciling],
       "Purchased",
       {
-        ...tracking,
+        ...details,
         purchasedAt,
         pending: false,
         urgent: false,
@@ -191,6 +221,17 @@ async function evidence(attempt, policy, session = null) {
   check(
     approved,
     "Renew purchasing authorization with an active administrator.",
+  );
+  // The connection's policy write in reserve serializes this check across
+  // replicas. A missing receipt pauses only that connection's spending.
+  const unresolved = await Attempt.exists({
+    connection: attempt.connection,
+    _id: { $ne: attempt._id },
+    ...active,
+  }).session(session);
+  check(
+    !unresolved,
+    "Reconcile the previous supplier order before further automatic spending.",
   );
   const index = attempt.index;
   const listing = await Listing.findById(
@@ -286,6 +327,7 @@ async function purchase(line, connection) {
   const { attempt, policy } = ticket;
   let submitted;
   try {
+    check(vendors.liveEnabled(), "Live purchasing is off. Review manually.");
     const { data, adapter } = await evidence(attempt, policy);
     const payload = {
       reference: attempt.reference,
@@ -318,7 +360,7 @@ async function purchase(line, connection) {
         );
       },
     );
-    await complete(submitted, response);
+    await complete(submitted, response, adapter);
   } catch (e) {
     if (submitted) await uncertain(line._id);
     else
@@ -348,7 +390,7 @@ async function reconcile(attempt) {
       adapter && adapter.key === attempt.adapterKey,
       "Restore supplier account for reconciliation.",
     );
-    await complete(attempt, await adapter.lookup(attempt.reference));
+    await complete(attempt, await adapter.lookup(attempt.reference), adapter);
   } catch {
     await uncertain(attempt._id);
   }
@@ -367,7 +409,10 @@ async function tick() {
     .limit(10)
     .lean();
   for (const a of expired) await reconcile(a);
-  if (vendors.liveEnabled() && !control.paused) {
+  // If the server switch is turned off before a policy is disabled, safely
+  // hand the eligible backlog to manual review. The versioned claim prevents
+  // these lines being silently purchased when the switch is turned back on.
+  if (!control.paused) {
     const policies = await Policy.find({ enabled: true }).lean();
     if (policies.length) {
       const enabled = new Map(policies.map((p) => [String(p._id), p]));
@@ -412,7 +457,20 @@ function start() {
   let announced = false;
   let pending,
     timer,
+    trackingPending,
+    trackingTimer,
     stopped = false;
+  // Slow delivery reads must never stall payment review or reconciliation.
+  async function pollShipments() {
+    trackingPending = tracking.pollTracking().catch(() =>
+      console.warn("Supplier tracking check deferred."),
+    );
+    await trackingPending;
+    if (!stopped) {
+      trackingTimer = setTimeout(pollShipments, 60000);
+      trackingTimer.unref();
+    }
+  }
   async function poll() {
     pending = tick().then(() => {
       if (!announced) console.info("Supplier purchasing check completed", JSON.stringify({ liveEnabled: vendors.liveEnabled() }));
@@ -427,10 +485,12 @@ function start() {
     }
   }
   poll();
+  pollShipments();
   return async () => {
     stopped = true;
     clearTimeout(timer);
-    await pending;
+    clearTimeout(trackingTimer);
+    await Promise.all([pending, trackingPending]);
   };
 }
 module.exports = { start, tick };

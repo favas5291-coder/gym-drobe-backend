@@ -18,6 +18,7 @@ const labels = {
   integrations: "Catalogue connections with errors",
   workers: "Worker checks overdue or failing",
   support: "Open cases requiring review",
+  payments: "Payment checks needing review",
 };
 const hash = (value) => createHash("sha256").update(value).digest("hex");
 const rows = (Model, query, select = "_id") =>
@@ -112,6 +113,7 @@ async function collect(now) {
     uncertain: ids(uncertain),
     integrations: ids(integrations),
     support: ids(support),
+    payments: require("../paymentHealth").activeAlerts(),
     workers: failures(
       {
         inventory,
@@ -200,6 +202,7 @@ async function notify({
           "",
           "Review in the admin dashboard",
           "https://www.gymdrobe.com/admin/operations",
+          ...(groups.payments?.length ? ["https://www.gymdrobe.com/admin#payment-health"] : []),
           "https://www.gymdrobe.com/admin/manual-fulfilment",
         ].join("\n"),
       });

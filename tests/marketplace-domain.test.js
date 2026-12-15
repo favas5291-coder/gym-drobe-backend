@@ -36,3 +36,18 @@ test("legacy item resolutions cannot manufacture supplier ownership or supplier 
  await assert.rejects(new M.Resolution({...row,scope:"supplier"}).validate(),/supplier.*required|entitlement.*required/);
  const fields={...row,supplier:id(),entitlement:id()};delete fields.scope;const old=M.Resolution.hydrate(fields);assert.equal(old.scope,undefined);assert.equal(old.isModified("scope"),false);await old.validate();
 });
+
+test("supplier delivery keeps the six allowed fields, without duplicating the district or locality", () => {
+  const { marketplaceAddress } = require("../utils/supplierAddress");
+  const address = {
+    fullName: "Customer", addressLine: "Flat 5", city: "Town",
+    state: "Example", pincode: "123456", phone: "9000000000",
+  };
+  assert.deepEqual(marketplaceAddress(address), address);
+  assert.deepEqual(marketplaceAddress({
+    ...address, locality: "North", district: "District", email: "private@example.test",
+  }), { ...address, addressLine: "Flat 5, North, District" });
+  assert.deepEqual(marketplaceAddress({
+    ...address, addressLine: "Flat 5, North", locality: "north", district: "Town",
+  }), { ...address, addressLine: "Flat 5, North" });
+});

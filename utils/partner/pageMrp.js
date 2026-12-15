@@ -1,29 +1,33 @@
 "use strict";
 const { createHash } = require("node:crypto");
 const { fetchPage } = require("./crawl");
-const { amount, amounts, label, stats, exempt, shopifyVariantLink } = require("./mrp");
+const { amount, amounts, label, stats, exempt, shopifyId, shopifyVariantLink } = require("./mrp");
 const { hundredths, restrictedPrice } = require("./pricing");
 const day = 86400000;
 
 // Bind evidence to the same public item, variant, SKU, option and selling
-// price across syncs. A stock-only change does not require another download.
-function fingerprint(row) {
+// price across syncs. Supplier stock changes and reordering the same options
+// cannot invalidate exact, unexpired MRP evidence keyed by variant ID.
+function fingerprint(row, inputOrder = false) {
+  const variants = row.variants.map(v => [
+    v.id, v.sku, v.size, v.color, hundredths(v.sourcePrice, "source price", 1e10),
+  ]);
+  if (!inputOrder) variants.sort((a, b) => a[0] - b[0]);
   return createHash("sha256")
     .update(
       JSON.stringify([
         row.id,
         row.url,
         row.currency,
-        row.variants.map((v) => [
-          v.id,
-          v.sku,
-          v.size,
-          v.color,
-          hundredths(v.sourcePrice, "source price", 1e10),
-        ]),
+        variants,
       ]),
     )
     .digest("hex");
+}
+// Before this change the digest used the supplier's input order. Reuse old
+// evidence only if the complete old digest matches, without extending expiry.
+function matchesFingerprint(row, key) {
+  return key === fingerprint(row) || key === fingerprint(row, true);
 }
 function usable(row, source) {
   if (
@@ -64,7 +68,7 @@ function readCache(row, source, now = Date.now()) {
     !(stamp.expires > now) ||
     stamp.expires - stamp.checkedAt > day ||
     !usable(row, source) ||
-    stamp.key !== fingerprint(row)
+    !matchesFingerprint(row, stamp.key)
   )
     return;
   return new Map(stamp.values);
@@ -74,7 +78,7 @@ function corroborated(row, source, now) {
   const stamp = row.pageMrp;
   if (!usable(row,source) || !Number.isFinite(stamp?.checkedAt) ||
       !Number.isFinite(stamp.expires) || stamp.checkedAt > now || stamp.expires <= now ||
-      stamp.expires - stamp.checkedAt > day || stamp.key !== fingerprint(row) ||
+      stamp.expires - stamp.checkedAt > day || !matchesFingerprint(row, stamp.key) ||
       !Array.isArray(stamp.matches) || stamp.conflicts?.length) return false;
   const ids = new Set(stamp.matches);
   return row.variants.every(v=>ids.has(String(v.id)));
@@ -181,18 +185,23 @@ function extract(html, row, now = Date.now()) {
       for (const node of [doc?.["@graph"] || doc].flat()) {
         if (type(node, "ProductGroup")) {
           if (
-            String(node.productGroupID) !== String(row.id) ||
+            (typeof node.productGroupID !== "string" && !Number.isSafeInteger(node.productGroupID)) ||
+            shopifyId(node.productGroupID, "Product", "shopify") !== String(row.id) ||
             !matchesUrl(node.url, row.url) ||
-            !Array.isArray(node.hasVariant)
+            restrictedPrice(node) || !Array.isArray(node.hasVariant)
           )
             continue;
           for (const p of node.hasVariant) inspect(p);
-        } else if (type(node, "Product") && matchesUrl(node.url, row.url) && Array.isArray(node.offers)) {
+        } else if (type(node, "Product") && matchesUrl(node.url, row.url) && node.offers) {
           // A parent SKU, description or MRP may belong to the default option only.
-          // Bind each child offer to its own SKU and exact variant URL.
+          // Both a single Offer and an array are valid JSON-LD. Require the
+          // child's own SKU, variant URL and INR price in either representation.
           if (restrictedPrice(node)) continue;
-          for (const offer of node.offers)
-            inspect({"@type":"Product",sku:offer?.sku,url:offer?.url,offers:offer});
+          for (const offer of [node.offers].flat()) {
+            if (!Array.isArray(node.offers) && node.sku && node.sku !== offer?.sku) continue;
+            inspect({"@type":"Product", sku:offer?.sku, url:offer?.url, offers:offer,
+              color:offer?.color, size:offer?.size});
+          }
         } else inspect(node);
       }
     }
@@ -255,7 +264,7 @@ async function enrichPrices(source, rows, reader, cache) {
       if (row.hydrogen) continue;
       if (row.offerPage && corroborated(row,source,now)) continue;
       const saved = cache.get(String(row.id))?.pageMrp;
-      if (saved && saved.key === fingerprint(row)) {
+      if (saved && matchesFingerprint(row, saved.key)) {
         row.pageMrp = saved;
         if (saved.retryAfter > now) continue;
         const refreshAt = saved.conflicts?.length
@@ -303,4 +312,4 @@ async function enrichPrices(source, rows, reader, cache) {
     }
   }
 }
-module.exports = { fingerprint, usable, corroborated, extract, readCache, verifyLive, enrichPrices };
+module.exports = { fingerprint, matchesFingerprint, usable, corroborated, extract, readCache, verifyLive, enrichPrices };

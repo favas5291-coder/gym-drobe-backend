@@ -1182,9 +1182,7 @@ async function submitCancellationRefund(id) {
       );
     }
 
-    const keyId = String(
-      process.env.RAZORPAY_KEY_ID || "",
-    ).trim();
+    const keyId = require("../../config/razorpay").getRazorpayKeyId();
 
     const secret = String(
       process.env.RAZORPAY_KEY_SECRET || "",

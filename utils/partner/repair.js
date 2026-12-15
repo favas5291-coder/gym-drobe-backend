@@ -19,7 +19,7 @@ function statusOnly(v, c) {
     c.repairEnabled &&
     c.platform === "shopify" &&
     v.stock == null &&
-    typeof v.availability === "boolean" &&
+    (typeof v.availability === "boolean" || v.availability === "out_of_stock") &&
     v.id != null
   );
 }

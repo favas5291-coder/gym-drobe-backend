@@ -111,6 +111,27 @@ test("zero count wins over a positive flag, missing delivery is unknown and chan
   assert.equal(+repeat.restockedAt, 3);
 });
 
+test("zero-only counts do not hide status-only siblings or grant units to sold-out sizes", () => {
+  for (const sold of [
+    { availability: "out_of_stock" }, { stock: 0, availability: true },
+    { stock: "0", availability: false }, { stock: 0, availability: undefined },
+  ]) {
+    const item = { ...raw, variants: [{ ...raw.variants[0], ...sold }, raw.variants[1]] };
+    const result = fields(item);
+    assert.equal(result.stock, 0);
+    assert.deepEqual(result.availabilityOptions.map(v => [v.available, v.remaining]), [[false, 0], [true, 1]]);
+    const blocked = normalized(item, { ...source, statusSales: false }).fields;
+    assert.deepEqual(blocked.availabilityOptions.map(v => v.remaining), [0, 0]);
+    const old = fields(raw);
+    old.availabilityOptions[1].remaining = 0;
+    reconcileStock(result, {}, old, { prior: raw, identities: identities(item), statusSales: true });
+    assert.equal(result.availabilityOptions[1].remaining, 0);
+  }
+  for (const stock of [1, "invalid", -1]) {
+    const item = { ...raw, variants: [{ ...raw.variants[0], stock }, raw.variants[1]] };
+    assert.throws(() => fields(item));
+  }
+});
 test("a confirmed sold-out sibling with no count cannot block a counted available size", () => {
   const item = { ...raw, variants: [
     { ...raw.variants[0], stock: 2 },

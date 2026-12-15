@@ -1,3 +1,4 @@
+const { createHash } = require("node:crypto");
 const Address =
   require("../../models/Address");
 
@@ -8,12 +9,51 @@ const ADDRESS_FIELDS = [
   "phone",
   "addressLine",
   "landmark",
+  "locality",
+  "district",
   "city",
   "state",
   "pincode",
   "label",
 ];
 
+
+// Keep unit numbers, punctuation, contact details and labels distinct. Only
+// normalize formatting differences. Never accept an address key from a client.
+function addressKey(user, address) {
+  const fields = ADDRESS_FIELDS.map((field) => {
+    const value = String(address[field] ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+    return field === "label" && !value ? "home" : value;
+  });
+  return createHash("sha256").update(JSON.stringify([String(user), ...fields])).digest("hex");
+}
+
+async function matchingAddress(user, key, exceptId) {
+  // Older records have no addressKey. Compare only this owner's legacy
+  // candidates in memory without altering or merging their stored data.
+  const candidates = await Address.find({
+    user,
+    ...(exceptId ? { _id: { $ne: exceptId } } : {}),
+    $or: [{ addressKey: key }, { addressKey: { $exists: false } }],
+  }).sort({ isDefault: -1, createdAt: -1 });
+  return candidates.find((value) => addressKey(user, value) === key);
+}
+
+function duplicateEdit(res) {
+  return res.status(409).json({
+    success: false,
+    message: "This address is already saved. Choose it from your saved addresses.",
+  });
+}
+
+async function clearOtherDefaults(user, address) {
+  if (address.isDefault) {
+    await Address.updateMany(
+      { user, _id: { $ne: address._id }, isDefault: true },
+      { $set: { isDefault: false } },
+    );
+  }
+}
 
 // ======================================================
 // CLEAN INPUT
@@ -57,6 +97,11 @@ function cleanAddressInput(
       );
   }
 
+
+  if (result.phone) {
+    result.phone = result.phone.replace(/[\s()+-]/g, "").replace(/^91(?=[6-9]\d{9}$)/, "");
+  }
+  if (result.label === "") result.label = "Home";
 
   return result;
 }
@@ -144,6 +189,16 @@ function validateAddress(
   }
 
 
+  for (const field of ADDRESS_FIELDS) {
+    const maximum = Address.schema.path(field).options.maxlength;
+    if (maximum && text(field).length > maximum) {
+      errors[field] = `Use no more than ${maximum} characters.`;
+    }
+    if (/[\x00-\x1f\x7f]/.test(text(field))) {
+      errors[field] = "Remove unsupported characters.";
+    }
+  }
+
   return errors;
 }
 
@@ -182,6 +237,9 @@ function safeAddress(
 
     landmark:
       value.landmark || "",
+
+    locality: value.locality || "",
+    district: value.district || "",
 
     city:
       value.city,
@@ -246,7 +304,7 @@ const getAddresses =
     } catch (error) {
       console.error(
         "Get addresses error:",
-        error
+        error.name
       );
 
 
@@ -303,77 +361,39 @@ const createAddress =
       }
 
 
-      const existingCount =
-        await Address.countDocuments({
-          user:
-            req.user._id,
-        });
-
-
-      // First address automatically
-      // becomes default.
-
-      payload.isDefault =
-        Boolean(
-          payload.isDefault
-        ) ||
-        existingCount === 0;
-
-
-      const address =
-        await Address.create({
-          user:
-            req.user._id,
-
-          ...payload,
-        });
-
-
-      // Only one default address
-      // per customer.
-
-      if (
-        address.isDefault
-      ) {
-        await Address.updateMany(
-          {
-            user:
-              req.user._id,
-
-            _id: {
-              $ne:
-                address._id,
-            },
-          },
-
-          {
-            $set: {
-              isDefault:
-                false,
-            },
-          }
-        );
+      const user = req.user._id;
+      const key = addressKey(user, payload);
+      let address = await matchingAddress(user, key);
+      let created = false;
+      if (!address) {
+        const isDefault = payload.isDefault || !(await Address.exists({ user }));
+        try {
+          address = await Address.create({ ...payload, user, addressKey: key, isDefault });
+          created = true;
+        } catch (error) {
+          if (error.code !== 11000) throw error;
+          // A parallel checkout may already have saved this same address.
+          address = await Address.findOne({ user, addressKey: key });
+          if (!address) throw error;
+        }
       }
 
+      if (payload.isDefault && !address.isDefault) {
+        address.isDefault = true;
+        await address.save();
+      }
+      if (created || payload.isDefault) await clearOtherDefaults(user, address);
 
-      return res
-        .status(201)
-        .json({
-          success: true,
-
-          message:
-            "Address saved.",
-
-          address:
-            safeAddress(
-              address
-            ),
-        });
+      return res.status(created ? 201 : 200).json({
+        success: true,
+        message: created ? "Address saved." : "Address already saved.",
+        address: safeAddress(address),
+      });
 
     } catch (error) {
       console.error(
         "Create address error:",
-        error
+        error.name
       );
 
 
@@ -484,42 +504,15 @@ const updateAddress =
       }
 
 
-      Object.assign(
-        address,
-        updates
-      );
-
-
-      await address.save();
-
-
-      // If this was selected as
-      // default, unset every other
-      // address.
-
-      if (
-        address.isDefault
-      ) {
-        await Address.updateMany(
-          {
-            user:
-              req.user._id,
-
-            _id: {
-              $ne:
-                address._id,
-            },
-          },
-
-          {
-            $set: {
-              isDefault:
-                false,
-            },
-          }
-        );
+      const user = req.user._id;
+      const key = addressKey(user, candidate);
+      if (key !== addressKey(user, address)) {
+        if (await matchingAddress(user, key, address._id)) return duplicateEdit(res);
+        address.addressKey = key;
       }
-
+      Object.assign(address, updates);
+      await address.save();
+      await clearOtherDefaults(user, address);
 
       // If customer unchecked their
       // current default, make sure
@@ -586,9 +579,17 @@ const updateAddress =
         });
 
     } catch (error) {
+      if (error.code === 11000) return duplicateEdit(res);
+      if (error.name === "VersionError") {
+        return res.status(409).json({
+          success: false,
+          message: "This address changed. Reload your saved addresses and try again.",
+        });
+      }
+
       console.error(
         "Update address error:",
-        error
+        error.name
       );
 
 
@@ -712,7 +713,7 @@ const deleteAddress =
     } catch (error) {
       console.error(
         "Delete address error:",
-        error
+        error.name
       );
 
 

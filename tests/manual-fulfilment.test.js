@@ -207,3 +207,13 @@ test("multi-brand discounts and shipping allocations conserve receipts exactly",
     510001,
   );
 });
+
+test("the full locality and district are retained in the administrator delivery text", () => {
+  const destination = {
+    ...order,
+    shippingAddress: { ...order.shippingAddress, locality: "West Gate", district: "Sample District" },
+  };
+  const view = serialize(destination, line, review(destination, line, listing, connection));
+  assert.equal(view.deliveryText, "Staff fixture\nStreet\nWest Gate\nSample District\n500");
+  assert.ok(!view.sourceUrl.includes("West"));
+});

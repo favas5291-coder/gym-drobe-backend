@@ -49,15 +49,24 @@ function verifiedOptions(fields, source, raw, prior) {
     price: Math.min(...prices.map(v => v.customerUnitAmount)) / 100 };
 }
 
-// Live evidence must cover every published option. A request for a hidden
-// sibling must fail even if its price and current stock match an active size.
-function coversPublished(product, live, source) {
+// A supplier can withdraw a sibling's MRP between publication and checkout.
+// Apply the same strict rules as the split publisher to every *ordered*
+// option. Never include a variant which was not itself approved and published.
+function coversSelection(product, live, source, items) {
   if (!canSplit(source) || product.marketplaceAccount || !product.variantPrices?.length ||
+      !items?.length || product.stock !== 0 || live.stock !== 0 ||
       product.variantPrices.length !== product.availabilityOptions?.length ||
-      product.variantPrices.length >= live.variantPrices.length ||
+      product.variantPrices.length > live.variantPrices.length ||
       live.availabilityOptions?.length !== live.variantPrices.length) return false;
+  const published = new Map(product.variantPrices.map(v => [key(v), v]));
   const now = new Map(live.variantPrices.map(v => [key(v), v]));
-  return product.variantPrices.every(v => verified(v) && verified(now.get(key(v))));
+  if (published.size !== product.variantPrices.length || now.size !== live.variantPrices.length ||
+      !product.variantPrices.every(v => verified(v) && now.has(key(v)))) return false;
+  return items.every(item => {
+    const tuple = key({ size: item.selectedSize, color: item.selectedColor });
+    const before = published.get(tuple), current = now.get(tuple);
+    return before && verified(current) && before.customerUnitAmount === current.customerUnitAmount;
+  });
 }
 
-module.exports = { verifiedOptions, coversPublished };
+module.exports = { verifiedOptions, coversSelection };

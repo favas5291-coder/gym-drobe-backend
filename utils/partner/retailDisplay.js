@@ -23,13 +23,13 @@ function commitment({source, row, raw, prices, pricingDetails, mrpVerified, reas
     if (!authorized(source) || !source.autoPublish || !source.releaseWhenReady ||
         source.platform !== "shopify" || source.priceMode !== "smart99" ||
         source.pricingBasis === "supplierCost" || row.overrides?.price != null) return;
-    const {usable,fingerprint,corroborated}=require("./pageMrp");
+    const {usable,matchesFingerprint,corroborated}=require("./pageMrp");
     const proof=raw.offerProof;
     if (raw.pageMrp?.version === 2 && corroborated(raw,source,now))
       until = Math.min(until,raw.pageMrp.expires);
     else if (raw.sitemapProduct && Number.isSafeInteger(proof?.checkedAt) &&
       proof.checkedAt<=now && now-proof.checkedAt<900000 && usable(raw,source) &&
-      proof.key === fingerprint(raw))
+      matchesFingerprint(raw, proof.key))
       until = Math.min(until,proof.checkedAt+900000);
     else return;
     for (const [i,v] of raw.variants.entries()) {

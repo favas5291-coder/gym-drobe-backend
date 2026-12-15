@@ -92,6 +92,10 @@ const addressSchema =
         maxlength: 150,
       },
 
+      locality: { type: String, trim: true, maxlength: 100, default: "" },
+      district: { type: String, trim: true, maxlength: 100, default: "" },
+      addressKey: { type: String, select: false },
+
 
       city: {
         type: String,
@@ -159,6 +163,7 @@ const addressSchema =
 
     {
       timestamps: true,
+      optimisticConcurrency: true,
     }
   );
 
@@ -169,6 +174,12 @@ addressSchema.index({
   createdAt: -1,
 });
 
+// Preserve all historical records, including pre-existing duplicates.
+// Concurrent saves for a single customer share one canonical address.
+addressSchema.index(
+  { user: 1, addressKey: 1 },
+  { unique: true, partialFilterExpression: { addressKey: { $type: "string" } } },
+);
 
 const Address =
   mongoose.model(

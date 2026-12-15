@@ -6,6 +6,9 @@ const mongoose = require("mongoose");
 const { Audit, Job, Connection, Listing } = require("../../models/PartnerImport");
 const { Lease, Observation, Recovery } = require("../../models/Operations");
 const recovery = require("./recovery");
+const quality = require("./quality");
+const access = require("./access");
+const { accessConcern } = require("./health");
 const { collect } = require("./alerts");
 const traffic = require("./traffic");
 const { settings, Snapshot } = require("../reviewImports");
@@ -19,6 +22,9 @@ const timeout = 4000;
 // over a stalled import. Persist only counts and stable categories.
 const responsibilities = {
   uncertain: ["Purchasing", "Unconfirmed purchases. Check supplier records before reordering.", "purchasing"],
+  payments: ["Payments", "Check payment authentication, capture and webhook health.", "health"],
+  security: ["Access monitoring", "Review the access monitor for elevated denials or rate limiting.", "health"],
+  quality: ["Checkout quality", "Check product selection, checkout amounts and the last inspection time.", "health"],
   urgent: ["Fulfilment", "Urgent order lines. Review stock, cost and delivery changes.", "purchasing"],
   support: ["Customer support", "Escalated tickets awaiting a response.", "support"],
   review: ["Purchasing", "Purchases awaiting a decision.", "purchasing"],
@@ -52,7 +58,7 @@ function last15(now) {
 async function inspect(now) {
   const old = new Date(+now - 5 * minute);
   const keys = settings().filter((rule) => rule.rights !== "link").map((rule) => rule.key);
-  const [groups, stalled, blocked, recent, reviews] = await Promise.all([
+  const [groups, stalled, blocked, recent, reviews, security] = await Promise.all([
     collect(now),
     Job.find({
       active: true,
@@ -71,7 +77,9 @@ async function inspect(now) {
     traffic.summary(last15(now)),
     keys.length ? Snapshot.find({ _id: { $in: keys }, lastFailure: { $type: "date" } })
       .select("_id").limit(101).maxTimeMS(timeout).lean() : [],
+    access.summary(last15(now)),
   ]);
+  if (accessConcern(security)) groups.security = { length: security.denied + security.limited };
   return { ...groups, stalled, blocked, reviews, api: traffic.degradation(recent) ? [true] : [] };
 }
 
@@ -138,13 +146,16 @@ async function tick(now = new Date()) {
     throw err;
   }
   try {
-    const [groups, previous, snapshot] = await Promise.all([
+    const [groups, previous, snapshot, inspection] = await Promise.all([
       inspect(now),
       Observation.findOne().sort({ checkedAt: -1 }).maxTimeMS(timeout).lean(),
       recovery.scan(now).catch(() => null),
+      quality.sample(now).catch(() => null),
     ]);
     // A failed read never clears the previous data or claims zero issues.
     if (!snapshot) groups.recovery = [true];
+    if (!inspection || inspection.result.defects)
+      groups.quality = { length: inspection?.result.defects || 1 };
     await mongoose.connection.transaction(async (session) => {
       const requeued = groups.stalled.length && process.env.GYMDROBE_SUPERVISOR_REPAIR !== "false"
         ? await restoreSchedules(now, session) : 0;
@@ -165,6 +176,7 @@ async function tick(now = new Date()) {
           brands: snapshot.brands.slice(0, 100), brandCount: snapshot.brands.length,
         } }, { upsert: true, session, maxTimeMS: timeout });
       }
+      if (inspection?.save) await inspection.save(session);
       await Observation.create([observation], { session });
     }, { maxCommitTimeMS: timeout });
     return true;
@@ -213,15 +225,17 @@ async function restrictions(now) {
 }
 
 async function history(now, limit) {
-  const [rows, responses, state] = await Promise.all([
+  const [rows, responses, state, check] = await Promise.all([
     Observation.find().sort({ checkedAt: -1 }).limit(limit).maxTimeMS(timeout).lean(),
     traffic.summary(last15(now)),
     Lease.findById(id).select("errorAt").maxTimeMS(timeout).lean(),
+    quality.latest().catch(() => null),
   ]);
   const latest = rows[0];
   const failed = state?.errorAt && (!latest || state.errorAt > latest.checkedAt);
   return {
     responses,
+    quality: check,
     stale: !latest || now - latest.checkedAt > 2 * interval,
     errorAt: failed ? state.errorAt : null,
     recent: rows.map(({ checkedAt, elapsedMs, issues, cleared, requeued }) => ({

@@ -2,6 +2,7 @@
 const { isDeepStrictEqual: same } = require("node:util");
 const crypto = require("node:crypto");
 const { revenue, review, manualItem } = require("../partner/manualLine");
+const { deliveryLine } = require("../supplierAddress");
 const keys = [
   "perOrderPaise",
   "dailyPaise",
@@ -109,6 +110,14 @@ function destination(order) {
         order.shippingSnapshot.destinationPincode === pincode),
     "Check delivery details.",
   );
+  const { locality = "", district = "" } = order.shippingAddress;
+  check(
+    [locality, district].every(value =>
+      typeof value === "string" && value.length <= 100 && !/[\x00-\x1f\x7f]/.test(value)),
+    "Check delivery details.",
+  );
+  const street = deliveryLine(order.shippingAddress);
+  check(street.length <= 500, "Check delivery details.");
   // The ordering contract only supports standard delivery. Never silently
   // downgrade an express order or change the purchased payment terms.
   check(
@@ -121,7 +130,7 @@ function destination(order) {
   return {
     fullName,
     phone,
-    addressLine,
+    addressLine: street,
     landmark,
     city,
     state,
@@ -149,6 +158,11 @@ function prepare(order, line, source, listing, now = Date.now()) {
       !listing.source?.publicationRestricted,
     "Review unusual quantity, product or variant.",
   );
+  const verifiedAt = new Date(listing.lastVerified).getTime();
+  check(
+    Number.isFinite(verifiedAt) && verifiedAt <= now && now - verifiedAt <= 900000,
+    "Verify the time of the last supplier check.",
+  );
   const state = review(
     order,
     { ...line, status: "Awaiting purchase" },
@@ -163,11 +177,14 @@ function prepare(order, line, source, listing, now = Date.now()) {
       state.currentPrice > 0,
     "Verify stock, supplier price and variant match.",
   );
-  const variant = (listing.source?.variants || [listing.source]).find(
-    (v) => String(v.id) === row.sourcing.variantId,
+  // Even a matching colour and size are ambiguous if the identifier was
+  // accidentally reused for another option by the catalogue feed.
+  const matches = (listing.source?.variants || [listing.source]).filter(
+    (v) => v?.id != null && String(v.id) === row.sourcing.variantId,
   );
+  const [variant] = matches;
   check(
-    variant &&
+    matches.length === 1 &&
       listing.externalId &&
       (!row.sku ||
         !variant.sku ||
@@ -210,6 +227,7 @@ function validateQuote(input, policy, q, now = Date.now()) {
       q.pincode === address.pincode &&
       q.deliveryMethod === "standard" &&
       q.payment === "business-prepaid" &&
+      (q.collectOnDelivery === undefined || q.collectOnDelivery === false) &&
       q.subscription === false &&
       q.extras === false &&
       Number.isSafeInteger(q.expiresAt) &&
@@ -249,6 +267,14 @@ function receipt(attempt, r) {
       r.paymentStatus === "paid" &&
       r.currency === "INR" &&
       r.totalPaise === attempt.totalPaise &&
+      (r.payment === undefined || r.payment === "business-prepaid") &&
+      (r.deliveryMethod === undefined || r.deliveryMethod === "standard") &&
+      (r.collectOnDelivery === undefined || r.collectOnDelivery === false) &&
+      (r.duePaise === undefined || r.duePaise === 0) &&
+      (r.subscription === undefined || r.subscription === false) &&
+      (r.extras === undefined || r.extras === false) &&
+      (r.purchasePaise === undefined || r.purchasePaise === attempt.purchasePaise) &&
+      (r.shippingPaise === undefined || r.shippingPaise === attempt.shippingPaise) &&
       same(r.items, [attempt.item]) &&
       typeof r.supplierOrderNumber === "string" &&
       /^[A-Za-z0-9_-]{1,120}$/.test(r.supplierOrderNumber),

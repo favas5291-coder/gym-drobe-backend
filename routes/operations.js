@@ -1,11 +1,12 @@
 "use strict";
 const express = require("express");
 const { protect, adminOnly } = require("../middleware/authMiddleware");
-const { report, ledger, confirm } = require("../utils/operations");
-const { startOf } = require("../utils/operations/ledger");
+const { periodReport, ledger, confirm } = require("../utils/operations");
+const download = require("../utils/operations/export");
+const { startOf, dateKey } = require("../utils/operations/ledger");
 const { health } = require("../utils/operations/health");
 const supervisor = require("../utils/operations/supervisor");
-const { Daily, Revision } = require("../models/Operations");
+const { Daily, Briefing, Revision } = require("../models/Operations");
 
 const router = express.Router();
 router.use(
@@ -17,10 +18,11 @@ router.use(
   adminOnly,
 );
 
+const periods = ["today", "week", "month", "year"];
 const read = (fn) => async (req, res) => {
   const { period = "today", limit = "25" } = req.query;
   if (
-    !["today", "week", "month"].includes(period) ||
+    !periods.includes(period) ||
     typeof limit !== "string" ||
     !/^([1-9]|[1-9][0-9]|100)$/.test(limit)
   )
@@ -50,12 +52,12 @@ const read = (fn) => async (req, res) => {
 
 router.get(
   "/",
-  read(async ({ asOf, since }) => {
-    const [ops, money] = await Promise.all([health(asOf), report(since, asOf)]);
+  read(async ({ asOf, period }) => {
+    const [ops, money] = await Promise.all([health(asOf), periodReport(period, asOf)]);
     return {
+      ...money,
       roles: ops.roles,
       counts: { ...ops.counts, ...money.counts },
-      finance: money.finance,
     };
   }),
 );
@@ -85,14 +87,49 @@ router.get(
     };
   }),
 );
+async function latestBriefing() {
+  const row = await Briefing.findOne().sort({ _id: -1 }).lean();
+  if (!row) return null;
+  const { _id, ...values } = row;
+  return { day: _id, ...values };
+}
+
 router.get(
   "/daily",
   read(async ({ limit }) => ({
+    latestBriefing: await latestBriefing(),
     reports: (await Daily.find().sort({ _id: -1 }).limit(limit).lean()).map(
       ({ _id, ...row }) => ({ day: _id, ...row }),
     ),
   })),
 );
+router.get("/export", async (req, res) => {
+  const { period = "today", format } = req.query;
+  if (![...periods, "briefing"].includes(period) || !["pdf", "xlsx"].includes(format))
+    return res.status(400).json({ success: false, message: "Choose a valid period and format." });
+
+  try {
+    let data;
+    if (period === "briefing") {
+      const briefing = await latestBriefing();
+      if (!briefing)
+        return res.status(404).json({ success: false, message: "No evening report is available yet." });
+      data = { ...briefing, since: startOf("today", briefing.until) };
+    } else {
+      const until = new Date();
+      const result = await periodReport(period, until);
+      data = { ...result, since: startOf(period, until), until, recordedAt: new Date() };
+    }
+    const body = download[format](data);
+    res.attachment("GymDrobe-" + period + "-" + dateKey(data.until) + "." + format)
+      .type(format === "pdf" ? "application/pdf" :
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+      .send(body);
+  } catch {
+    res.status(503).json({ success: false, message: "Could not generate this report. Try again later." });
+  }
+});
+
 router.post("/ledger/:order/expenses", async (req, res) => {
   try {
     await confirm(req.params.order, req.user._id, req.body);

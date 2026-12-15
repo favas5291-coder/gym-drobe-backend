@@ -21,6 +21,13 @@ const daily = new Schema(
   {
     _id: String,
     recordedAt: Date,
+    until: Date,
+    topBrand: Schema.Types.Mixed,
+    topProduct: Schema.Types.Mixed,
+    lossBrand: Schema.Types.Mixed,
+    lossSupplier: Schema.Types.Mixed,
+    lossProduct: Schema.Types.Mixed,
+    priorities: { type: [String], default: undefined },
     counts: Schema.Types.Mixed,
     finance: Schema.Types.Mixed,
   },
@@ -136,5 +143,7 @@ module.exports = {
   Receipt: mongoose.model("OperationsReceipt", receipt),
   Revision: mongoose.model("OperationsRevision", revision),
   Daily: mongoose.model("OperationsDaily", daily),
+  // A 21:00 briefing must never overwrite a final midnight statement.
+  Briefing: mongoose.model("OperationsBriefing", daily.clone()),
   Lease: mongoose.model("OperationsLease", lease),
 };

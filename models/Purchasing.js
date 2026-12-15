@@ -69,6 +69,9 @@ const attempt = new Schema(
     },
     reason: String,
     due: Date,
+    trackingDue: Date,
+    trackingCheckedAt: Date,
+    trackingFailures: Number,
     item: {
       productId: String,
       variantId: String,
@@ -92,6 +95,8 @@ const attempt = new Schema(
 );
 attempt.index({ order: 1, index: 1 }, { unique: true });
 attempt.index({ status: 1, due: 1 });
+attempt.index({ connection: 1, status: 1 });
+attempt.index({ trackingDue: 1 }, { sparse: true });
 attempt.index(
   { connection: 1, supplierOrderNumber: 1 },
   {

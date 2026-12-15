@@ -125,6 +125,18 @@ app.get("/api/health", (req, res) => {
   });
 });
 
+const accessMetrics = process.env.PARTNER_IMPORT_ENABLED === "true"
+  ? require("./utils/operations/access").meter()
+  : null;
+if (accessMetrics) {
+  app.use([
+    "/api/auth", "/api/admin", "/api/payments", "/api/billing",
+    "/api/brands/admin", "/api/cart-addons/admin", "/api/kits/admin",
+    "/api/marketing/admin", "/api/marketplace/admin", "/api/orders/admin",
+    "/api/products/admin", "/api/reminders/admin", "/api/supplier-portal/admin",
+    "/api/support/admin",
+  ], accessMetrics.observe);
+}
 app.use("/api/reminders",reminders.router);
 const shopMetrics = process.env.PARTNER_IMPORT_ENABLED === "true"
   ? require("./utils/operations/traffic").meter()
@@ -214,7 +226,7 @@ let startup = null;
 let stopping = null;
 let shuttingDown = false;
 let marketingRetry = null;
-let stopReminderWorker;
+let stopReminderWorker, stopPaymentHealth;
 let stopPartnerWorker, stopPurchasing, stopOperations, stopReviews;
 
 async function initializeMarketing(attempt = 1) {
@@ -339,6 +351,7 @@ async function boot() {
   }
 
   await initializeIndexes([
+    require("./models/Address"),
     ...Object.values(require("./models/ShoppingReminder")),
     Brand,
     ...(process.env.PARTNER_IMPORT_ENABLED === "true" ? [...Object.values(require("./models/PartnerImport")), ...Object.values(require("./models/ManualFulfilment")),
@@ -416,6 +429,7 @@ async function boot() {
   // Serve shopping first.
   // Start marketing after its indexes are ready.
   void initializeMarketing();
+  stopPaymentHealth = require("./utils/paymentHealth").start();
   if (process.env.PARTNER_IMPORT_ENABLED === "true" && process.env.PARTNER_IMPORT_EMBEDDED === "true") {
     stopPurchasing = require("./utils/purchasing").start();
     stopOperations = require("./utils/operations").start();
@@ -463,7 +477,7 @@ function shutdown() {
     marketingRetry = null;
   }
 
-  const workersStopped = Promise.all([shopMetrics?.stop(), stopReminderWorker?.(), stopPartnerWorker?.(), stopPurchasing?.(), stopOperations?.(), stopReviews?.()]);
+  const workersStopped = Promise.all([stopPaymentHealth?.(), shopMetrics?.stop(), accessMetrics?.stop(), stopReminderWorker?.(), stopPartnerWorker?.(), stopPurchasing?.(), stopOperations?.(), stopReviews?.()]);
   stopMarketingWorker();
 
   stopping = (async () => {

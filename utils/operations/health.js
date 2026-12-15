@@ -1,12 +1,35 @@
 "use strict";
 
 const { Connection, Job } = require("../../models/PartnerImport");
-const { Lease } = require("../../models/Operations");
+const { Lease, Briefing } = require("../../models/Operations");
+const { Config, Preference } = require("../../models/ShoppingReminder");
+const traffic = require("./traffic");
+const access = require("./access");
 const { Control, Policy, Attempt } = require("../../models/Purchasing");
 const DeliveryEvent = require("../../models/DeliveryEvent");
 const Ticket = require("../../models/SupportTicket");
 const { overview } = require("../partner/operators");
 const { liveEnabled } = require("../purchasing/adapter");
+const quality = require("./quality");
+const { lastObservation } = require("../paymentHealth");
+
+const duties = {
+  research: ["Catalogue", "On import and discovery", "Check catalogue sources"],
+  listing: ["Merchandising", "After each import", "Review listing restrictions"],
+  pricing: ["Merchandising", "Per brand schedule", "Check variant prices and MRP"],
+  inventory: ["Stock", "Per brand schedule", "Check overdue sources"],
+  purchasing: ["Fulfilment", "On order and reconciliation", "Review unconfirmed purchases"],
+  delivery: ["Logistics", "On shipment updates", "Check tracking exceptions"],
+  support: ["Customer care", "On request", "Answer escalated cases"],
+  finance: ["Finance", "Daily close and revisions", "Review costs and receipts"],
+  supervision: ["Operations", "Every 3 minutes", "Review incidents and recovery"],
+  quality: ["Quality assurance", "Every 30 minutes", "Inspect checkout samples"],
+  payments: ["Payments", "Every 5 minutes", "Check Razorpay health"],
+  performance: ["Technology", "Per minute during traffic", "Review response times and errors"],
+  security: ["Security", "Per minute during traffic", "Review denied or rate-limited requests"],
+  reminders: ["Customer retention", "Scheduled by customer preference", "Review reminder delivery settings"],
+  reporting: ["Business intelligence", "9 PM IST", "Review sales, losses and priorities"],
+};
 
 const deliveryConfigured = () => {
   try {
@@ -40,6 +63,13 @@ function roles(data, now) {
     ticket,
     cases,
     finance,
+    supervision,
+    check,
+    payment,
+    activity,
+    security,
+    briefing,
+    reminders,
     deliveryEnabled,
     purchasingEnabled,
   } = data;
@@ -50,6 +80,9 @@ function roles(data, now) {
     name,
     status,
     detail,
+    department: duties[id][0],
+    cadence: duties[id][1],
+    action: duties[id][2],
     heartbeat: heartbeat || null,
     lastWork: lastWork || null,
   });
@@ -153,10 +186,61 @@ function roles(data, now) {
       finance?.heartbeat,
       finance?.lastWork,
     ),
+    role("supervision", "Operations supervisor",
+      !recent(supervision?.heartbeat, now, 420000) ? "No recent signal" :
+        supervision.errorAt && (!supervision.lastWork || supervision.errorAt > supervision.lastWork)
+          ? "Retrying" : recent(supervision.lastWork, now, 420000) ? "Active" : "Checking",
+      "Reviews automation signals and restores eligible interrupted schedules.",
+      supervision?.heartbeat, supervision?.lastWork),
+    role("quality", "Checkout quality",
+      !recent(check?.checkedAt, now, quality.interval + 420000) ? "No recent signal" :
+        check.defects ? "Needs review" : check.checked ? "Active" : "Waiting",
+      check ? check.checked + " sampled · " + check.defects + " defects" : "Awaiting the first sample.",
+      check?.checkedAt, check?.checkedAt),
+    role("payments", "Payment monitoring",
+      !recent(payment?.checkedAt, now, 660000) ? "No recent signal" :
+        payment.alerts || !payment.checkoutEnabled ? "Needs review" : "Active",
+      payment ? payment.mode + " · " + payment.alerts + " alerts" : "Awaiting payment checks.",
+      payment?.checkedAt, payment?.checkedAt),
+    role("performance", "Store performance",
+      !activity ? "Waiting" : traffic.degradation(activity) ? "Needs review" : "Monitoring",
+      activity ? activity.requests + " requests · " + activity.meanResponseMs + " ms mean over 15 min"
+        : "No completed catalogue requests recorded in the last 15 min."),
+    role("security", "Access monitoring",
+      !security ? "Waiting" : accessConcern(security) ? "Needs review" : "Monitoring",
+      security ? security.denied + " denied · " + security.limited + " rate limited over 15 min"
+        : "No recent access sample. Only anonymous counts are collected."),
+    role("reminders", "Shopping reminders",
+      !reminders ? "Not configured" : reminders.paused ? "Paused" :
+        !reminders.live ? "Test mode" : reminders.overdue ? "Needs review" : "Waiting",
+      reminders ? reminders.overdue + " overdue opted-in reminders. No campaigns started from this panel."
+        : "No reminder settings recorded."),
+    role("reporting", "Daily business analysis",
+      !briefing ? "Waiting" : recent(briefing.until, now, 25 * 3600000) ? "Up to date" : "Delayed",
+      "Ranks confirmed sales and identifies losses where costs are known.",
+      null, briefing?.recordedAt),
   ];
 }
 
+// Interpret a spike only as a signal for review. It never changes user access.
+function accessConcern(row) {
+  return !!row && (row.limited >= 10 ||
+    (row.denied >= 20 && row.denied >= row.requests * 0.20));
+}
+
+async function reminderHealth(now) {
+  const cfg = await Config.findById("store").select("paused dryRun").maxTimeMS(2500).lean();
+  if (!cfg) return null;
+  const overdue = await Preference.countDocuments({
+    enabled: true, status: "scheduled", due: { $lt: new Date(+now - 15 * 60000) },
+    expires: { $gt: now },
+  }).maxTimeMS(2500);
+  return { paused: cfg.paused, overdue, live: cfg.dryRun === false && process.env.REMINDER_LIVE_ALLOWED === "true" };
+}
+
 async function health(now = Date.now()) {
+  const end = Math.floor(+now / 60000) * 60000;
+  const range = { $gte: new Date(end - 15 * 60000), $lt: new Date(end) };
   const [
     catalogue,
     brands,
@@ -170,6 +254,12 @@ async function health(now = Date.now()) {
     ticket,
     cases,
     finance,
+    supervision,
+    check,
+    activity,
+    security,
+    briefing,
+    reminders,
   ] = await Promise.all([
     overview(+now),
     Connection.countDocuments(),
@@ -189,6 +279,12 @@ async function health(now = Date.now()) {
     Ticket.findOne().sort({ updatedAt: -1 }).select("updatedAt").lean(),
     Ticket.countDocuments({ status: "open", priority: "review" }),
     Lease.findById("finance").lean(),
+    Lease.findById("supervisor").lean(),
+    quality.latest().catch(() => null),
+    traffic.summary(range).catch(() => null),
+    access.summary(range).catch(() => null),
+    Briefing.findOne().sort({ _id: -1 }).select("recordedAt until").maxTimeMS(2500).lean(),
+    reminderHealth(now),
   ]);
   return {
     roles: roles(
@@ -205,6 +301,13 @@ async function health(now = Date.now()) {
         ticket,
         cases,
         finance,
+        supervision,
+        check,
+        payment: lastObservation(),
+        activity,
+        security,
+        briefing,
+        reminders,
         deliveryEnabled: deliveryConfigured(),
         purchasingEnabled: liveEnabled(),
       },
@@ -223,4 +326,4 @@ async function health(now = Date.now()) {
   };
 }
 
-module.exports = { health, roles };
+module.exports = { health, roles, accessConcern };

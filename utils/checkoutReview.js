@@ -514,7 +514,10 @@ async function loadCheckoutReview(body) {
         products,
         quote.items,
         body.pincode,
+        deliveryMethod,
+        method,
       );
+    if (quote.deliveryReview.codAvailable === false) quote.prepaidOnly = true;
 
     if (
       !quote.deliveryReview.available

@@ -5,6 +5,7 @@ const {
 } = require("../../utils/checkoutReview");
 
 const razorpay = require("./razorpayController");
+const { checkoutPaymentAvailable } = require("../../config/razorpay");
 
 function errorResponse(res, status, code, message) {
   return res.status(status).json({
@@ -75,7 +76,7 @@ async function getCheckoutQuote(req, res) {
 
     return res.json({
       success: true,
-      quote,
+      quote: { ...quote, checkoutPaymentAvailable: checkoutPaymentAvailable() },
     });
   } catch (error) {
     if (error?.gymdrobe === true) {

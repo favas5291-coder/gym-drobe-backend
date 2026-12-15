@@ -15,7 +15,8 @@ Only an operator with backend secrets access can set `GYMDROBE_PURCHASE_ADAPTERS
     "origin": "https://catalogue.example",
     "endpoint": "https://orders.example/business/v1",
     "account": "BUSINESS_ACCOUNT_ID",
-    "token": "<supplier-issued restricted bearer token>"
+    "token": "<supplier-issued restricted bearer token>",
+    "pollTracking": false
   }
 }
 ```
@@ -30,6 +31,7 @@ Every request uses TLS, a bearer token, `X-Partner-Account`, and the `GymDrobePu
 2. **POST /quotes** verifies the exact variant, stock, postcode, and total cost. A quote has no purchasing or payment side effects. Its opaque signed quote ID must bind the exact offer, approved account, delivery terms, currency, total cost, and expiry. The supplier must verify this binding and recheck stock atomically at order submission.
 3. **POST /orders** submits the approved payload once. Its reference is repeated in the `Idempotency-Key` header. The supplier must enforce uniqueness per account, refuse conflicting requests, refuse extra charges or substitutions, and never collect payment from the recipient.
 4. **GET /orders/{reference}** retrieves the account's original receipt without creating or modifying a purchase. An ambiguous response, timeout or missing lookup must keep the transaction under reconciliation. Never resubmit an uncertain purchase based on a single missing response.
+5. **GET /orders/{reference}/tracking** is an optional read-only lookup for suppliers that support the signed shipment protocol below. It receives only the opaque purchase reference and the standard authentication headers.
 
 Example capability response, with the nonce supplied by GymDrobe for this request.
 
@@ -80,14 +82,28 @@ Only the final submission adds the quote's `quoteId`, `totalPaise` and `address`
 
 Order acceptance and lookup must echo `reference`, `items`, `currency` and `totalPaise` exactly, with `status: "accepted"`, `paymentStatus: "paid"`, a unique `supplierOrderNumber` of 1–120 letters, digits, underscores or hyphens, and optional `expectedDeliveryDate` as YYYY-MM-DD. A lookup must return the original acceptance record even after dispatch. Send tracking changes separately as described in [delivery events](delivery-events.md).
 
+If a receipt includes a cost breakdown, it must agree with the reservation. Optional payment, delivery and add-on fields must agree with standard prepaid shipping, no extra items or subscriptions, no collection at delivery and zero balance due. An inconsistent receipt stays in reconciliation.
+
+## Optional tracking checks
+
+Keep webhooks configured for timely delivery and return updates. To supplement them, configure the [connection-specific delivery key](delivery-events.md), test the supplier's tracking endpoint and set `pollTracking` to the JSON boolean `true` for that adapter. The setting affects new supplier receipts. It leaves the purchasing authorization and account identity unchanged. Webhook-only connections and existing receipts require no migration.
+
+The endpoint returns `{"status":"pending"}` when there is no shipment yet. This acknowledgement changes no shipment facts. Otherwise return the same signed envelope as a delivery webhook, including the exact purchase `reference` and `supplierOrderNumber` inside the payload. Replays must preserve the payload bytes and use a fresh timestamp and signature. A signature for a different receipt cannot update the requested shipment.
+
+The service checks up to ten due receipts per batch, starting a new batch one minute after the last completes. The first lookup is due 15 minutes after purchase. Each claim advances the deadline by 15 minutes so a second replica or a restart cannot immediately issue the same check. Network errors, malformed events and an unverified account or key cause backoff up to four hours. A delivered or returned-to-origin event ends forward polling for that line. Approved customer returns continue through signed webhooks. A global spending pause leaves these read-only checks running.
+
+The admin purchasing endpoint reports the number of receipts under active monitoring, the latest successful check among those receipts, and the number with at least three consecutive failures. For a failed check, verify that the original account, tracking endpoint and signing key are still configured. Confirm the shipment with the supplier before recording a manual update. Never place a replacement order in response to a failed tracking check.
+
 ## Operating controls
 
 - Use a MongoDB replica set with transactions. Live ordering starts disabled. A capability test can run with live mode off. Once the operator has approved production mode, the same administrator must test and explicitly authorize each eligible connection within 15 minutes. Test results are consumed on activation. Disable before changing limits or accounts.
 - Automatic purchases apply only to new, unmodified, paid manual-retail lines after activation and after the most recent global resume. Verified Razorpay live receipts must be under 24 hours old. COD, partial payments, test receipts, kits, quantities over five, cancellations, returns, refunds and unresolved checks are excluded. Product and inventory checks must be fresh within 15 minutes. A signed, current quote and the supplier's atomic stock check are both mandatory.
 - Set the expense allowance conservatively per line for gateway charges, taxes outside the quoted price, packaging and other costs. The minimum contribution must be positive after this allowance and shipping. Confirm actual expenses in manual fulfilment before booking contribution. The spending limits are per connection, cumulative per customer order and per IST calendar day. A reservation counts against both limits even when acceptance remains uncertain.
 - To stop new purchases immediately, pause through the dashboard. Keep the service and lookup credentials online for reconciliation. Pausing cannot recall an already transmitted order. To retire the integration, disable each brand after resolving outstanding orders, then remove server configuration.
+- While a worker checks or submits one purchase, other lines on the same connection wait in the queue. The admin flag `awaitingReceipt` covers submitted and uncertain orders. If a receipt becomes uncertain, further automatic spending on that connection is suspended. New lines routed to review remain manual once the original receipt is recovered. Other brands can continue. Repeated unresolved checks renew the lookup time without appending the same ledger alert.
+- If the server switch is off while a brand policy remains enabled, the worker moves otherwise assigned lines to manual review. Re-enabling the server cannot automatically spend on these reviewed lines.
 - Checks that fail before spend reservation go to manual review. From reservation onwards, any interruption or ambiguous receipt locks the line for read-only lookup. A restarted worker retries lookup without resubmission. Contact the supplier if lookup cannot resolve the reference. Never manually reorder a locked line. The worker polls after each batch at 10-second intervals in live mode, or 60 seconds otherwise. Paid line registration has its own roughly one-minute cadence. Network and queue delays can extend both.
-- Run `node tests/purchasing.test.js` and `node scripts/qa/purchasing.cjs` in addition to the adapter tests. The latter uses a disposable database on the local QA replica set and simulated ordering responses.
+- Run `node --test tests/purchasing*.test.js tests/delivery-support.test.js`. Run `node scripts/qa/purchasing.cjs` and `node scripts/qa/delivery-support.cjs` on a local QA replica set. The scripts use disposable databases and simulated supplier responses.
 
 ## Transaction review
 

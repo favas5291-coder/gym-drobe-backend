@@ -5,6 +5,8 @@ const Order = require("../../models/Order");
 
 const {
   getRazorpayClient,
+  getRazorpayKeyId,
+  hasRazorpayWebhookSecret,
 } = require("../../config/razorpay");
 
 const {
@@ -113,6 +115,8 @@ function checkPayment(order, payment) {
 
   if (
     !saved ||
+    order.metadata?.demo !== getRazorpayKeyId().startsWith("rzp_test_") ||
+    (payment?.status === "captured" && payment.captured === false) ||
     !["razorpay", "cod-partial"].includes(method) ||
     (
       order.paymentMethod &&
@@ -781,7 +785,7 @@ async function razorpayWebhook(req, res) {
     process.env.RAZORPAY_WEBHOOK_SECRET || "",
   ).trim();
 
-  if (!secret) {
+  if (!hasRazorpayWebhookSecret()) {
     return res.status(503).json({
       success: false,
       message: "Webhook is unavailable.",
@@ -881,11 +885,13 @@ async function razorpayWebhook(req, res) {
       );
     }
 
+    require("../../utils/paymentHealth").recordWebhook(true);
     return res.json({
       success: true,
       event,
     });
   } catch (error) {
+    require("../../utils/paymentHealth").recordWebhook(false);
     console.error(
       "Razorpay webhook processing failed:",
       error.code || error.name || "Error",

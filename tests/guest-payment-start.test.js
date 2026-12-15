@@ -963,3 +963,56 @@ test(
     );
   }
 );
+
+test("a checkout in another mode cannot return success or capture funds via retry or callback", async () => {
+  const app = application();
+  const created = await app.create();
+  const order = [...app.orders.values()][0];
+  order.metadata.demo = false;
+  const callback = {
+    checkoutToken: checkout().checkoutToken,
+    razorpay_order_id: created.data.razorpayOrderId,
+    razorpay_payment_id: "pay_Test1",
+    razorpay_signature: "0".repeat(64),
+  };
+  const verified = await app.verify(callback);
+  assert.equal(verified.data.code, "PAYMENT_MODE_CHANGED");
+  const retry = await app.create();
+  assert.equal(retry.data.code, "PAYMENT_MODE_CHANGED");
+  assert.deepEqual(app.calls, ["create"]);
+});
+
+test("an inconsistent provider history never starts a second charge", async () => {
+  for (const history of [
+    [{ id: "pay_Interrupted", status: "unrecognized" }],
+    [{ id: "pay_Captured", status: "captured" }, { id: "pay_Open", status: "authorized" }],
+    [{ id: "pay_Captured", status: "captured", currency: "INR", amount: 100000, captured: false }],
+  ]) {
+    const app = application({ history });
+    const created = await app.create();
+    for (const item of history) item.order_id = created.data.razorpayOrderId;
+    const retry = await app.create();
+    assert.equal(retry.data.success, false);
+    assert.match(retry.data.code, /PAYMENT_HISTORY_UNAVAILABLE|MULTIPLE_PAYMENTS_REQUIRE_REVIEW|PAYMENT_MISMATCH/);
+    assert.equal(app.calls.filter(call => call === "create").length, 1);
+  }
+});
+
+test("postal details persist with the order and cannot silently change during retry", async () => {
+  const app = application();
+  const body = checkout();
+  const details = { locality: "North Village", district: "Sample District" };
+  Object.assign(body.shippingAddress, details);
+  assert.equal((await app.create(body)).statusCode, 200);
+  const saved = [...app.orders.values()][0].shippingAddress;
+  for (const [key, value] of Object.entries(details)) assert.equal(saved[key], value);
+  for (const key of Object.keys(details)) {
+    const changed = copy(body);
+    changed.shippingAddress[key] = "Changed";
+    const response = await app.create(changed);
+    assert.equal(response.statusCode, 409);
+    assert.equal(response.data.code, "CHECKOUT_CHANGED");
+  }
+  assert.equal(app.orders.size, 1);
+  assert.equal(app.calls.filter((event) => event === "create").length, 1);
+});
