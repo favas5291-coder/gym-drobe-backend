@@ -295,11 +295,14 @@ async function persist(updates, now, session) {
       next.attempts++;
       wakes++;
     }
+    next.lastAttempt = next.attempts > (prior?.attempts || 0) ? now :
+      next.attempts ? prior?.lastAttempt || null : null;
     writes.push({ replaceOne: { filter: { _id: next._id }, replacement: next, upsert: true } });
+    // Retry counters are visible on the case. Repeating the same failed
+    // check alone should not send another message about the same incident.
     if (!prior || prior.state !== next.state || prior.owner !== next.owner ||
         prior.impact !== next.impact || prior.signature !== next.signature ||
-        prior.escalated !== next.escalated || prior.action !== next.action ||
-        (prior.attempts !== next.attempts && next.code !== "mrp")) {
+        prior.escalated !== next.escalated || prior.action !== next.action) {
       events.push({ caseId: next._id, at: now, role: next.role, owner: next.owner,
         state: next.state, impact: next.impact, escalated: next.escalated && !prior?.escalated,
         opened: !prior, reopened: next.reopens > (prior?.reopens || 0), verified: next.state === "resolved" });
@@ -325,7 +328,8 @@ function present(row) {
     : state === "evidence" ? "Download the missing variants and match them to one official India MRP list by SKU or variant ID."
     : state === "resolved" ? "Independent check completed." : row.action;
   return { id, ...team(role), owner, state, brand, connection, reason, action, impact,
-    openedAt, lastSeen, dueAt, attempts, checks, reopens, escalated, tool, verifiedAt };
+    openedAt, lastSeen, dueAt, attempts, checks, reopens, escalated, tool, verifiedAt,
+    observedAt: row.observedAt, lastAttempt: row.lastAttempt, nextTry: row.nextTry };
 }
 
 async function summary(now, roles = []) {

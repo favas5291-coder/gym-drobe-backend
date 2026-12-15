@@ -4,6 +4,19 @@ const https = require("node:https");
 const http = require("node:http");
 const ipaddr = require("ipaddr.js");
 
+// Only anonymous HTTPS catalogue reads share sockets. Do the public-address
+// lookup on every request, even for a warm socket, and never reuse a socket
+// for a different approved IP, origin, or TLS context.
+class CatalogueAgent extends https.Agent {
+  getName(options) {
+    return super.getName(options) + ":" + options.catalogueAddress;
+  }
+}
+const catalogueAgent = new CatalogueAgent({
+  keepAlive: true, maxFreeSockets: 1, maxSockets: 3, maxTotalSockets: 16,
+  timeout: 8000, maxCachedSessions: 16,
+});
+
 function publicAddress(address) {
   const ip = ipaddr.parse(address);
   return ip.kind() === "ipv4" && ip.range() === "unicast" &&
@@ -23,9 +36,14 @@ async function readPublic(input, image = false, policy = {}) {
       signal.addEventListener("abort", () => reject(Error("Source timed out.")), {once:true}))]);
     signal.throwIfAborted();
     if (!records.length || !records.every(r => publicAddress(r.address))) throw Error("Source unavailable.");
+    const reuse = policy.publicCatalogue === true && policy.origin === url.origin &&
+      url.protocol === "https:" && !policy.authorization && !policy.payload && !policy.headOnly;
+    const conditional = policy.etag && (!policy.publicCatalogue || !redirects);
     const response = await new Promise((resolve,reject) => {
       const transport = url.protocol === "https:" ? https : http;
-      const request=transport.request(url, {method:policy.headOnly?"HEAD":policy.payload?(policy.method||"PUT"):"GET",signal, agent:false, family:4, headers:{Accept:types.join(","),...(policy.origin?{"User-Agent":"GymDrobePartnerImporter/1.0"}:{}),...(policy.payload?{"Content-Type":"application/json","Content-Length":Buffer.byteLength(policy.payload)}:{}),...(policy.etag?{"If-None-Match":policy.etag}:{}),...(policy.authorization ? {[policy.authHeader||"Authorization"]:policy.authorization} : {}),"Accept-Encoding":"identity"},
+      const request=transport.request(url, {method:policy.headOnly?"HEAD":policy.payload?(policy.method||"PUT"):"GET",signal,
+        agent: reuse ? catalogueAgent : false, catalogueAddress: records[0].address,
+        family:4, headers:{Accept:types.join(","),...(policy.origin?{"User-Agent":"GymDrobePartnerImporter/1.0"}:{}),...(policy.payload?{"Content-Type":"application/json","Content-Length":Buffer.byteLength(policy.payload)}:{}),...(conditional?{"If-None-Match":policy.etag}:{}),...(policy.authorization ? {[policy.authHeader||"Authorization"]:policy.authorization} : {}),"Accept-Encoding":"identity"},
         lookup:(_host,opts,cb)=>opts.all?cb(null,[records[0]]):cb(null,records[0].address,4)}, resolve).on("error",reject);
       request.end(policy.payload);
     });
@@ -36,8 +54,14 @@ async function readPublic(input, image = false, policy = {}) {
       if (policy.beforeRedirect) await policy.beforeRedirect(url.href);
       continue;
     }
-    if (response.statusCode===304 && policy.etag) {
-      response.destroy();return {notModified:true,etag:policy.etag,url:url.href};
+    const cacheable = !response.headers["set-cookie"] &&
+      !/no-store|private/i.test(response.headers["cache-control"] || "") &&
+      !response.headers.vary?.includes("*");
+    if (response.statusCode===304 && conditional) {
+      response.resume();
+      const confirmed = policy.publicCatalogue && response.headers.etag != null
+        ? response.headers.etag : policy.etag;
+      return {notModified:true,etag:confirmed,url:url.href,...(policy.publicCatalogue && { cacheable })};
     }
     if (response.statusCode===429 || response.statusCode===503) {
       const value=String(response.headers["retry-after"]||"");
@@ -51,7 +75,7 @@ async function readPublic(input, image = false, policy = {}) {
     if(policy.headOnly){response.destroy();return {type,url:url.href};}
     const chunks=[];let bytes=0;
     for await(const part of response){bytes+=part.length;if(bytes>maxBytes){response.destroy();throw Error("Source exceeds the download limit.");}chunks.push(part);}
-    return {buffer:Buffer.concat(chunks),type,url:url.href,etag:response.headers.etag,link:response.headers.link,total:response.headers["x-wp-total"]};
+    return {buffer:Buffer.concat(chunks),type,url:url.href,etag:policy.publicCatalogue && !cacheable ? undefined : response.headers.etag,link:response.headers.link,total:response.headers["x-wp-total"]};
   }
   throw Error("Too many redirects.");
 }

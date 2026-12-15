@@ -315,3 +315,32 @@ test("headless MRP evidence stays with its SKU, while a product declaration cove
     /Cannot verify/,
   );
 });
+
+test("a headless sitemap checkpoints at ten fresh items and resumes without duplicates", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1700000000000 });
+  const partner = { ...source, origin: "https://many.example" };
+  const pages = Array.from({ length: 12 }, (_, i) => partner.origin + "/products/top" + i);
+  const cursor = JSON.stringify({
+    pageFormats: 3, hydrogen: true, maps: [], seen: [], checked: 0, pages, found: 0,
+  });
+  const read = async (_, address) => {
+    if (address.endsWith("/robots.txt")) return { buffer: Buffer.from("") };
+    t.mock.timers.tick(1000);
+    const i = pages.indexOf(address);
+    assert.ok(i >= 0);
+    const html = render((product, schema) => {
+      schema.url = schema.offers.url = address;
+      product.id = "gid://shopify/Product/" + (i + 1);
+      product.handle = "top" + i;
+      for (const option of product.options[0].optionValues)
+        option.firstSelectableVariant.product.handle = product.handle;
+    }).replace('href="' + url + '"', 'href="' + address + '"');
+    return { buffer: Buffer.from(html) };
+  };
+  const first = await sitemap(partner, cursor, read);
+  assert.equal(first.rows.length, 10);
+  assert.equal(first.total, 12);
+  const last = await sitemap(partner, first.next, read);
+  assert.equal(last.next, null);
+  assert.deepEqual([...first.rows, ...last.rows].map(r => r.url), pages);
+});

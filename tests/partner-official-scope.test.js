@@ -151,7 +151,7 @@ test("child offers must match the exact option and expire at the first deadline"
 test("recheck older negative coverage once, keep live evidence and respect retry windows", async () => {
   const row = product();
   const old = extract("", row);
-  delete old.manufacturerRevision;
+  old.manufacturerRevision = 1;
   let calls = 0;
   const read = async (_source, url) => {
     if (url.endsWith("robots.txt")) return { buffer: Buffer.from("User-agent: *\nAllow: /") };
@@ -166,10 +166,99 @@ test("recheck older negative coverage once, keep live evidence and respect retry
   await refresh(row, old);
   assert.equal(calls, 1);
   assert.equal(row.pageMrp.version, 2);
-  assert.equal(row.pageMrp.manufacturerRevision, 1);
+  assert.equal(row.pageMrp.manufacturerRevision, 2);
   assert.deepEqual(row.pageMrp.values, values);
   delete row.pageMrp.manufacturerRevision;
   await refresh(product(), row.pageMrp);
   assert.equal(calls, 1);
   assert.deepEqual([...readCache(row, source)], values);
+});
+
+test("a retail sale price must explicitly be identified as the manufacturer maximum", () => {
+  assert.equal(label("Retail Sale Price (M.R.P.): ₹2,199"), 2199);
+  assert.equal(label("Retail Sale Price (Maximum Retail Price) inclusive of taxes: ₹2,199"), 2199);
+  assert.equal(label("Retail Sale Price: ₹2,199"), null);
+  assert.equal(label("Retail Sale Price (MRP): ₹2,199 for members"), null);
+  assert.equal(normalize({ SKU: "A", "Retail Sale Price": "₹2199" }, source.origin), null);
+  assert.equal(normalize({ SKU: "A", "Retail Sale Price (MRP)": "₹2199" }, source.origin).mrp, 2199);
+});
+
+test("shared declarations require every option axis and each exact selling price", () => {
+  const row = product();
+  row.variants[1].sourcePrice = 1299;
+  const page = text => disclosure("<p>" + text + "</p>").replace('104900,"option1":"M"', '129900,"option1":"M"');
+  for (const text of [
+    "MRP (all variants): ₹2,199",
+    "Maximum Retail Price for all sizes and colours: INR 2199",
+    "M.R.P. (all colors &amp; sizes): Rs.2199 incl. of all taxes",
+  ]) {
+    assert.deepEqual(extract(page(text), row).values, values);
+    assert.deepEqual(extract(page(text), product()).values, []);
+  }
+  for (const text of [
+    "MRP: ₹2,199", "MRP for all sizes: ₹2,199", "MRP (all colours): ₹2,199",
+    "MRP (all variants): ₹2,199 except S", "MRP (all variants): ₹2,199<br>Except for M",
+    "MRP (all variants): ₹2,199<del> for S</del>", "MRP (all variants): USD 2199",
+    "MRP (all variants): 2199", "MRP (all variants): ₹2,199<br>MRP ₹1,499",
+  ]) assert.deepEqual(extract(page(text), row).values, []);
+});
+
+// Controlled theme structure. A real catalogue can contain this information
+// panel and exact offers while still lacking an explicit manufacturer price.
+function detailsPage(row, declaration) {
+  const offers = row.variants.map(v => ({
+    "@type": "Product", sku: v.sku, url: row.url + "?variant=" + v.id,
+    offers: { "@type": "Offer", price: v.sourcePrice, priceCurrency: "INR" },
+  }));
+  const variants = row.variants.map(v => ({
+    id: v.id, sku: v.sku, price: 100 * v.sourcePrice, option1: v.size, option2: v.color,
+  }));
+  return `<link rel="canonical" href="${row.url}">
+    <script type="application/ld+json">${JSON.stringify(offers)}</script>
+    <main>
+    <section id="shopify-section-template--520__main">
+      <div data-product-featured='{"id":"45","isMainProduct":true,"isGrouped":false,"sectionId":"template--520__main"}'>
+        <script type="application/json" class="pr_variants_json">${JSON.stringify(variants)}</script>
+      </div>
+    </section>
+    <section id="shopify-section-template--520__product_details_9KK">
+      <div id="tab-moreinformation"><div class="metafield-rich_text_field">
+        <h3>Product Details</h3>
+        <p><em>Product Name:</em> Training Shorts [Women's]<br>
+        <em>Available Sizes:</em> S, M<br>
+        <em>Country of Origin:</em> India<br>
+        ${declaration}</p>
+        <p><em>For a more fitted look, please check the size chart before ordering.</em></p>
+      </div></div>
+    </section>
+    </main>`;
+}
+
+test("Shopify rich-text details require canonical identity, complete offers, matching picker and explicit scope", () => {
+  const row = { ...product(), name: "Training Shorts [ Women's ]" };
+  row.variants[1].sourcePrice = 1349;
+  const text = "<strong>MRP (all variants):</strong> ₹2,199";
+  const html = detailsPage(row, text);
+  assert.deepEqual(extract(html, row).values, values);
+  for (const page of [
+    detailsPage(row, ""),
+    detailsPage(row, "MRP: ₹2,199"),
+    detailsPage(row, "Retail sale price: ₹2,199"),
+    detailsPage(row, text + "<br>Size M: ₹1,699"),
+    detailsPage(row, text + "<br>Except Black"),
+    detailsPage(row, text + "<br>MRP: ₹1,499"),
+    html.replace("<strong>", "<strong hidden>"),
+    html.replace("template--520__product", "template--521__product"),
+    html.replace("Training Shorts", "Other Shorts"),
+    html.replace("tab-moreinformation", "tab-recommendations"),
+    html.replace('href="' + row.url, 'href="' + row.url + "-other"),
+    html.replace('"id":"45"', '"id":"46"'),
+    html.replace('"isGrouped":false', '"isGrouped":true'),
+    html.replace("134900", "134901"),
+    html.replace("INR", "USD"),
+    html.replace("?variant=21", "?variant=999"),
+    html.replace("shorts-S", "shorts-Y"),
+    html.replace('"option1":"M"', '"option1":"L"'),
+    html.replace('class="pr_variants_json"', 'class="recommendations"'),
+  ]) assert.deepEqual(extract(page, row).values, []);
 });

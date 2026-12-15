@@ -314,11 +314,13 @@ async function checkActivation(data, request = fetch, pause = wait, log = consol
     ['6b1e3a136d59792a103b2a51', 'Black', 'XS'],
     ['6b1e3a086d59792a103b2a42', 'Grey', 'M'],
     ['6b1e3a166d59792a103b2a54', 'Black', 'L'],
-    // Easy Move has a separate four-size probe above. Together these
-    // exercise the ten priority listings regardless of publication state.
+    // Easy Move has a separate four-size probe. Include Curves Flex and
+    // Nova Racerback alongside the original regression samples.
     ['6b1e3a206d59792a103b2a60', 'Black', 'XS'],
     ['6b1e3a1d6d59792a103b2a5d', 'Maroon', 'XS'],
     ['6b1e3a0a6d59792a103b2a45', 'Red', 'XL'],
+    ['6b1e3a236d59792a103b2a63', 'Black', 'XS'],
+    ['6b1e3a276d59792a103b2a66', 'Black', 'XS'],
     ['6b1e39f06d59792a103b2a24', 'blue', 'S'],
     ['6b1e39f96d59792a103b2a30', 'grey', 'M'],
     ['6b1e3a1a6d59792a103b2a5a', 'Light Grey', 'L'],

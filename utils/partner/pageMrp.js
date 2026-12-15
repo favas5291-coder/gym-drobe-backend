@@ -5,7 +5,9 @@ const { amount, amounts, label, stats, exempt, shopifyId, shopifyVariantLink } =
 const { hundredths, restrictedPrice } = require("./pricing");
 const { gtins, conflictingGtin } = require("./mrpIdentity");
 const day = 86400000;
-const manufacturerRevision = 1;
+// Revisit negative observations once for explicit all-variant declarations
+// and T4S details. Existing check budgets and retry windows still apply.
+const manufacturerRevision = 2;
 
 // Bind evidence to the same public item, variant, SKU, option and selling
 // price across syncs. Supplier stock changes and reordering the same options
@@ -228,7 +230,7 @@ function extract(html, row, now = Date.now(), recordConflicts = false) {
       }
     }
   }
-  const declared = require("./manufacturerPrice").manufacturerPrice(html, row);
+  const declared = require("./manufacturerPrice").manufacturerPrice(html, row, matches);
   if (declared) {
     for (const variant of row.variants) {
       const id = String(variant.id);
@@ -345,7 +347,15 @@ async function enrichPrices(source, rows, reader, cache) {
   }
   const budget = source.interval >= 60 ? 3 : source.syncPrice ? 5 : 1;
   const last = row => row.pageMrp?.attemptedAt || row.pageMrp?.checkedAt || 0;
-  pending.sort((a, b) => priority(a) - priority(b) || last(a) - last(b));
+  // First protect expiring evidence. A changed disclosure or a recent
+  // finding in a private preview can justify a prompt new official read,
+  // but can never supply a live price. Rotate older and untried rows too.
+  const hinted = row => cache.get(String(row.id))?.recheck === true ||
+    (row.pageMrp?.checkedAt == null && !!row.pageMrp?.disclosureKey);
+  const stock = row => row.variants.some(v => v.availability === true || v.stock > 0);
+  pending.sort((a, b) => priority(a) - priority(b) ||
+    Number(hinted(b)) - Number(hinted(a)) ||
+    Number(stock(b)) - Number(stock(a)) || last(a) - last(b));
   // Reserve one slot for the least recently attempted page on busy
   // batches. A failed fetch must move behind never checked items.
   if (pending.length > budget) {

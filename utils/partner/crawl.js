@@ -37,7 +37,7 @@ async function loadRules(source, reader) {
   cache.set(source.origin, entry);
   return entry;
 }
-async function fetchPage(source, address, types, reader = read) {
+async function fetchPage(source, address, types, reader = read, etag) {
   const url = secureUrl(address, source.origin);
   const entry = await rules(source, reader);
   function check(destination) {
@@ -57,6 +57,6 @@ async function fetchPage(source, address, types, reader = read) {
   entry.next = start + delay;
   if (start > Date.now())
     await new Promise((resolve) => setTimeout(resolve, start - Date.now()));
-  return reader(source, url, types, { anonymous: true, beforeRedirect: check });
+  return reader(source, url, types, { anonymous: true, beforeRedirect: check, ...(etag ? { etag } : {}) });
 }
 module.exports = { rules, fetchPage };

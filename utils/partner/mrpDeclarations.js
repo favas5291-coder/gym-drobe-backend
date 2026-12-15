@@ -9,8 +9,11 @@ const localNames = [
   "പരമാവധി ചില്ലറ വിൽപ്പന വില", "പരമാവധി ചില്ലറ വില", "എംആർപി",
   "அதிகபட்ச சில்லறை விலை",
 ];
+// "Retail sale price" on its own can also mean a discounted selling price.
+// Only accept the term when the supplier explicitly names the maximum.
+const maximum = /(?:retail sale price \((?:M\.? ?R\.? ?P\.?|maximum retail price)\)|M\.? ?R\.? ?P\.?|max(?:imum)? retail price)/i;
 const name = new RegExp(
-  "^(?:M\\.? ?R\\.? ?P\\.?|max(?:imum)? retail price|एम\\. ?आर\\. ?पी\\.?|" +
+  "^(?:" + maximum.source + "|एम\\. ?आर\\. ?पी\\.?|" +
   localNames.join("|") + ")(?=$|[ (₹:–-])", "iu",
 );
 const tax = /(?:incl\.?|inclusive) (?:of )?(?:all )?taxes\.?|सभी करों सहित|करों सहित|എല്ലാ നികുതികളും ഉൾപ്പെടെ|നികുതികൾ ഉൾപ്പെടെ|அனைத்து வரிகள் உட்பட/iu;
@@ -25,7 +28,7 @@ function isField(key) {
   const base = key.normalize("NFC")
     .replace(/(?:inr|\((?:inr|₹)\))$/, "")
     .replace(/(?:\((?:inclusive|incl)(?:of)?(?:all)?taxes\)|(?:inclusive|incl)(?:of)?(?:all)?taxes)$/, "");
-  return /^(?:mrp|max(?:imum)?retailprice|manufacturermrp)$/.test(base) || fields.has(base);
+  return /^(?:mrp|max(?:imum)?retailprice|manufacturermrp|retailsaleprice\((?:mrp|maximumretailprice)\))$/.test(base) || fields.has(base);
 }
 
 // Accept one script per amount. A mix of scripts could be a bad OCR result.
@@ -95,4 +98,4 @@ function declaration(html) {
   return match?.[1] || null;
 }
 
-module.exports = { isField, decimalDigits, declaration, hasMarker, concealed };
+module.exports = { isField, decimalDigits, declaration, hasMarker, concealed, maximum };

@@ -57,6 +57,7 @@ async function read(source, url, types, options = {}) {
     origin: source.origin,
     types,
     maxBytes: 3000000,
+    publicCatalogue: options.anonymous === true && !source.credential,
     authorization:
       options.anonymous ||
       (source.platform === "shopify-admin" && !shopifyAdmin)

@@ -75,6 +75,9 @@ const connection = new Schema(
 );
 connection.index({ origin: 1, supplier: 1 }, { unique: true });
 connection.index({ paused: 1, nextRun: 1 });
+// A job resumed across a deployment must not report an incomplete set of
+// counters. Only a new job starts with a measured zero.
+function newCounter() { return this.isNew ? 0 : undefined; }
 const job = new Schema(
   {
     connection: { type: id, required: true },
@@ -99,6 +102,13 @@ const job = new Schema(
     scope: {type:[id], select:false},
     repaired:{ type: Number, default: 0 },
     activatedVariants: { type: Number, default: 0 },
+    activatedProducts: { type: Number, default: newCounter },
+    scanStartedAt: Date,
+    scanFinishedAt: Date,
+    inspectedProducts: { type: Number, default: newCounter },
+    inspectedVariants: { type: Number, default: newCounter },
+    inspectionErrors: { type: Number, default: newCounter },
+    notModified: Boolean,
     mrpVerified: {type:Number, default:0},
     mrpMissing: {type:Number,default:0},
     offset: { type: Number, default: 0 },
@@ -126,6 +136,8 @@ job.index(
   { unique: true, partialFilterExpression: { active: true } },
 );
 job.index({ active: 1, status: 1, due: 1, leaseUntil: 1 });
+job.index({ connection: 1, _id: -1 });
+job.index({ scanFinishedAt: 1 }, { sparse: true });
 const listing = new Schema(
   {
     connection: { type: id, required: true },

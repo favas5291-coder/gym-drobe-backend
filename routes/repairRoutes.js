@@ -427,7 +427,7 @@ module.exports = (r, handle, bad) => {
       const active = () => Job.findOne({ connection: id, active: true })
         .select("mode observedRevision").lean();
       try {
-        return await mongoose.connection.transaction(async session => {
+        const result = await mongoose.connection.transaction(async session => {
           const source = await Connection.findById(id).session(session);
           const issue = activation.restriction(source, revision);
           if (issue) throw bad(issue);
@@ -450,6 +450,8 @@ module.exports = (r, handle, bad) => {
           }], { session });
           return { job: job._id, scheduled: true, joined: false };
         });
+        if (!result.joined) require("../utils/partner/queueWake").wake("inventory");
+        return result;
       } catch (error) {
         // The partial unique index serializes simultaneous requests across instances.
         if (error.code !== 11000) throw error;
@@ -512,6 +514,7 @@ module.exports = (r, handle, bad) => {
           { session },
         );
       });
+      require("../utils/partner/queueWake").wake("inventory");
       return { job: job._id };
     }),
   );
@@ -760,6 +763,7 @@ module.exports = (r, handle, bad) => {
           { session },
         );
       });
+      if (jobId) require("../utils/partner/queueWake").wake("inventory");
       return { scheduled: true, job: jobId };
     }),
   );

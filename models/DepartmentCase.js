@@ -7,7 +7,7 @@ const task = new Schema({
   owner: String, state: String, escalated: Boolean, signature: String,
   brand: String, connection: String, impact: Number,
   openedAt: Date, lastSeen: Date, updatedAt: Date, observedAt: Date, dueAt: Date, verifiedAt: Date,
-  nextTry: Date, retries: Number, checks: Number, attempts: Number, reopens: Number,
+  lastAttempt: Date, nextTry: Date, retries: Number, checks: Number, attempts: Number, reopens: Number,
   // Private membership lets QA verify the same listings after a repair.
   listings: [String], pending: [String],
 }, { versionKey: false, strict: "throw" });

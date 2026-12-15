@@ -1,6 +1,7 @@
 "use strict";
 const { tick } = require("./worker");
 const { reconcile } = require("./reservations");
+const { listen } = require("./queueWake");
 
 // The audit reads every source document and can take significantly longer
 // than an inventory page. Do not put it on the path to the first refresh.
@@ -174,10 +175,18 @@ async function auditSources(stopping) {
 // One poll per lane in flight. No setInterval overlap or queued backlog.
 // Each job still requires the existing unique brand lease in MongoDB.
 function startLane(task, idleMs, message, delay = 0) {
-  let timer, pending;
+  let timer, pending, running = false, next = Infinity;
   let stopped = false;
   function schedule(wait) {
+    const deadline = Date.now() + wait;
+    if (stopped || deadline >= next) return;
+    next = deadline;
+    // Coalesce signals during a slow operation without overlapping a task.
+    if (running) return;
+    clearTimeout(timer);
     timer = setTimeout(() => {
+      next = Infinity;
+      running = true;
       pending = poll();
     }, wait);
   }
@@ -188,14 +197,20 @@ function startLane(task, idleMs, message, delay = 0) {
     } catch {
       console.warn(message);
     }
-    if (!stopped) schedule(busy ? 100 : idleMs);
+    running = false;
+    const requested = next;
+    next = Infinity;
+    schedule(Math.min(busy ? 100 : idleMs, Math.max(0, requested - Date.now())));
   }
   schedule(delay);
-  return () => {
+  const stop = () => {
     stopped = true;
     clearTimeout(timer);
     return pending;
   };
+  stop.wake = schedule;
+  stop.busy = () => running;
+  return stop;
 }
 
 function startPartnerWorker() {
@@ -206,6 +221,7 @@ function startPartnerWorker() {
   let started = false;
   let audit;
   const lanes = [];
+  let unsubscribe;
 
   async function consume(role) {
     try {
@@ -237,10 +253,20 @@ function startPartnerWorker() {
     if (stopped) return;
     started = true;
     bootstrap();
+    const primary = startLane(inventory, 2000, "Inventory check deferred.");
+    const secondary = startLane(() => reading > 0 && inventory(), 1500, "Inventory check deferred.", 500);
+    const pricing = startLane(() => consume("pricing"), 1000, "Price and listing check deferred.");
+    // When two long-running sitemap reads overlap, a third brand must
+    // still be able to start its verification. This lane does no DB work
+    // in the ordinary idle or single-reader case.
+    const reserve = startLane(() => reading >= 2 && inventory(), 1800, "Inventory check deferred.", 2500);
+    unsubscribe = listen((role, delay) => {
+      if (role === "pricing") return pricing.wake(delay);
+      const available = [primary, secondary, reserve].find(lane => !lane.busy());
+      (available || primary).wake(delay);
+    });
     lanes.push(
-      startLane(inventory, 2000, "Inventory check deferred."),
-      startLane(() => reading > 0 && inventory(), 1500, "Inventory check deferred.", 500),
-      startLane(() => consume("pricing"), 1000, "Price and listing check deferred."),
+      primary, secondary, reserve, pricing,
       startLane(digest, 300000, "Inventory digest unavailable."),
       startLane(async () => {
         console.info("Catalogue managers", JSON.stringify(await overview()));
@@ -257,6 +283,7 @@ function startPartnerWorker() {
   console.info("Partner catalogue worker started", "inventory + pricing");
   return async () => {
     stopped = true;
+    unsubscribe?.();
     await Promise.all([bootstrap(), stopReservations(), ...lanes.map(stop => stop()), audit, stopManual()]);
   };
 }

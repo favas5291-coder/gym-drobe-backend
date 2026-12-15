@@ -8,16 +8,20 @@ const { Audit } = require("../../models/PartnerImport");
 const Order = require("../../models/Order");
 const { slots, digest, orderNote, caseNote, eligible } = require("./founderNotes");
 const { authorized, deliver, hash } = require("./founderDelivery");
+const verification = require("./verificationUpdates");
 
 const minute = 60000;
 function insert(note, prefs, now) {
   const { key, existingAlert, ...publicFields } = note;
   const fingerprint = hash(JSON.stringify(key));
   const queue = eligible(note, prefs, now);
+  // Further transactions can add changes to a previously observed minute.
+  // Refresh that inbox row in place without repeating delivery or resetting read state.
+  const refresh = key[0] === "verification" && !queue;
   return { updateOne: {
     filter: { fingerprint },
-    update: { $setOnInsert: {
-      ...publicFields, recordedAt: now, fingerprint, attempts: 0, delivery: queue ? "queued" : "inbox",
+    update: { ...(refresh ? { $set: publicFields } : {}), $setOnInsert: {
+      ...(!refresh && publicFields), recordedAt: now, fingerprint, attempts: 0, delivery: queue ? "queued" : "inbox",
       ...(queue ? { grant: prefs.grant, retryAt: now } : {}),
     } },
     upsert: true,
@@ -47,6 +51,17 @@ async function capture(context, watermark) {
     const byId = new Map(tasks.map(t => [t._id, t]));
     await save(rows.map(event => caseNote(event, byId.get(event.caseId))), context);
   }, { batchSize: 100 });
+
+  // Restrict the new verification notices to the private admin inbox even
+  // when the account has subscribed to email about other operations.
+  for (const read of [verification.changes, verification.warnings]) {
+    // A missing metric must not stop fulfilment notes or the daily report.
+    const notices = await read(since, now).catch(() => {
+      console.warn("Verification inbox check deferred.");
+      return [];
+    });
+    for (let i = 0; i < notices.length; i += 100) await save(notices.slice(i, i + 100), context);
+  }
 
   // One note per closed five-minute window across imports, never one per SKU.
   const boundary = at => Math.floor(+at / (5 * minute)) * 5 * minute;
@@ -108,7 +123,9 @@ async function prepareReport(context, state) {
     }).catch(() => null);
     if (delta) Object.assign(main.counts, delta);
   }
-  await save([digest(slot, main, supplemental, open, catalogue)], context);
+  const notes = [digest(slot, main, supplemental, open, catalogue)];
+  if (slot.h === 21) notes.push(await verification.daily(slot, now, main.counts));
+  await save(notes, context);
   return slot.at.toISOString();
 }
 
@@ -157,6 +174,7 @@ async function tick() {
 }
 
 function start() {
+  const stopWatching = verification.watch(insert);
   let timer, work, stopped = false;
   function poll() {
     work = tick()
@@ -169,7 +187,7 @@ function start() {
   return async () => {
     stopped = true;
     clearTimeout(timer);
-    await work;
+    await Promise.all([stopWatching(), work]);
   };
 }
 

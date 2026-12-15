@@ -38,13 +38,20 @@ module.exports = async function variantActivation(supplier) {
   };
   const connection = source._id;
   let original;
-  const sync = async verifiedMrps => {
+  const sync = async (verifiedMrps, gainedProducts = 0, gainedVariants = 0) => {
     await Connection.updateOne({ _id: connection }, { $set: { verifiedMrps } });
     const id = (await enqueue(connection, "sync"))._id;
     for (let i = 0; i < 30; i++) {
       const job = await Job.findById(id);
       if (!job.active) {
         assert.equal(job.failed, 0, job.issues.join(", "));
+        const scan = require("../../utils/partner/scanProgress").snapshot(source, job);
+        assert.equal(scan.complete, true);
+        assert.equal(scan.inspectedProducts, 1);
+        assert.equal(scan.inspectedVariants, 4);
+        assert.equal(scan.activatedProducts, gainedProducts);
+        assert.equal(scan.activatedVariants, gainedVariants);
+        assert.ok(scan.elapsedMs > 0 && scan.productsPerMinute > 0);
         const row = await Listing.findOne({ connection }).lean();
         assert.ok(row?.product, row?.problem || job.issues.join(", "));
         original ??= String(row.product);
@@ -63,7 +70,7 @@ module.exports = async function variantActivation(supplier) {
     product: product._id, selectedColor: "Black", selectedSize: size, price: 899, quantity: 1,
   }], [product], reader);
   assert.equal((await sync({})).catalogueOnly, true);
-  const partial = await sync({ v_43: 999 });
+  const partial = await sync({ v_43: 999 }, 1, 1);
   assert.equal(partial.isActive, true);
   assert.equal(partial.catalogueOnly, false);
   assert.equal(partial.price, 899);
@@ -72,13 +79,13 @@ module.exports = async function variantActivation(supplier) {
   assert.equal(partial.availabilityOptions[0].remaining, 1);
   assert.equal((await buy(partial, "L")).size, 1);
   await assert.rejects(buy(partial, "XL"), { code: "SUPPLIER_RECHECK_REQUIRED" });
-  const all = await sync({ p_123: 999 });
+  const all = await sync({ p_123: 999 }, 0, 1);
   assert.deepEqual(all.availabilityOptions.map(v => v.remaining), [0,0,1,1]);
   await assert.rejects(buy(all, "M"), { code: "SUPPLIER_RECHECK_REQUIRED" });
   assert.equal((await buy(all, "XL")).size, 1);
   item.variants[0].available = true;
   item.variants[2].available = false;
-  const refreshed = await sync({ p_123: 999 });
+  const refreshed = await sync({ p_123: 999 }, 0, 1);
   assert.deepEqual(refreshed.availabilityOptions.map(v => v.remaining), [1,0,0,1]);
   assert.equal((await buy(refreshed, "S")).size, 1);
   await assert.rejects(buy(refreshed, "L"), { code: "SUPPLIER_RECHECK_REQUIRED" });
