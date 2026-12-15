@@ -15,7 +15,7 @@ const {
 } = require("../../utils/productVideo");
 
 const Product = require("../../models/Product");
-const { visible, customerView } = require("../../utils/partner/storeVisibility");
+const { visible, customerView, compactPreviews } = require("../../utils/partner/storeVisibility");
 const { readCatalogueCards } = require("../../utils/catalogueCards");
 const { reviewSummaryLookup, publicReviewSummary } = require("../../utils/publicReviewSummary");
 
@@ -1813,16 +1813,17 @@ async function getProducts(req, res) {
 
   try {
     const started = performance.now();
-    // Public catalogue reads do not mutate documents: skip Mongoose
-    // hydration to reduce CPU and memory on every cold/large listing request.
-    // serializeProduct still removes supplier and purchase-cost fields.
-    // Read one larger first batch instead of an extra getMore after 101
-    // documents. This is a cursor batch size, not a cap on results.
-    const products = await Product.find(visible, {
-      ...detailProjection, __v: 0, rating: 0, reviewCount: 0,
-      "variantPrices.supplierAmount": 0,
-      "previewStatus.estimateUntil": 0, "previewStatus.options.estimatePaise": 0,
-    }, { batchSize: 1000 }).lean();
+    // Return plain records in larger cursor batches. A paused listing needs
+    // its display options, never a second full checkout ledger.
+    const products = await Product.aggregate([
+      { $match: visible },
+      compactPreviews(),
+      { $project: {
+        ...detailProjection, __v: 0, rating: 0, reviewCount: 0,
+        "variantPrices.supplierAmount": 0,
+        "previewStatus.estimateUntil": 0, "previewStatus.options.estimatePaise": 0,
+      } },
+    ]).option({ batchSize: 1000 });
 
     const productsRead = performance.now();
 

@@ -1,4 +1,4 @@
-const { visible, customerView } = require("./partner/storeVisibility");
+const { visible, customerView, compactPreviews } = require("./partner/storeVisibility");
 const Product = require("../models/Product");
 const { cardProjection } = require("./catalogueCards");
 const { createSearchIndex, searchCatalogue } = require("./storefrontSearchEngine.cjs");
@@ -20,8 +20,11 @@ async function currentIndex() {
   if (index && Date.now() < expires) return index;
   if (!pending) {
     const version = generation;
-    pending = Product.aggregate([{ $match: visible }, { $project: metadata }])
-      .option({ maxTimeMS: 2500 }).then(rows => {
+    // Keep only search fields for previews. The final, small read resolves
+    // current prices, images and eligibility even on an index hit.
+    pending = Product.aggregate([{ $match: visible }, { $project: metadata },
+      compactPreviews({ includeStatus: false })])
+      .option({ maxTimeMS: 2500, batchSize: 1000 }).then(rows => {
         const next = createSearchIndex(rows.map(customerView));
         if (version === generation) {
           index = next;

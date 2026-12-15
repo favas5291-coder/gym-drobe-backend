@@ -121,6 +121,16 @@ const displayFields = new Set((
   "image images colorImages videoUrl highlights specifications careInstructions whatsIncluded " +
   "sizes colors optionLabels tags searchAliases createdAt publishedAt isNew isNewArrival"
 ).split(" "));
+// Trim catalogue previews on the database server before transferring the
+// product list. Active items still pass through the full private-field
+// exclusion. The customer serializer independently enforces freshness.
+function compactPreviews({ includeStatus = true } = {}) {
+  const fields = Object.fromEntries(Array.from(displayFields, k => [k, "$" + k]));
+  fields.catalogueOnly = true;
+  if (includeStatus) fields.previewStatus = "$previewStatus";
+  return { $replaceWith: { $cond: [{ $eq: ["$catalogueOnly", true] }, fields, "$$ROOT"] } };
+}
+
 function customerView(product) {
   if (!product.catalogueOnly) {
     if (!product.previewStatus) return product;
@@ -132,4 +142,4 @@ function customerView(product) {
     previewStatus: publicPreview(product.previewStatus),
     stock: 0, stockStatus: "unavailable", delivery: { available: false } };
 }
-module.exports = { visible, authorized, mayDisplay, customerView, syncPreview };
+module.exports = { visible, authorized, mayDisplay, customerView, syncPreview, compactPreviews };
