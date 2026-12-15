@@ -180,6 +180,42 @@ async function scheduling() {
   console.log("PASS interrupted transaction rollback, single safe wake, duplicate fencing and verified success");
 }
 
+async function completePass() {
+  const brand = await source({ platform: "shopify", currency: "INR", mrpRequired: true });
+  const caseId = "mrp:" + brand._id;
+  const { extract } = require("../../utils/partner/pageMrp");
+  const listings = await Listing.create([1, 2].map(n => {
+    const path = "/products/tee-" + n;
+    const raw = { id: n, url: brand.origin + path, currency: "INR",
+      description: "Training T-shirt", inventoryUrl: path + ".json",
+      variants: [{ id: 101 + n, sku: "TS-" + n, size: "XL", color: "Blue", sourcePrice: 699 }] };
+    raw.pageMrp = { ...extract("", raw, +at(1612)), matches: [String(101 + n)] };
+    return { externalId: String(n), connection: brand._id, product: id(), publicationState: "blocked",
+      problem: "A verified MRP is missing.", mrpMissing: true, lastVerified: at(1612),
+      source: raw, applied: { coverage: { evidence: [], eligible: [] } } };
+  }));
+  const read = () => Task.findById(caseId).lean();
+  const second = { _id: listings[1]._id };
+  await Listing.updateOne(second, { "source.pageMrp.outcome": "failed" });
+  await pass(at(1613));
+  assert.equal((await read()).state, "assigned");
+  assert.equal((await read()).checks, 0);
+  await Listing.updateOne(second, { "source.pageMrp.outcome": "missing" });
+  await pass(at(1614));
+  const current = await read();
+  assert.equal(current.state, "evidence");
+  assert.equal(current.impact, 2);
+  assert.equal(current.checks, 1);
+  assert.equal(current.verifiedAt, null);
+  await pass(at(1615));
+  assert.equal(await Event.countDocuments({ caseId, state: "evidence" }), 1);
+  assert.equal(await Listing.countDocuments({ connection: brand._id, publicationState: "blocked" }), 2);
+  await Listing.updateOne(second, { verificationError: "timeout" });
+  await pass(at(1616));
+  assert.equal((await read()).state, "working", "A failure assigned to another team interrupts full coverage");
+  console.log("PASS single complete MRP pass, missing evidence escalation, no duplicate notices or sales activation");
+}
+
 async function run() {
   const port = process.env.PARTNER_TEST_PORT;
   assert.match(port || "", /^\d{4,5}$/, "Set PARTNER_TEST_PORT to an isolated localhost replica port");
@@ -191,6 +227,7 @@ async function run() {
     await Promise.all([Task, Event, Job, Audit, Product, Connection, Listing].map(m => m.init()));
     await evidence();
     await scheduling();
+    await completePass();
     assert.equal(ids.length, 20);
   } finally {
     if (mongoose.connection.name === db) await mongoose.connection.dropDatabase();

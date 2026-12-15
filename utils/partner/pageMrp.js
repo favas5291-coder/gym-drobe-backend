@@ -4,6 +4,7 @@ const { fetchPage } = require("./crawl");
 const { amount, amounts, label, stats, exempt, shopifyId, shopifyVariantLink } = require("./mrp");
 const { hundredths, restrictedPrice } = require("./pricing");
 const day = 86400000;
+const manufacturerRevision = 1;
 
 // Bind evidence to the same public item, variant, SKU, option and selling
 // price across syncs. Supplier stock changes and reordering the same options
@@ -128,22 +129,24 @@ function extract(html, row, now = Date.now(), recordConflicts = false) {
       !matchesUrl(p.url || offer.url, url) ||
       (offer.url && !matchesUrl(offer.url, url)) ||
       (offer.sku && offer.sku !== v.sku) ||
-      (p.color && p.color !== v.color) ||
-      (p.size && p.size !== v.size) ||
+      [p, offer].some(item =>
+        [item.color, item.colour].some(color => color != null && color !== v.color) ||
+        (item.size != null && item.size !== v.size) ||
+        [item.currency, item.currencyCode, item.priceCurrency, item.price_currency]
+          .some(code => code != null && code !== "INR")) ||
       offer.priceCurrency !== "INR" ||
       !offer.price || restrictedPrice(p, offer) || offer.eligibleCustomerType || offer.eligibleQuantity ||
       offer.membershipPointsEarned || offer.validForMemberTier || offer.priceSpecification?.validForMemberTier
     )
       return;
-    const until = offer.priceValidUntil || offer.validThrough;
-    const end = until ? Date.parse(until) : expires;
-    if (
-      !(end > now) ||
-      (offer.validFrom && !(Date.parse(offer.validFrom) <= now))
-    )
-      return;
+    // Both cutoffs apply. A later priceValidUntil must not override an
+    // expired offer, and a malformed date cannot prove a current price.
+    const ends = [offer.priceValidUntil, offer.validThrough].filter(t => t != null);
+    if (ends.some(t => typeof t !== "string" || !(Date.parse(t) > now)) ||
+        (offer.validFrom != null && (typeof offer.validFrom !== "string" ||
+          !(Date.parse(offer.validFrom) <= now)))) return;
     const id = String(v.id);
-    expires = Math.min(expires, end);
+    expires = Math.min(expires, ...ends.map(t => Date.parse(t)));
     if (conflicts.has(id)) return;
     try {
       if (hundredths(offer.price, "page price", 1e10) ===
@@ -241,6 +244,7 @@ function extract(html, row, now = Date.now(), recordConflicts = false) {
   }
   return {
     manufacturerChecked: true,
+    manufacturerRevision,
     disclosureKey: disclosureKey(row),
     attemptedAt: now,
     outcome: conflicts.size ? "conflict" : values.size ? "evidence" : "missing",
@@ -317,7 +321,9 @@ async function enrichPrices(source, rows, reader, cache) {
           : saved.expires - ((saved.values?.length || saved.matches?.length) ? lifetime / 4 : 0);
         // Old records could carry exact retail matches without ever
         // checking manufacturer disclosures. Revisit once within budget.
-        if (saved.manufacturerChecked === true && saved.disclosureKey &&
+        const revisit = saved.outcome === "missing" &&
+          saved.manufacturerRevision !== manufacturerRevision;
+        if (!revisit && saved.manufacturerChecked === true && saved.disclosureKey &&
             ["evidence", "missing", "conflict"].includes(saved.outcome) &&
             Number.isFinite(saved.attemptedAt) && saved.attemptedAt <= now &&
             saved.version === 2 && saved.checkedAt <= now &&
@@ -372,4 +378,4 @@ async function enrichPrices(source, rows, reader, cache) {
     }
   }
 }
-module.exports = { fingerprint, matchesFingerprint, usable, corroborated, extract, readCache, verifyLive, enrichPrices };
+module.exports = { manufacturerRevision, fingerprint, matchesFingerprint, usable, corroborated, extract, readCache, verifyLive, enrichPrices };

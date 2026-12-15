@@ -8,6 +8,7 @@ const { shopify } = require("../../utils/partner/adapters");
 const { extract, usable } = require("../../utils/partner/pageMrp");
 const { resolve } = require("../../utils/partner/mrp");
 const { hundredths, quote } = require("../../utils/partner/pricing");
+const target = "bold arc oversized t shirt women s";
 const sample = [
   "bold arc oversized t shirt", "easy move leggings", "drift oversize waffle tank",
   "flagship straight fit trackpants", "compression half sleeves t shirt",
@@ -63,45 +64,58 @@ async function audit(source, read = fetchPage, log = console.log) {
     exactIdentities: all.filter(p => usable(p, source)).length }));
   const checked = [];
   for (const name of sample) {
-    const items = all.filter(p => clean(p.name).startsWith(name));
-    const row = items[0];
-    if (items.length !== 1 || !usable(row, source)) {
+    // Men's and women's lines can share a prefix. Examine distinct pages
+    // separately and never merge variants from two catalogues by title.
+    const items = all.filter(p => clean(p.name) === name || clean(p.name).startsWith(name + " "));
+    if (!items.length || items.length > 3) {
       log("OFFICIAL_ITEM", JSON.stringify({ name, candidates: items.length, result: "identity-review" }));
       continue;
     }
-    const page = await read(source, row.url, ["text/html", "application/xhtml+xml"]);
-    if (page.url !== row.url) throw Error("product location changed");
-    const html = page.buffer.toString("utf8");
-    const proof = extract(html, row, Date.now(), true);
-    const variants = resolve({ ...row, pageMrp: proof }, source).variants;
-    const observation = {
-      name, url: row.url, variants: variants.length, matched: proof.matches.length,
-      explicit: variants.filter(v => v.mrp > 0).length, conflicts: proof.conflicts.length,
-      outcome: proof.outcome, hints: hints(html),
-    };
-    if (name === sample[0]) {
-      const black = variants.filter(v => v.color === "Black" && v.size === "XS");
-      const opt = black[0];
-      if (black.length === 1 && proof.matches.includes(String(opt.id))) {
-        const link = row.url + ".js";
-        const ajax = await read(source, link, ["application/json", "application/javascript", "text/javascript"]);
-        if (ajax.url !== link) throw Error("variant location changed");
-        const doc = JSON.parse(ajax.buffer.toString("utf8"));
-        const matches = doc.variants?.filter(v => v.id === opt.id || v.sku === opt.sku) || [];
-        const item = matches[0];
-        if (doc.id === row.id && matches.length === 1 && item.id === opt.id &&
-            item.sku === opt.sku && item.price === hundredths(opt.sourcePrice, "price", 1e10) &&
-            [doc, item].every(x => !x.currency || x.currency === "INR") &&
-            !row.conditionalPrice && !opt.conditionalPrice) {
-          observation.blackXS = { variant: opt.id, inStock: item.available === true,
-            hasMrp: opt.mrp > 0, retailPaise: quote({
-              currency: "INR", priceMode: "smart99", sourcePrice: opt.sourcePrice,
-            }).sellingPaise };
+    for (const row of items) {
+      if (!usable(row, source) || row.unsupported) {
+        log("OFFICIAL_ITEM", JSON.stringify({ name, result: "identity-review" }));
+        continue;
+      }
+      const page = await read(source, row.url, ["text/html", "application/xhtml+xml"]);
+      if (page.url !== row.url) throw Error("product location changed");
+      const html = page.buffer.toString("utf8");
+      const proof = extract(html, row, Date.now(), true);
+      const variants = resolve({ ...row, pageMrp: proof }, source).variants;
+      const observation = {
+        name, url: row.url, variants: variants.length, matched: proof.matches.length,
+        explicit: variants.filter(v => v.mrp > 0).length, conflicts: proof.conflicts.length,
+        outcome: proof.outcome, hints: hints(html),
+      };
+      if (name === sample[0] && clean(row.name) === target &&
+          items.filter(p => clean(p.name) === target).length === 1) {
+        const black = variants.filter(v => v.color === "Black" && v.size === "XS");
+        const opt = black[0];
+        if (black.length === 1 && proof.matches.includes(String(opt.id))) {
+          const link = row.url + ".js";
+          const ajax = await read(source, link, ["application/json", "application/javascript", "text/javascript"]);
+          if (ajax.url !== link) throw Error("variant location changed");
+          const doc = JSON.parse(ajax.buffer.toString("utf8"));
+          const matches = doc.variants?.filter(v => v.id === opt.id || v.sku === opt.sku) || [];
+          const item = matches[0];
+          if (doc.id === row.id && matches.length === 1 && item.id === opt.id &&
+              item.sku === opt.sku && item.price === hundredths(opt.sourcePrice, "price", 1e10) &&
+              typeof item.available === "boolean" && Array.isArray(item.options) &&
+              item.options.length === 2 && item.options.length === row.optionNames?.length &&
+              row.optionNames.includes("size") && row.optionNames.some(n => /^colou?r$/.test(n)) &&
+              item.options.every((o,i) => o === (row.optionNames[i] === "size" ? "XS" : "Black")) &&
+              [doc, item].every(x => [x.currency, x.currencyCode, x.priceCurrency]
+                .every(c => !c || c === "INR")) &&
+              !row.conditionalPrice && !opt.conditionalPrice) {
+            observation.blackXS = { variant: opt.id, inStock: item.available === true,
+              hasMrp: opt.mrp > 0, retailPaise: quote({
+                currency: "INR", priceMode: "smart99", sourcePrice: opt.sourcePrice,
+              }).sellingPaise };
+          }
         }
       }
+      checked.push(observation);
+      log("OFFICIAL_ITEM", JSON.stringify(observation));
     }
-    checked.push(observation);
-    log("OFFICIAL_ITEM", JSON.stringify(observation));
   }
   return checked;
 }

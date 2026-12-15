@@ -8,6 +8,7 @@ const Product = require("../../models/Product");
 const { getVariantStock } = require("../orderInventory");
 const { getDiscountedPrice } = require("../orderPricing");
 const { loadCheckoutReview } = require("../checkoutReview");
+const { corroborated } = require("../partner/pageMrp");
 const { team, ids, catalogue, leads, hold, transition } = require("./departments");
 const minute = 60000, maxTimeMS = 5000;
 const hash = values => createHash("sha256").update(JSON.stringify(values)).digest("hex");
@@ -55,13 +56,42 @@ function overdue(source, now) {
 function mrpObservation(page, now) {
   if (!["missing", "evidence", "conflict"].includes(page?.outcome) ||
       !Number.isSafeInteger(page.checkedAt) || page.checkedAt <= 0 ||
-      page.checkedAt > +now || page.attemptedAt > page.checkedAt) return null;
+      page.checkedAt > +now ||
+      (page.attemptedAt != null && (!Number.isSafeInteger(page.attemptedAt) ||
+        page.attemptedAt <= 0 || page.attemptedAt > page.checkedAt)) ||
+      (page.expires != null && (!Number.isSafeInteger(page.expires) ||
+        page.expires <= +now || page.expires - page.checkedAt > 86400000))) return null;
   return new Date(page.checkedAt);
+}
+
+// A complete negative result can request help immediately. It cannot
+// supply an MRP, release a listing, or change the supplier's policy.
+function completeMissingPage(row, source, now) {
+  const raw = row.source, page = raw?.pageMrp;
+  const applied = row.applied?.coverage?.evidence;
+  if (!source.mrpRequired || source.paused || source.pendingSync ||
+      row.mrpMissing !== true || row.publicationState !== "blocked" ||
+      row.verificationError || !Array.isArray(applied) || applied.length ||
+      page?.outcome !== "missing" || page.manufacturerChecked !== true ||
+      page.version !== 2 || !mrpObservation(page, now) ||
+      page.attemptedAt !== page.checkedAt || page.retryAfter != null ||
+      typeof page.disclosureKey !== "string" || !page.disclosureKey ||
+      !Array.isArray(page.values) || page.values.length ||
+      !Array.isArray(page.conflicts) || page.conflicts.length ||
+      !Array.isArray(raw.variants) || !Array.isArray(page.matches) ||
+      raw.variants.length !== page.matches.length) return false;
+  try {
+    // Reuse the checkout identity and price binding for every option.
+    return corroborated(raw, source, +now);
+  } catch {
+    return false;
+  }
 }
 
 async function readCatalogue(work, now) {
   const sources = await Connection.find().select(
-    "brand name createdAt syncPrice syncStock interval paused lastSuccess lastStockSync lastPriceSync nextRun repairEnabled failures lastError"
+    "brand name createdAt syncPrice syncStock interval paused lastSuccess lastStockSync lastPriceSync nextRun repairEnabled failures lastError " +
+    "origin platform currency mrpRequired pendingSync"
   ).maxTimeMS(maxTimeMS).lean();
   const connections = new Map(sources.map(c => [String(c._id), c]));
   function issue(code, source) {
@@ -79,17 +109,24 @@ async function readCatalogue(work, now) {
       row.observedAt = source.lastSuccess;
     }
   }
+  const interrupted = new Set();
   const rows = Listing.find({
     discontinued: { $ne: true }, "overrides.unpublish": { $ne: true },
     $or: [{ publicationState: { $in: ["blocked", "approval"] } }, { mrpMissing: true },
       { verificationError: { $gt: "" } }, { problem: { $gt: "" } }],
   }).select("connection problem publicationState mrpMissing lastVerified product verificationError " +
-    "source.pageMrp.outcome source.pageMrp.attemptedAt source.pageMrp.checkedAt source.pageMrp.values source.variants.id")
+    "source.pageMrp source.id source.description source.inventoryUrl source.url source.currency " +
+    "source.variants.id source.variants.sku source.variants.size source.variants.color source.variants.sourcePrice " +
+    "applied.coverage.evidence")
     .sort({ _id: 1 }).maxTimeMS(12000).lean().cursor({ batchSize: 250 });
   for await (const row of rows) {
     const source = connections.get(String(row.connection));
     const code = hold(row);
     if (!source || !code) continue;
+    // A failed check may have moved another missing listing to the source
+    // or conflict team. Do not claim that the brand scan is complete.
+    if (row.mrpMissing && (code === "source" || code === "conflict"))
+      interrupted.add(String(row.connection));
     const group = issue(code, source);
     group.listings.push(String(row._id));
     group.impact++;
@@ -99,7 +136,9 @@ async function readCatalogue(work, now) {
     if (at && at <= now && (!group.observedAt || at < group.observedAt)) group.observedAt = at;
     if (code === "mrp" && (!at || at > now)) group.incomplete = true;
     if (code === "mrp") {
-      group.parts.push(hash([row._id, row.source?.variants?.map(v => v.id), page?.values]));
+      group.completeMissing = group.completeMissing !== false && completeMissingPage(row, source, now);
+      const variants = Array.isArray(row.source?.variants) ? row.source.variants.map(v => v?.id) : [];
+      group.parts.push(hash([row._id, variants, page?.values]));
     }
   }
   for (const row of work.values()) {
@@ -107,7 +146,7 @@ async function readCatalogue(work, now) {
     // Re-baseline legacy MRP counters once, since they included general price syncs.
     row.signature = row.code === "mrp" ? hash(["page-v1", row.listings, row.parts]) :
       hash([row.listings, row.parts]);
-    if (row.incomplete) {
+    if (row.incomplete || (row.code === "mrp" && interrupted.has(row.connection))) {
       row.observedAt = null;
       row.action = "Official page verification is incomplete. Review source coverage and retry permitted checks.";
     }
@@ -269,7 +308,7 @@ function present(row) {
   const { _id: id, role, owner, state, brand, connection, reason, impact, openedAt,
     lastSeen, dueAt, attempts, checks, reopens, escalated, tool, verifiedAt } = row;
   const action = state === "verifying" ? "Verify the affected records again before closing."
-    : state === "evidence" ? "Review the missing variants and connect one verified price list."
+    : state === "evidence" ? "Download the missing variants and match them to one official India MRP list by SKU or variant ID."
     : state === "resolved" ? "Independent check completed." : row.action;
   return { id, ...team(role), owner, state, brand, connection, reason, action, impact,
     openedAt, lastSeen, dueAt, attempts, checks, reopens, escalated, tool, verifiedAt };
@@ -318,4 +357,4 @@ async function metrics(range) {
   return row || { caseOpened: 0, caseVerified: 0, caseReopened: 0, caseEscalated: 0 };
 }
 
-module.exports = { plan, persist, summary, metrics, restore, verifyListing, signals, overdue, mrpObservation };
+module.exports = { plan, persist, summary, metrics, restore, verifyListing, signals, overdue, mrpObservation, completeMissingPage };
