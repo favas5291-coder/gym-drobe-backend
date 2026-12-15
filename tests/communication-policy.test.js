@@ -66,6 +66,8 @@ test("stock and price alerts use saleable units and exact combinations", () => {
   const p = {isActive:true,sizes:["S","M"],colors:["Blue"],variants:{Blue:{S:1,M:0}},
     variantPrices:[{color:"Blue",size:"S",customerUnitAmount:69900},{color:"Blue",size:"M",customerUnitAmount:59900}]};
   assert.deepEqual(snapshot(p,{colour:"Blue"},now),{available:true,price:69900});
+  assert.deepEqual(snapshot({...p,variantPrices:undefined,price:1000,discount:20},{colour:"Blue"},now),
+    {available:true,price:80000});
   assert.deepEqual(snapshot(p,{colour:"Blue",size:"M"},now),{available:false,price:null});
   assert.equal(snapshot({...p,catalogueOnly:true},{},now),null);
   assert.equal(snapshot({...p,offerUntil:+now},{},now),null);

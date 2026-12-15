@@ -1,4 +1,5 @@
 "use strict";
+const { getDiscountedPrice } = require("../orderPricing");
 const { getVariantStock } = require("../orderInventory");
 const { visible } = require("../partner/storeVisibility");
 const Product = require("../../models/Product");
@@ -14,7 +15,7 @@ function watchInput(row) {
 }
 async function products(ids) {
   return Product.find({_id: {$in: ids}, ...visible})
-    .select("_id isActive catalogueOnly offerUntil sizes colors variants availabilityOptions variantPrices stock price delivery.available")
+    .select("_id isActive catalogueOnly offerUntil sizes colors variants availabilityOptions variantPrices stock price discount delivery.available")
     .lean();
 }
 function snapshot(p, w, now) {
@@ -28,7 +29,7 @@ function snapshot(p, w, now) {
   for (const size of sizes) for (const color of colours) {
     const v = p.variantPrices?.find(x => (x.size || "") === (size || "") && (x.color || "") === (color || ""));
     if (p.variantPrices?.length && !v) continue;
-    const value = v?.customerUnitAmount ?? Math.round(p.price * 100);
+    const value = v?.customerUnitAmount ?? Math.round(getDiscountedPrice(p, size, color) * 100);
     if (Number.isSafeInteger(value) && value > 0 &&
         getVariantStock(p,size || null,color || null) > 0) price = Math.min(price,value);
   }
