@@ -7,6 +7,21 @@ const ids = ["communications", "founder", "speed"];
 const valid = (at, now) => at && Number.isFinite(+at) && +at <= +now;
 const late = (at, now) => !valid(at, now) || now - at >= 5 * minute;
 
+// Names here identify fixed groups of successful service requests only.
+// Never log a request path, product, search term or customer identifier.
+function speedDetail(speed) {
+  const summary = speed.failing + " failing checks · " + speed.missed +
+    " overdue · " + (speed.slowApis || 0) + " slow APIs";
+  const groups = (speed.slowGroups || []).filter(row =>
+    ["Product","Search","Catalogue","Quote"].includes(row.name) &&
+    [row.samples,row.p75,row.target].every(Number.isFinite) &&
+    row.samples >= 20 && row.p75 > row.target).slice(0,4);
+  if (!groups.length) return summary;
+  return summary + " · 15 min p75 · " + groups.map(row => row.name + " " +
+    Math.round(row.p75) + " ms vs " + row.target + " ms target (" + row.samples +
+    " requests)").join(" · ");
+}
+
 function assess(now, leases, delivery, speed, uptime = process.uptime()) {
   const services = {};
   for (const id of ids) {
@@ -33,7 +48,7 @@ function assess(now, leases, delivery, speed, uptime = process.uptime()) {
       detail: unknown ? "Check data could not be loaded." :
         id === "communications" ? delivery.pending + " queued · " + delivery.failed + " failed · push " +
           (delivery.pushReady ? "configured" : "not configured") :
-        id === "speed" ? speed.failing + " failing checks · " + speed.missed + " overdue · " + (speed.slowApis || 0) + " slow APIs" :
+        id === "speed" ? speedDetail(speed) :
           "Checks business events, incidents and scheduled reports.",
     };
   }
@@ -73,6 +88,7 @@ function start() {
       // Quiet on healthy runs except for a single redacted health record.
       console.info("Communication and speed checks", Object.fromEntries(
         ids.map(id => [id, services[id].status])));
+      if (services.speed.alert) console.info("Performance monitor review", services.speed.detail);
       for (const attempt of await recover(services))
         console.info("Standby check", attempt);
     }).catch(() => console.warn("Standby checks deferred.")).finally(schedule);
