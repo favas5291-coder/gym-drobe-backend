@@ -48,6 +48,12 @@ function digest(slot, main, supplemental, open, catalogue) {
   if (Number.isInteger(catalogue?.restricted))
     parts.push("Latest catalogue check · " + catalogue.restricted + " restricted, " +
       catalogue.missingMRP + " missing MRP, " + catalogue.soldOut + " sold out.");
+  if (Number.isInteger(catalogue?.withStock) && Number.isInteger(catalogue.unknown))
+    parts.push("Of the paused listings, " + catalogue.withStock + " have reported stock and " +
+      catalogue.unknown + " have unconfirmed stock.");
+  if (Number.isInteger(catalogue?.recovered24h) && Number.isInteger(catalogue.paused24h))
+    parts.push("Last 24 hours · " + catalogue.recovered24h + " listings returned to sale, " +
+      catalogue.paused24h + " paused. Check individual cases for checkout verification.");
   if (main.counts.requests > 0) parts.push(
     "Catalogue API · " + main.counts.requests + " requests, " + main.counts.slowResponses +
       " slow, " + main.counts.serverErrors + " server errors.");
@@ -104,7 +110,13 @@ function caseNote(event, task = {}) {
   const action = resolved ? "Independent verification completed." :
     event.state === "verifying" ? "Independent verification pending." :
     task.action || "Review the department case.";
-  const detail = [task.reason, action, event.owner, "Affected " + event.impact].filter(Boolean);
+  const activation = event.role === "activation" && task.code === "mrp";
+  const brand = activation && typeof task.brand === "string" &&
+    /^[\p{L}\p{M}0-9_.&' ()+-]{1,100}$/u.test(task.brand) ? task.brand : null;
+  const step = activation && event.state === "evidence"
+    ? "Check the missing variants against one official brand price list. A page scan cannot establish an absent MRP."
+    : action;
+  const detail = [brand, task.reason, step, event.owner, "Affected " + event.impact].filter(Boolean);
   return {
     key: ["case", String(event._id)], at: event.at, title: role + " · " + progress,
     body: detail.join(" · "), severity: resolved ? "recovered" : urgent ? "urgent" : "review",

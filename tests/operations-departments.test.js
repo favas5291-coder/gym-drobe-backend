@@ -3,11 +3,11 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { ids, team, hold, catalogue, leads, transition } = require("../utils/operations/departments");
-const { signals, overdue } = require("../utils/operations/dispatch");
+const { signals, overdue, mrpObservation } = require("../utils/operations/dispatch");
 const { measure, changes } = require("../utils/partner/coverage");
 const now = new Date("2026-10-04T00:00:00Z");
 
-test("all 19 leads receive real incident categories with a backup and specialists", () => {
+test("all 20 leads receive real incident categories with a backup and specialists", () => {
   const groups = Object.fromEntries(Object.keys(leads).map(code => [code, [true]]));
   groups.workers = ["finance", "pricing", "inventory", "fulfilment"];
   const duties = Object.fromEntries(Object.keys(leads).map(code => [code, [code, "Check", "health"]]));
@@ -15,7 +15,8 @@ test("all 19 leads receive real incident categories with a backup and specialist
   const check = [...signals({ quality: [true], checkoutDefects: 1, qualityCheckedAt: now }, duties, now).values()];
   const assigned = new Set([...routed, ...check].map(r => r.role));
   assigned.add(catalogue[hold({ publicationState: "approval" })][0]);
-  assert.equal(ids.length, 19);
+  assigned.add(catalogue[hold({ mrpMissing: true })][0]);
+  assert.equal(ids.length, 20);
   assert.deepEqual(assigned, new Set(ids));
   for (const id of ids) {
     const { lead, backup, specialists } = team(id);
@@ -25,6 +26,19 @@ test("all 19 leads receive real incident categories with a backup and specialist
   assert.ok(routed.find(r => r._id === "workers:finance"));
   assert.equal(check[0].role, "checkout");
   assert.equal(transition(null, check[0], now).dueAt - now, 900000);
+});
+
+test("activation only counts completed official checks for the current case", () => {
+  assert.equal(catalogue.mrp[0], "activation");
+  assert.equal(team("activation").backup, team("pricing").lead);
+  for (const outcome of [undefined, "queued", "unrecorded", "failed"])
+    assert.equal(mrpObservation({ outcome, checkedAt: +now }, now), null);
+  for (const outcome of ["missing", "conflict", "evidence"]) {
+    const page = { outcome, checkedAt: +now };
+    assert.deepEqual(mrpObservation(page, now), now);
+    assert.equal(mrpObservation({ ...page, attemptedAt: +now + 1 }, now), null);
+    assert.equal(mrpObservation(page, new Date(+now - 1)), null);
+  }
 });
 
 test("cause routing honours manual exclusion, owner approval and conflicting evidence", () => {

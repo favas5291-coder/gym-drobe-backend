@@ -258,6 +258,7 @@ function resolve(raw, c, now = Date.now()) {
   const policy = c.mrpPolicy;
   const options = raw.variants || [raw];
   const common = amounts(raw).concat(raw.mrpEvidence || []);
+  const explicitProduct = common.length > 0;
   if (raw.currency && raw.currency !== "INR")
     throw Error("Confirm INR pricing");
   if (
@@ -286,8 +287,11 @@ function resolve(raw, c, now = Date.now()) {
       const value = label(v.description);
       if (value) local.push(value);
     }
-    for (const val of local.length ? local : common)
-      add(val, local.length ? "Variant MRP" : "Product MRP");
+    // An explicit product ceiling still applies if a variant also has
+    // a declaration. Description-only labels remain a fallback.
+    for (const val of local) add(val, "Variant MRP");
+    if (explicitProduct || !local.length)
+      for (const val of common) add(val, "Product MRP");
     if (v !== raw && v.id != null)
       add(lookup(c, v.id, true), "Uploaded variant");
     add(lookup(c, raw.id, false), "Uploaded product");

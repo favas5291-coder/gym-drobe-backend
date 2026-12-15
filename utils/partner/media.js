@@ -149,14 +149,11 @@ function complete(row, detail) {
 }
 
 const nextCandidate = new Map();
-async function enrich(source, rows, reader, Listing) {
+async function enrich(source, rows, reader, Listing, { prepare = false } = {}) {
   if (source.platform !== "shopify" || !source.repairEnabled) return;
-  const candidates = rows.filter(
-    (row) =>
-      row.id != null &&
-      Array.isArray(row.colorImages) &&
-      Array.isArray(row.images) &&
-      row.inventoryUrl?.endsWith(".json"),
+  // Product price checks are independent of gallery readiness.
+  const candidates = rows.filter(row =>
+    row.id != null && row.inventoryUrl?.endsWith(".json"),
   );
   if (!candidates.length) return;
   const prior = await Listing.find({
@@ -164,13 +161,22 @@ async function enrich(source, rows, reader, Listing) {
     externalId: { $in: candidates.map((row) => String(row.id)) },
   })
     .select(
-      "externalId source.mediaRevision source.colorImages source.videoUrl source.pageMrp",
+      "externalId source.mediaRevision source.colorImages source.videoUrl source.pageMrp" +
+        (prepare ? " prepared.raw.pageMrp" : ""),
     )
     .lean();
-  const cache = new Map(prior.map((r) => [r.externalId, r.source]));
+  const cache = new Map(prior.map(r => {
+    const draft = prepare && r.prepared?.raw?.pageMrp;
+    const live = r.source?.pageMrp;
+    // A private preview must rotate past its previous probes, yet never
+    // feed unpublished evidence into a live sync or checkout.
+    const useDraft = draft && draft.attemptedAt > (live?.attemptedAt || live?.checkedAt || 0);
+    return [String(r.externalId), useDraft ? { ...r.source, pageMrp: draft } : r.source];
+  }));
   await require("./pageMrp").enrichPrices(source, candidates, reader, cache);
   const pending = [];
   for (const row of candidates) {
+    if (!Array.isArray(row.colorImages) || !Array.isArray(row.images)) continue;
     if (row.sitemapProduct && row.mediaRevision) continue;
     const saved = cache.get(String(row.id));
     if (

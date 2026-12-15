@@ -34,6 +34,19 @@ test("one digest per IST slot includes the monthly or weekly review without a du
   assert.match(note.body, /5 department cases/);
 });
 
+test("private activation notes separate stock and evidence from recovery and omit unsafe inputs", () => {
+  const slot = { key: "test", h: 8, at: now, extra: [] };
+  const note = digest(slot, summary(), [], 1, { restricted: 3, missingMRP: 2, soldOut: 1,
+    withStock: 1, unknown: 1, recovered24h: 0, paused24h: 3 });
+  assert.match(note.body, /1 have reported stock/);
+  assert.match(note.body, /0 listings returned to sale/);
+  const event = { role: "activation", at: now, state: "evidence", impact: 2 };
+  const issue = caseNote(event, { code: "mrp", brand: "Coitonic" });
+  assert.match(issue.body, /Coitonic.*official brand price list/);
+  assert.equal(issue.severity, "review");
+  assert.doesNotMatch(caseNote(event, { code: "mrp", brand: "PRIVATE@invalid" }).body, /PRIVATE/);
+});
+
 test("order notes exclude demo orders, personal and payment identifiers, and repeated writes", () => {
   const original = orderNote(order);
   assert.equal(orderNote({ ...order, metadata: { demo: true } }), null);

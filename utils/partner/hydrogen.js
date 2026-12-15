@@ -299,6 +299,14 @@ function decode(html, url, source) {
   row.sitemapProduct = true;
   row.offerPage = true;
   row.hydrogen = true;
+  // This page has just been checked. Record the observation only. Shopify
+  // declarations retain their original product/variant scope in mrpEvidence.
+  // Never turn the public offer into page evidence or a price ceiling.
+  row.pageMrp = {
+    attemptedAt: Date.now(), checkedAt: Date.now(),
+    outcome: declared.length || row.variants.some(v => v.mrpEvidence?.length)
+      ? "evidence" : "missing",
+  };
   // Only corroborate a common price when ALL variants actually carry it.
   // Neither this nor compare-at is evidence of MRP or permission to buy.
   if (

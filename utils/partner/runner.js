@@ -77,6 +77,7 @@ async function auditSources(stopping) {
       products: 0,
       explicit: 0,
       pageOutcomes: { missing: 0, failed: 0, evidence: 0, conflict: 0, unrecorded: 0 },
+      officialPages: { eligible: 0, cachedWithoutOutcome: 0, checked: 0, otherAdapter: 0, identityNeeded: 0 },
       mainHolds: {},
       variants: 0,
       verifiedVariants: 0,
@@ -102,6 +103,12 @@ async function auditSources(stopping) {
       const raw = item.source;
       count.products++;
       const outcome = raw?.pageMrp?.outcome;
+      if (raw?.hydrogen) count.officialPages.otherAdapter++;
+      else if (raw && require("./pageMrp").usable(raw, c)) {
+        count.officialPages.eligible++;
+        if (raw.pageMrp && !outcome) count.officialPages.cachedWithoutOutcome++;
+        if (raw.pageMrp?.manufacturerChecked && raw.pageMrp?.checkedAt) count.officialPages.checked++;
+      } else count.officialPages.identityNeeded++;
       count.pageOutcomes[Object.hasOwn(count.pageOutcomes, outcome) ? outcome : "unrecorded"]++;
       const code = require("../operations/departments").hold(item) || (item.publicationState === "published"
         ? "published" : "other");
