@@ -52,11 +52,12 @@ assert.deepEqual(
   lavender ? ["EML2292103", "Lavender", "M", true, 1099] : ["DWFT1640303", "Grey", "M", true, 699],
 );
 const productPath = "/products/" + item.handle;
+let extraProduct;
 async function reader(_, url) {
   const path = new URL(url, origin).pathname;
   let data;
   if (path === "/robots.txt") data = "User-agent: *\nAllow: /";
-  else if (path === "/products.json") data = { products: [item] };
+  else if (path === "/products.json") data = { products: extraProduct ? [item, extraProduct] : [item] };
   else if (path === productPath) data = lavender ? lavender.page() : "<html></html>";
   else if (path === productPath + ".json")
     data = {
@@ -171,12 +172,41 @@ async function run() {
     );
     return data.product;
   }
-  async function sync() {
-    const id = (await enqueue(source._id, "sync"))._id;
+  const handlers = new Map();
+  require("../../routes/repairRoutes")(
+    { post(path, fn) { handlers.set(path, fn); } }, fn => fn, message => Error(message),
+  );
+  async function sync({ activatedVariants } = {}) {
+    let id;
+    if (activatedVariants == null) id = (await enqueue(source._id, "sync"))._id;
+    else {
+      const activate = () => handlers.get("/repair/activate")({
+        body: { source: String(source._id), revision: source.configurationRevision },
+        user: { _id: supplier },
+      });
+      const queued = await activate();
+      const duplicate = await activate();
+      assert.equal(queued.joined, false);
+      assert.equal(duplicate.joined, true);
+      assert.equal(String(queued.job), String(duplicate.job));
+      id = queued.job;
+      // Simulate a new supplier listing discovered during live activation.
+      extraProduct = {
+        ...item, id: 9998, handle: "unapproved", title: "Unapproved test leggings",
+        variants: [{ ...item.variants[0], product_id: 9998, id: 9999, sku: "UNAPPROVED" }],
+      };
+    }
     for (let i = 0; i < 25; i++) {
       const job = await Job.findById(id);
       if (!job.active) {
         assert.equal(job.failed, 0, job.issues.join(", "));
+        if (activatedVariants != null) {
+          extraProduct = undefined;
+          assert.equal(job.mode, "activate");
+          assert.equal(job.activatedVariants, activatedVariants, JSON.stringify(job));
+          assert.equal(job.outOfScope, 1, JSON.stringify(job));
+          assert.equal(await Listing.countDocuments({ connection: source._id }), 1);
+        }
         const row = await Listing.findOne({ connection: source._id }).lean();
         assert.ok(row?.product, row?.problem || job.issues.join(", "));
         assert.equal(row.externalId, String(productId));
@@ -195,10 +225,6 @@ async function run() {
   });
   // Use the same importer handler, persisted supplier rules, populated
   // products and recovery events as the administrator's review.
-  const handlers = new Map();
-  require("../../routes/repairRoutes")(
-    { post(path, fn) { handlers.set(path, fn); } }, fn => fn, message => Error(message),
-  );
   const readiness = async (mrps = "") => {
     const plan = await handlers.get("/repair/preview")({
       body: { source: source._id, mrps }, user: { _id: supplier },

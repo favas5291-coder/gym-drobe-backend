@@ -84,4 +84,4 @@ function transition(wasOrderable, current, mayRecover) {
   if (wasOrderable && !available) return "purchase-paused";
   if (!wasOrderable && available && mayRecover) return "purchase-recovered";
 }
-module.exports = { identities, reconcileStock, orderable, transition };
+module.exports = { identities, reconcileStock, orderable, transition, stockAt, tuple };

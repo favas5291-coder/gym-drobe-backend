@@ -8,6 +8,7 @@ const { secureUrl } = require("../utils/partner/access");
 const mrp = require("../utils/partner/mrp");
 const feed = require("../utils/partner/mrpFeed");
 const { canonicalUrl } = require("../utils/partner/identity");
+const { validGtin } = require("../utils/marketing/feed");
 
 const hash = (token) => createHash("sha256").update(token).digest("hex");
 const day = 86400000;
@@ -67,6 +68,20 @@ async function missing(source, listings, report) {
     duplicates = new Set();
   const identity = (id) => mrp.shopifyId(id, "ProductVariant", source.platform);
   const productId = (id) => mrp.shopifyId(id, "Product", source.platform);
+  const barcodeCounts = report?.barcodes ? new Map() : null;
+  const barcodeText = value => typeof value === "string" || Number.isSafeInteger(value)
+    ? String(value).trim() : "";
+  // Use the same identifier precedence as the incoming supplier feed. Never
+  // copy a parent identifier onto its sizes or trust conflicting aliases.
+  const barcode = (v) => {
+    const value = v.barcode ?? v.gtin ?? v.ean;
+    if (value == null || value === "") return;
+    const code = barcodeText(value);
+    if (validGtin(code) && !/^0+$/.test(code) &&
+        [v.barcode, v.gtin, v.ean].every(x => x == null || x === "" || barcodeText(x) === code))
+      return code;
+    return "";
+  };
   const exclude = (count = 1) => {
     if (report) report.excluded += count;
   };
@@ -83,6 +98,15 @@ async function missing(source, listings, report) {
         raw.variants?.length === 0) {
       if (report) report.incomplete++;
       continue;
+    }
+    // Check collisions against the whole catalogue, including options with
+    // an existing MRP that will never appear in this request.
+    if (barcodeCounts) for (const v of raw.variants || [raw]) {
+      // GTIN-12 and zero-padded GTIN-14 can refer to the same item.
+      // Compare these for collisions only. Export the exact source string.
+      const codes = new Set([v?.barcode, v?.gtin, v?.ean]
+        .map(barcodeText).filter(validGtin).map(code => code.padStart(14, "0")));
+      for (const code of codes) barcodeCounts.set(code, (barcodeCounts.get(code) || 0) + 1);
     }
     for (const v of raw.variants || []) {
       if (!v?.id) continue;
@@ -146,6 +170,7 @@ async function missing(source, listings, report) {
       variants.push({
         key: resolved.variants ? id : "v_undefined",
         sku: clean(v.sku),
+        ...(barcodeCounts ? { barcode: barcode(v) } : {}),
         color,
         ...(photos.get(color) ? { image: photos.get(color) } : {}),
         size,
@@ -163,6 +188,7 @@ async function missing(source, listings, report) {
   }
   for (const row of rows)
     row.variants = row.variants.filter((v) => {
+      if (v.barcode && barcodeCounts.get(v.barcode.padStart(14, "0")) !== 1) v.barcode = "";
       if (!duplicateProducts.has(productId(row.key.slice(2))) &&
           (v.key === "v_undefined" || !duplicates.has(identity(v.key.slice(2)))))
         return true;
@@ -222,7 +248,8 @@ function admin(router, handle, bad) {
       if (!source) throw bad("Choose a connected brand.");
       if (source.currency && source.currency !== "INR")
         throw bad("Verify the brand's INR catalogue first.");
-      const report = { excluded: 0, incomplete: 0 };
+      // Older importer versions require the original ten-column schema.
+      const report = { excluded: 0, incomplete: 0, barcodes: req.query?.barcodes === "1" };
       const rows = await requestedRows(source, bad, report);
       return require("../utils/partner/missingEvidence").packet(source, rows, report);
     }),

@@ -9,6 +9,7 @@ const { getVariantStock } = require("../orderInventory");
 const { getDiscountedPrice } = require("../orderPricing");
 const { loadCheckoutReview } = require("../checkoutReview");
 const { corroborated } = require("../partner/pageMrp");
+const { activeJobs, delayReason } = require("../partner/refreshHealth");
 const { team, ids, catalogue, leads, hold, transition } = require("./departments");
 const minute = 60000, maxTimeMS = 5000;
 const hash = values => createHash("sha256").update(JSON.stringify(values)).digest("hex");
@@ -91,7 +92,7 @@ function completeMissingPage(row, source, now) {
 async function readCatalogue(work, now) {
   const sources = await Connection.find().select(
     "brand name createdAt syncPrice syncStock interval paused lastSuccess lastStockSync lastPriceSync nextRun repairEnabled failures lastError " +
-    "origin platform currency mrpRequired pendingSync"
+    "origin platform currency mrpRequired pendingSync awaitingPublication"
   ).maxTimeMS(maxTimeMS).lean();
   const connections = new Map(sources.map(c => [String(c._id), c]));
   function issue(code, source) {
@@ -102,12 +103,25 @@ async function readCatalogue(work, now) {
       parts: [] });
     return work.get(id);
   }
-  for (const source of sources) {
-    if (overdue(source, now)) {
-      const row = issue("delayed", source);
-      row.impact = 1;
-      row.observedAt = source.lastSuccess;
-    }
+  const late = sources.filter(source => overdue(source, now));
+  const jobs = late.length ? await activeJobs() : null;
+  for (const source of late) {
+    const row = issue("delayed", source);
+    row.impact = 1;
+    row.observedAt = source.lastSuccess;
+    const job = jobs.get(String(source._id));
+    const reason = delayReason(source, job, true, now);
+    // Stable guidance avoids a new incident event on every page.
+    row.action = {
+      scanning: "Recent pages received. Allow the scan to finish and verify the next complete refresh.",
+      retrying: "Check the outcome of the scheduled retry before restarting this scan.",
+      failed: "Review the connection error and the next permitted retry.",
+      scheduled: "Publication review is pending. Check the next scheduled refresh.",
+      stalled: "Inspect the stalled job and verify automatic recovery from its existing checkpoint.",
+    }[reason] || row.action;
+    // Skip redundant recovery reads for occupied schedules. restore() still
+    // checks for newly started jobs inside the transaction before any write.
+    source.activeScan = !!job;
   }
   const interrupted = new Set();
   const rows = Listing.find({
@@ -160,7 +174,7 @@ async function readCatalogue(work, now) {
 // time or overlap an active reader. The normal worker still revalidates
 // permissions, source identity, inventory, ceilings and publication policy.
 async function restore(source, now, session) {
-  if (!source?.repairEnabled || !source.lastSuccess || source.nextRun || source.paused ||
+  if (!source?.repairEnabled || source.activeScan || !source.lastSuccess || source.nextRun || source.paused ||
       source.failures !== 0 || source.lastError || !source.interval ||
       now - source.lastSuccess < (source.interval + 2) * minute ||
       process.env.GYMDROBE_SUPERVISOR_REPAIR === "false") return false;

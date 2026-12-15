@@ -38,6 +38,7 @@ test("public previews, drafts, stock and saved variant evidence are independent"
   const result = await state.report(empty);
   assert.equal(result.visible, 3);
   assert.equal(result.shoppable, 1);
+  assert.equal(result.shoppableVariants, null); // Missing live price projection.
   assert.equal(result.inStockRestricted, 1);
   assert.equal(result.paused, 1);
   assert.equal(result.soldOut, 1);
@@ -52,6 +53,25 @@ test("public previews, drafts, stock and saved variant evidence are independent"
   assert.equal(result.nextCheck, "2026-12-15T00:01:00.000Z");
   assert.deepEqual(result.recovered, { today: 0, week: 0, month: 0 });
   assert.equal(pending.source.variants[0].mrp, undefined);
+});
+test("counts unique priced selections, excluding holds, used allowances and sold-out sizes", async () => {
+  const state = start(source, now);
+  for (const mode of ["active", "preview"]) {
+    const row = listing(1, mode);
+    Object.assign(row.product, {
+      stock: 8, variants: {Red: {S: 4, M: 0}, Blue: {M: 2, L: 2}},
+      availabilityOptions: [
+        {color: "Blue", size: "S", available: true, remaining: 1},
+        {color: "Blue", size: "M", available: true, remaining: 0},
+      ],
+      variantPrices: [["Red", "S"], ["Red", "M"], ["Blue", "S"], ["Blue", "M"], ["Red", "S"]]
+        .map(([color, size]) => ({color, size, customerUnitAmount: 79900})),
+    });
+    state.add(row);
+  }
+  const result = await state.report(empty);
+  assert.equal(result.shoppableVariants, 2);
+  assert.equal(result.shoppable, 1);
 });
 test("unpublished, broken links and archived records cannot inflate visible or shoppable counts", async () => {
   const state = start({ ...source, awaitingPublication: true }, now);
@@ -87,7 +107,7 @@ test("recoveries count unique listings across Indian calendar boundaries and use
   assert.equal(result.recovered.week, 2);
 });
 test("active report streams large and small catalogues without collecting product details", async () => {
-  for (const count of [90, 1000, 10000]) {
+  for (const count of [90, 100, 1000, 10000]) {
     const state = start(source, now);
     for (let i = 1; i <= count; i++) state.add(listing(i));
     const result = await state.report(empty);

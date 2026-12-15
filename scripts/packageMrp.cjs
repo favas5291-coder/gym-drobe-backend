@@ -17,15 +17,21 @@ function identifiers(csv) {
   });
   if (
     data.errors.length ||
+    Object.keys(data.meta.renamedHeaders || {}).length ||
     !data.meta.fields.includes("Product ID") ||
     !data.meta.fields.includes("Variant ID") ||
+    !data.meta.fields.includes("MRP") ||
     data.data.length > 50000
   )
     throw Error(
       "Use the GymDrobe supplier CSV template, with up to 50,000 rows.",
     );
   const keys = new Map();
+  const variants = new Set();
   for (const row of data.data) {
+    const variant = row["Variant ID"]?.trim();
+    if (variant && variants.has(variant)) throw Error("Duplicate variant ID in template.");
+    if (variant) variants.add(variant);
     for (const type of ["SKU", "Barcode"]) {
       const value = row[type]?.trim().toUpperCase();
       if (!value) continue;

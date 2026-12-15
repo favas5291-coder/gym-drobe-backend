@@ -125,6 +125,18 @@ test("reject malformed results, hidden reservations, stale variant substitutions
   }
 });
 
+test("a stock probe skips unavailable sizes and consumed single-unit allowances", () => {
+  const {sampleOption} = require("../scripts/qa/live-checkout.cjs");
+  const p = {_id: "cap", colors: ["Blue", "Red"], stock: 0, availabilityOptions: [
+    {color:"Blue", size:"", available:true, remaining:0},
+    {color:"Red", size:"", available:true, remaining:1},
+  ]};
+  assert.equal(sampleOption(p).selectedColor, "Red");
+  p.availabilityOptions[1].remaining = 0;
+  assert.equal(sampleOption(p), null);
+  assert.equal(sampleOption({_id:"shirt", sizes:["S", "M"], stock:1,
+    variants:{S:0, M:1}}).selectedSize, "M");
+});
 test("browser permits only the preview POST for one item at the test PIN and prefers the cap", () => {
   const cap = {_id: "6b1e3ab16d59792a103b2b08", price: 499, stockStatus: "in-stock"};
   assert.equal(chooseProduct([{...cap, _id: productId}, cap]), cap);

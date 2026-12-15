@@ -1,6 +1,7 @@
 "use strict";
 
-const { Operator, Listing, Connection, Job } = require("../../models/PartnerImport");
+const { Operator, Listing, Connection } = require("../../models/PartnerImport");
+const { activeJobs, delayReason } = require("./refreshHealth");
 const Product = require("../../models/Product");
 
 const last = new Map();
@@ -15,21 +16,28 @@ async function pulse(name, worked = false, error = false) {
   last.set(name, error ? null : now);
 }
 
-function state(role, operator, brands, stalled, now) {
+function state(role, operator, brands, jobs, now) {
   const stock = role === "inventory";
   const enabled = brands.filter(b => !b.paused && b.interval && (stock ? b.syncStock : b.syncPrice));
   const successful = enabled.map(b => b[stock ? "lastStockSync" : "lastPriceSync"]).filter(Boolean);
-  const delayed = enabled.filter(b =>
-    b.failures || b.lastError || (b.nextRun && now - b.nextRun > 90000) ||
-    (b[stock ? "lastStockSync" : "lastPriceSync"] &&
-      now - b[stock ? "lastStockSync" : "lastPriceSync"] > b.interval * 60000 + 120000));
+  const delays = {};
+  let delayed = 0;
+  for (const b of enabled) {
+    const checked = b[stock ? "lastStockSync" : "lastPriceSync"] || b.createdAt;
+    const overdue = (b.nextRun && now - b.nextRun > 90000) ||
+      (checked && now - checked > b.interval * 60000 + 120000);
+    const reason = delayReason(b, jobs.get(String(b._id)), overdue, now);
+    if (!reason) continue;
+    delays[reason] = (delays[reason] || 0) + 1;
+    delayed++;
+  }
   let status = "Active";
   if (!enabled.length) status = "Off";
   else if (!operator?.heartbeat || now - operator.heartbeat > 90000) status = "No recent signal";
   else if (operator.errorAt && (!operator.recoveredAt || operator.errorAt > operator.recoveredAt)) status = "Retrying";
-  else if (stalled || delayed.length) status = "Delayed";
+  else if (delayed) status = "Delayed";
   else if (successful.length < enabled.length) status = "Checking";
-  return { status, brands: enabled.length, delayed: delayed.length,
+  return { status, brands: enabled.length, delayed, delays,
     heartbeat: operator?.heartbeat || null, lastWork: operator?.lastWork || null,
     lastCheck: successful.length ? new Date(Math.max(...successful)) : null };
 }
@@ -37,13 +45,10 @@ function state(role, operator, brands, stalled, now) {
 async function overview(now = Date.now()) {
   const sum = (condition) => ({ $sum: { $cond: [condition, 1, 0] } });
   const since = new Date(Math.floor((now + 19800000) / 86400000) * 86400000 - 19800000);
-  const [operators, brands, stalled, totals] = await Promise.all([
+  const [operators, brands, jobs, totals] = await Promise.all([
     Operator.find().lean(),
-    Connection.find().select("paused interval syncPrice syncStock lastStockSync lastPriceSync nextRun failures lastError").lean(),
-    Job.exists({active:true, $or:[
-      {status:"running", leaseUntil:{$lt:new Date(now-60000)}},
-      {status:{$in:["queued","partial"]}, due:{$lt:new Date(now-90000)}},
-    ]}),
+    Connection.find().select("paused interval syncPrice syncStock createdAt awaitingPublication lastStockSync lastPriceSync nextRun failures lastError").lean(),
+    activeJobs(),
     Listing.aggregate([
       { $lookup: { from: Product.collection.name, localField:"product", foreignField:"_id", as:"items",
         pipeline:[{$project:{ partnerListing:1, partnerArchived:1, isActive:1, catalogueOnly:1, "previewStatus.retailUntil":1, "previewStatus.estimateUntil":1, stockStatus:1, offerUntil:1, price:1 }}] } },
@@ -76,7 +81,7 @@ async function overview(now = Date.now()) {
       { $project:{_id:0} },
     ]),
   ]);
-  const role = name => state(name, operators.find(o=>o._id===name), brands, stalled, now);
+  const role = name => state(name, operators.find(o=>o._id===name), brands, jobs, now);
   return { inventory:role("inventory"), pricing:role("pricing"), counts:totals[0] || {}, asOf:new Date(now) };
 }
 module.exports = { pulse, overview, state };

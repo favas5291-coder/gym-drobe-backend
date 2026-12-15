@@ -45,6 +45,24 @@ test("private rescans rotate, but prepared results cannot replace a live check",
   await enrich(source, [row(2)], read(calls), Listing);
   assert.deepEqual(calls, [row(3).url, row(2).url]);
 });
+test("activation uses a newer preview finding only as a hint to revisit the approved official page", async () => {
+  const approved = row(2), waiting = row(3), blocked = row(4);
+  const entries = [approved, waiting, blocked].map(item => {
+    const saved = extract("", item, Date.now() - 10000);
+    if (item === blocked) saved.retryAfter = Date.now() + 60000;
+    const draft = { ...extract("", item), outcome: item === waiting ? "missing" : "evidence",
+      values: item === waiting ? [] : [[String(item.variants[0].id), 999]] };
+    return { externalId: String(item.id), source: { pageMrp: saved },
+      prepared: { raw: { pageMrp: draft } } };
+  });
+  const Listing = { find: () => ({ select: () => ({ lean: async () => entries }) }) };
+  const calls = [];
+  await enrich(source, [approved, waiting, blocked, row(5)], read(calls), Listing, { activate: true });
+  assert.deepEqual(calls, [approved.url]);
+  assert.equal(approved.pageMrp.outcome, "missing");
+  assert.deepEqual(approved.pageMrp.values, []);
+  assert.equal(readCache(approved, source), undefined);
+});
 test("limited probes reserve room for new products and respect the retry window on price changes", async () => {
   const rows = [1, 2, 3, 4, 5].map(row);
   const cache = new Map(rows.slice(0, 3).map(item => {

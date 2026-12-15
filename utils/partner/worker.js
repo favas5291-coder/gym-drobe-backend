@@ -12,6 +12,7 @@ const {
 const Product = require("../../models/Product");
 const Supplier = require("../../models/Supplier");
 const adapters = require("./adapters");
+const activation = require("./activation");
 const { batchEnd, loadBatch } = require("./batch");
 const { identities, reconcileStock, orderable, transition } = require("./variantLedger");
 const { normalized, plain } = require("./product");
@@ -79,6 +80,9 @@ function isReady(supplier) {
 }
 async function applyItem(raw, source, job, session, batch, entry) {
   const { id, canonical, identityKeys, listing } = entry;
+  if (job.mode === "activate" &&
+      !activation.inScope(source, entry, batch.products.get(String(listing?.product))))
+    return "outOfScope";
   if (
     job.mode === "retry" &&
     !(await Listing.exists({
@@ -113,8 +117,10 @@ async function applyItem(raw, source, job, session, batch, entry) {
     batch.pending.push(row);
     return "updated";
   }
-  if (source.repairEnabled || job.mode === "publish") row.prepared = undefined;
-  else if (row.prepared) {
+  // Keep private previews intact during activation. Only fresh inputs count.
+  if (job.mode !== "activate" && (source.repairEnabled || job.mode === "publish"))
+    row.prepared = undefined;
+  else if (job.mode !== "activate" && row.prepared) {
     // Old adapters omitted secondary labels. Keep only those labels across
     // scans when the current variant ID still matches, never stale price or stock.
     const labels = new Map(
@@ -144,7 +150,8 @@ async function applyItem(raw, source, job, session, batch, entry) {
       throw Error("Confirm the missing link to the original product.");
     row.product = product._id;
   }
-  if ((job.remaining && product?.isActive) || (job.activeOnly && !product?.isActive))
+  if ((job.remaining && product?.isActive) ||
+      (job.activeOnly && job.mode !== "activate" && !product?.isActive))
     return "outOfScope";
   if (product && (!product.partnerListing?.equals(row._id) ||
       !product.supplier?.equals(source.supplier))) {
@@ -241,6 +248,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
     row.overrides?.price == null &&
     row.applied?.fields &&
     PRICE.some((k) => !same(product.get(k), row.applied.fields[k]));
+  if (job.mode === "activate" && editedPrice) return "outOfScope";
   const updatePrice = source.syncPrice && !editedPrice;
   const canRelease = updatePrice && row.overrides?.price == null &&
     !batch.supplier?.marketplaceAccount && isReady(batch.supplier) &&
@@ -353,6 +361,9 @@ async function applyItem(raw, source, job, session, batch, entry) {
   // Keep full inventory observations and MRP coverage in the importer.
   // Only the public product receives the covered, orderable subset.
   const allFields = fields;
+  const coverage = require("./coverage");
+  const priorOptions = job.mode === "activate" && wasOrderable
+    ? coverage.measure(raw, allFields.variantPrices, product) : undefined;
   if (subset) fields = subset;
   const managed = {};
   for (const [key, value] of Object.entries(fields)) {
@@ -556,8 +567,14 @@ async function applyItem(raw, source, job, session, batch, entry) {
     connection: source._id, job: job._id, listing: row._id,
     type: issue.type, message: plain(raw.name) + " · " + issue.message,
   });
-  const coverage = require("./coverage");
   const measured = coverage.measure(raw, allFields.variantPrices, product);
+  if (job.mode === "activate" && orderable(product)) {
+    // Count real changes to orderable selections, including partial releases
+    // on a product that was already active. Evidence alone never counts.
+    job.activatedVariants += wasOrderable
+      ? coverage.changes(priorOptions, measured)?.optionsEnabled || 0
+      : measured?.eligible.length ?? (raw.variants?.length ? 0 : 1);
+  }
   const delta = coverage.changes(row.applied?.coverage, measured);
   if (delta) batch.events.push({
     connection: source._id, job: job._id, listing: row._id,
@@ -646,6 +663,16 @@ async function processJob(job, reader, role) {
     });
     return;
   }
+  if (job.mode === "activate") {
+    const issue = activation.restriction(source, job.observedRevision);
+    if (issue || !await readySupplier(source.supplier)) {
+      await Job.updateOne(fence(job), { $set: {
+        active: false, status: "needs-review", staged: null, lease: null, leaseUntil: null,
+        scanError: issue || "Confirm supplier readiness before activation.",
+      } });
+      return;
+    }
+  }
   if (job.mode === "prepare" && !source.platform)
     throw Error("Connect the brand before verifying prices.");
   if (job.mode === "prepare") {
@@ -729,6 +756,7 @@ async function processJob(job, reader, role) {
     );
     if (!job.existingOnly) await require("./media").enrich(source, data.rows, reader, Listing, {
       prepare: job.mode === "prepare",
+      activate: job.mode === "activate",
     });
     if (
       !job.discovered &&
@@ -788,6 +816,19 @@ async function processJob(job, reader, role) {
           .session(session);
         if (!locked) throw Error("Lease expired.");
         const batch = await loadBatch(rows, source, locked.mode, session);
+        // A settings edit may land while the network read is in progress.
+        // Discard the page rather than applying it under different terms.
+        if (locked.mode === "activate" && (!isReady(batch.supplier) ||
+            !await Connection.exists({
+              _id: source._id, configurationRevision: locked.observedRevision,
+              paused: { $ne: true },
+            }).session(session))) {
+          await Job.updateOne(fence(job), { $set: {
+            active: false, status: "needs-review", staged: null, lease: null, leaseUntil: null,
+            scanError: "Supplier or brand settings changed. Review the connection and retry.",
+          } }, { session });
+          return 0;
+        }
         for (const [index, item] of rows.entries()) {
           const entry = batch.entries[index];
           const outcome = await applyItem(item, source, locked, session, batch, entry);
@@ -875,11 +916,15 @@ async function processJob(job, reader, role) {
         );
         if (!update.modifiedCount) throw Error("Lease expired.");
         if (repeated) return;
-        await Listing.updateOne(
-          { connection: source._id, externalId: identity },
+        const held = await Listing.updateOne(
+          { ...(job.mode === "activate" ? activation.scope(source._id) :
+            { connection: source._id }), externalId: identity },
           { $set: { verificationError: message } },
           { session },
         );
+        // Malformed rows outside the approved catalogue can be reported on
+        // this job but must never become candidates for an import retry.
+        if (job.mode === "activate" && !held.matchedCount) return;
         const digest = crypto
           .createHash("sha256")
           .update(message)
@@ -954,16 +999,19 @@ async function processJob(job, reader, role) {
       !current.sourceEtag &&
       current.expected !== 0);
   await mongoose.connection.transaction(async (session) => {
-    const catalogue = ["publish","import"].includes(current.mode)
+    const catalogue = ["publish","import","activate"].includes(current.mode)
       ? await require("./publication").snapshot(source._id, session)
       : null;
-    const stillWaiting = current.mode === "publish" && !current.published &&
-      catalogue?.waiting > 0;
+    const noTargets = current.mode === "activate" &&
+      current.discovered === current.outOfScope;
+    const stillWaiting = noTargets || current.mode === "publish" &&
+      !current.published && catalogue?.waiting > 0;
     const done = await Job.updateOne(
       fence(job),
       {
         $set: {
           ...(catalogue ? { catalogue } : {}),
+          ...(noTargets ? { scanError: "No approved linked storefront listings matched this check." } : {}),
           status: partial
             ? "partial"
             : current.failed || current.review || stillWaiting

@@ -199,7 +199,7 @@ async function preview(input, bad) {
   })
     .sort({ _id: 1 })
     .select(
-      "connection product source.name source.id source.url source.sku source.barcode source.description source.mrpEvidence source.regularPrice source.saleStart source.saleEnd source.variants source.currency source.mrp source.supplierCost source.sourcePrice externalId problem verificationError discontinued overrides applied.fields.price applied.fields.discount applied.fields.variantPrices",
+      "connection product source.name source.id source.url source.inventoryUrl source.pageMrp source.sku source.barcode source.gtin source.ean source.description source.mrpEvidence source.regularPrice source.saleStart source.saleEnd source.variants source.currency source.mrp source.supplierCost source.sourcePrice externalId problem verificationError discontinued overrides applied.fields.price applied.fields.discount applied.fields.variantPrices",
     )
     .populate("product", "price discount variantPrices")
     .lean()
@@ -287,6 +287,28 @@ async function preview(input, bad) {
   };
 }
 module.exports = function pricingRoutes(r, handle, bad) {
+  r.get(
+    "/pricing/evidence/:listing",
+    (req, res, next) => {
+      res.set("Cache-Control", "private, no-store");
+      next();
+    },
+    handle(async (req) => {
+      if (!mongoose.isObjectIdOrHexString(req.params.listing))
+        throw bad("Choose a valid product listing.");
+      const row = await Listing.findById(req.params.listing)
+        .select("connection source externalId canonical lastVerified verificationError")
+        .lean();
+      if (!row) throw bad("Product listing no longer available.");
+      const source = await Connection.findById(row.connection)
+        .select("origin currency platform interval mrpPolicy verifiedMrps")
+        .lean();
+      if (!source) throw bad("Brand connection no longer available.");
+      // No job or draft. Read only the saved supplier book, if still fresh.
+      await require("../utils/partner/mrpFeed").attach(source);
+      return require("../utils/partner/evidenceLog").report(row, source);
+    }),
+  );
   r.post(
     "/pricing/preview",
     handle(async (req) => (await preview(req.body, bad)).preview),

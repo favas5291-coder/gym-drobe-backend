@@ -1,6 +1,7 @@
 "use strict";
 const mrp = require("../utils/partner/mrp");
 const publication = require("../utils/partner/publication");
+const activation = require("../utils/partner/activation");
 const feed = require("../utils/partner/mrpFeed");
 const mongoose = require("mongoose");
 const { createHash } = require("node:crypto");
@@ -141,7 +142,7 @@ async function plan(req, bad, session = null) {
     .populate({
       path: "product",
       select:
-        "price isActive catalogueOnly previewStatus.pending stockStatus stock availabilityOptions.available availabilityOptions.remaining variantPrices.size variantPrices.color variantPrices.customerUnitAmount +partnerListing +partnerArchived",
+        "price isActive catalogueOnly previewStatus.pending stockStatus stock variants availabilityOptions.color availabilityOptions.size availabilityOptions.available availabilityOptions.remaining variantPrices.size variantPrices.color variantPrices.customerUnitAmount +partnerListing +partnerArchived",
       options: { session },
       retainNullValues: true,
       transform: (doc, id) => doc || { _id: id, missing: true },
@@ -408,6 +409,54 @@ async function plan(req, bad, session = null) {
   };
 }
 module.exports = (r, handle, bad) => {
+  // Unlike /repair/apply this action cannot grant an approval, apply a
+  // proposed source, or publish a new listing. The worker reads live policy.
+  r.post(
+    "/repair/activate",
+    handle(async (req) => {
+      const { source: id, revision } = req.body || {};
+      if (typeof id !== "string" || !/^[a-f\d]{24}$/i.test(id) ||
+          !Number.isSafeInteger(revision) || revision < 0 ||
+          Object.keys(req.body).some(k => k !== "source" && k !== "revision"))
+        throw bad("Select a saved connection and refresh its settings.");
+      const join = job => {
+        if (job?.mode !== "activate" || job.observedRevision !== revision)
+          throw bad("Another check is running. Wait until it finishes.");
+        return { job: job._id, scheduled: true, joined: true };
+      };
+      const active = () => Job.findOne({ connection: id, active: true })
+        .select("mode observedRevision").lean();
+      try {
+        return await mongoose.connection.transaction(async session => {
+          const source = await Connection.findById(id).session(session);
+          const issue = activation.restriction(source, revision);
+          if (issue) throw bad(issue);
+          const running = await active().session(session);
+          if (running) return join(running);
+          if (!await readySupplier(source.supplier, session))
+            throw bad("Verify the supplier and confirm delivery before activation.");
+          if (!await Listing.exists(activation.scope(id)).session(session))
+            throw bad("Publish the approved listings before requesting activation.");
+          const [job] = await Job.create([{
+            connection: id, mode: "activate", activeOnly: true,
+            observedRevision: revision, status: "queued", active: true,
+            due: new Date(), createdBy: req.user._id,
+          }], { session });
+          await Audit.create([{
+            connection: id, actor: req.user._id, job: job._id,
+            type: "activation-requested",
+            message: "Recheck approved storefront listings under saved settings.",
+            after: { revision },
+          }], { session });
+          return { job: job._id, scheduled: true, joined: false };
+        });
+      } catch (error) {
+        // The partial unique index serializes simultaneous requests across instances.
+        if (error.code !== 11000) throw error;
+        return join(await active());
+      }
+    }),
+  );
   r.post(
     "/repair/verify",
     handle(async (req) => {

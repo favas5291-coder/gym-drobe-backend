@@ -2,8 +2,13 @@
 
 const { Parser } = require("htmlparser2");
 const { label } = require("./mrp");
+const { hasMarker, concealed } = require("./mrpDeclarations");
+const { conflictingGtin } = require("./mrpIdentity");
 const { hundredths, restrictedPrice } = require("./pricing");
 const { selections } = require("./selection");
+
+const manufacturerHeading = /^(?:manufactured(?: (?:and|&) marketed)? by|manufacturer (?:details|information)|निर्माता का विवरण|निर्माता की जानकारी|നിർമ്മാതാവിന്റെ വിവരങ്ങൾ|உற்பத்தியாளர் விவரங்கள்)$/iu;
+const optionHint = /\b(?:sizes?|colou?rs?|variants?|sku)\b|आकार|रंग|साइज़|साइज|वेरिएंट|വലുപ്പം|നിറം|സൈസ്|அளவு|நிறம்/iu;
 
 // Some Shopify themes put a product-wide MRP in the manufacturer disclosure
 // and the exact option identities in a separate variant picker. Read those
@@ -13,7 +18,7 @@ function manufacturerPrice(html, row) {
     row.currency !== "INR" ||
     !row.optionNames?.length ||
     !row.variants?.length ||
-    !/\b(?:m\.?\s?r\.?\s?p|max(?:imum)? retail price)\b/i.test(html) ||
+    !hasMarker(html) ||
     !Number.isSafeInteger(row.id) ||
     row.id <= 0
   )
@@ -30,29 +35,13 @@ function manufacturerPrice(html, row) {
     panels = 0,
     picker,
     section;
-  const excluded = new Set([
-    "template",
-    "noscript",
-    "iframe",
-    "textarea",
-    "title",
-    "xmp",
-    "style",
-    "s",
-    "strike",
-    "del",
-  ]);
   const doc = new Parser({
     onopentag(tag, attrs) {
       depth++;
       if (skip) return;
-      if (
-        excluded.has(tag) ||
-        Object.hasOwn(attrs, "hidden") ||
-        /^true$/i.test(attrs["aria-hidden"] || "") ||
-        /line-through|display\s*:\s*none|visibility\s*:\s*hidden/i.test(attrs.style || "")
-      ) {
+      if (concealed(tag, attrs)) {
         skip = depth;
+        if (section?.content) section.body += " ";
         return;
       }
       if (tag === "link" && attrs.rel === "canonical")
@@ -98,7 +87,7 @@ function manufacturerPrice(html, row) {
       if (section.content && tag === "tr") section.row = depth;
       if (section.content && ["p", "li", "br", "div", "tr", "dt"].includes(tag))
         section.body += "\n";
-      if (section.content && ["th", "td", "dd"].includes(tag)) section.body += " ";
+      if (section.content && ["th", "td", "dd", "span", "b", "strong"].includes(tag)) section.body += " ";
     },
     ontext(text) {
       if (skip) return;
@@ -120,11 +109,7 @@ function manufacturerPrice(html, row) {
       if (depth === section?.row) section.row = 0;
       if (depth === section?.content) section.content = 0;
       if (depth === section?.depth) {
-        if (
-          /^(?:manufactured(?:\s+(?:and|&)\s+marketed)?\s+by|manufacturer\s+(?:details|information))$/i.test(
-            section.title.trim(),
-          )
-        )
+        if (manufacturerHeading.test(section.title.trim().replace(/\s+/gu, " ").normalize("NFC")))
           disclosures.push(section.ambiguous || section.headings !== 1 ? "" : section.body);
         section = undefined;
       }
@@ -143,7 +128,7 @@ function manufacturerPrice(html, row) {
     disclosures.length !== 1 ||
     pickers.length !== 1 ||
     /[<>]/.test(disclosures[0]) ||
-    /\b(?:sizes?|colou?rs?|variants?|sku)\b/i.test(disclosures[0])
+    optionHint.test(disclosures[0].normalize("NFC"))
   )
     return;
   // Do not interpret a size-dependent price or an incomplete picker as a
@@ -173,6 +158,7 @@ function manufacturerPrice(html, row) {
       !item ||
       !variant.sku ||
       item.sku !== variant.sku ||
+      conflictingGtin(variant, item) ||
       (item.product_id != null && item.product_id !== row.id) ||
       [item.price_currency, item.priceCurrency, item.currency, item.currencyCode]
         .some(code => code != null && code !== "INR") ||

@@ -98,6 +98,7 @@ const job = new Schema(
     existingOnly:Boolean,
     scope: {type:[id], select:false},
     repaired:{ type: Number, default: 0 },
+    activatedVariants: { type: Number, default: 0 },
     mrpVerified: {type:Number, default:0},
     mrpMissing: {type:Number,default:0},
     offset: { type: Number, default: 0 },

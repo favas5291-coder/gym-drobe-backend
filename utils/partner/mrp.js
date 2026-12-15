@@ -1,6 +1,6 @@
 "use strict";
 const { hundredths, restrictedPrice } = require("./pricing");
-const field = /^(?:mrp|max(?:imum)?retailprice|manufacturermrp)(?:inr|\((?:inr|₹)\))?$/i;
+const { isField, decimalDigits, declaration } = require("./mrpDeclarations");
 const key = (s) =>
   String(s)
     .toLowerCase()
@@ -14,7 +14,7 @@ function amount(v) {
     v = v.amount ?? v.value;
   }
   if (!["number", "string"].includes(typeof v)) throw Error("Check MRP amount");
-  const text = String(v)
+  const text = decimalDigits(String(v))
     .trim()
     .replace(/^(?:INR|₹|Rs\.?)\s*/i, "")
     .replace(/\s*INR$/i, "");
@@ -41,7 +41,7 @@ function money(m) {
 function amounts(record) {
   const found = [];
   for (const [k, v] of Object.entries(record || {})) {
-    if (field.test(key(k)) && v != null && v !== "") found.push(v);
+    if (isField(key(k)) && v != null && v !== "") found.push(v);
   }
   for (const m of [
     record?.metafields?.nodes ?? record?.metafields,
@@ -55,7 +55,7 @@ function amounts(record) {
   ].flat()) {
     if (
       m &&
-      field.test(key(m.key || m.name || m.attribute_code || m.propertyID))
+      isField(key(m.key || m.name || m.attribute_code || m.propertyID))
     )
       found.push(money(m));
   }
@@ -72,7 +72,7 @@ function amounts(record) {
     for (const a of record.attributes) {
       if (
         a?.variation === false &&
-        field.test(key(a.name)) &&
+        isField(key(a.name)) &&
         Array.isArray(a.options) &&
         a.options.length === 1
       ) {
@@ -86,6 +86,7 @@ function amounts(record) {
     if (
       !spec ||
       spec.price == null ||
+      restrictedPrice(spec) ||
       spec.validFrom ||
       spec.validThrough ||
       spec.eligibleQuantity ||
@@ -99,12 +100,12 @@ function amounts(record) {
       /^https?:\/\/schema\.org\//i,
       "",
     );
-    if (field.test(key(type)))
+    if (isField(key(type)))
       found.push({
         amount: spec.price,
-        ...(spec.priceCurrency || record.priceCurrency
-          ? { currency: spec.priceCurrency || record.priceCurrency }
-          : {}),
+        currency: foreignCurrency(spec) || foreignCurrency(record)
+          ? "invalid"
+          : spec.priceCurrency || record.priceCurrency,
       });
   }
   return found;
@@ -113,41 +114,9 @@ function metadata(obj) {
   const values = amounts(obj);
   return values.length ? { mrpEvidence: values } : {};
 }
-// Only standalone, explicitly labelled declarations. Exclude crossed-out text,
-// scripts, unlabelled prices, ranges, alternative sizes and ambiguous prose.
 function label(html) {
-  if (typeof html !== "string" || !html || html.length > 200000) return null;
-  const text = html
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(
-      /<(script|style|template|noscript|s|del|strike)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,
-      " ",
-    )
-    .replace(
-      /<([a-z][\w:-]{0,50})\b[^<>]{0,2048}(?:\shidden\b|line-through|display\s*:\s*none)[^<>]*>[\s\S]*?<\/\1\s*>/gi,
-      " ",
-    )
-    .replace(/<\/?(?:p|li|div|br|tr|section)\b[^>]*>/gi, "\n")
-    .replace(/<[^>]*>/g, " ")
-    .replace(/&nbsp;|&#160;/gi, " ")
-    .replace(/&#(?:8377|x20b9);/gi, "₹");
-  const lines = text
-    .split(/\r?\n/)
-    .map((l) => l.trim().replace(/\s+/g, " "))
-    .filter((l) => /^(?:M\.? ?R\.? ?P\b|max(?:imum)? retail price\b)/i.test(l));
-  if (lines.length !== 1) return null;
-  const declaration = lines[0]
-    .replace(/\(\s*(?:incl\.?|inclusive) (?:of )?(?:all )?taxes\.?\s*\)/gi, " ")
-    // Explicit currency in a supplier table header is equivalent to the
-    // rupee prefix. Do not infer INR from an unlabelled amount.
-    .replace(/^(M\.? ?R\.? ?P\.?|max(?:imum)? retail price) ?\(\s*(INR|₹)\s*\) ?[:–-]? ?(?=\d)/i, "$1 $2 ")
-    .replace(/ +/g, " ")
-    .trim();
-  const m =
-    /^(?:M\.? ?R\.? ?P\.?|max(?:imum)? retail price) ?[:–-]? ?(?:INR|₹|Rs\.?) ?([\d,]+(?:\.\d{1,2})?) ?(?:\/-)? ?(?:(?:incl\.?|inclusive) (?:of )?(?:all )?taxes\.?)?$/i.exec(
-      declaration,
-    );
-  return m ? amount(m[1]) : null;
+  const value = declaration(html);
+  return value ? amount(value) : null;
 }
 function current(rule, now = Date.now()) {
   return (
@@ -336,7 +305,7 @@ function stats(raw, c) {
   };
 }
 module.exports = {
-  isMrpField: (name) => field.test(key(name)),
+  isMrpField: (name) => isField(key(name)),
   shopifyId,
   shopifyVariantLink,
   applyAjaxComparison,

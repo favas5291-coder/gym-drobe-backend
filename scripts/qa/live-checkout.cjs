@@ -5,6 +5,7 @@ const {shopify} = require('../../utils/partner/adapters');
 const {extract, usable} = require('../../utils/partner/pageMrp');
 const {resolve, amounts, amount} = require('../../utils/partner/mrp');
 const {quote: smartPrice, hundredths} = require('../../utils/partner/pricing');
+const {getVariantStock} = require('../../utils/orderInventory');
 
 const site = 'https://www.gymdrobe.com';
 const api = 'https://gym-drobe-backend.onrender.com/api';
@@ -209,6 +210,7 @@ async function check(browser, product, bag) {
     const add = layout.getByRole('button', {name: /^add to (bag|cart)$/i}).first();
     await buy.waitFor();
     await add.waitFor();
+    await page.screenshot({path: 'test-results/live-inbox/buy-' + page.viewportSize().width + '.png', fullPage: true});
     if (bag) {
       await add.click();
       await page.getByRole('link', {name: /View bag & checkout/i}).first().click();
@@ -240,6 +242,7 @@ async function check(browser, product, bag) {
       const value = document.querySelector('.gd-checkout-pay')?.textContent.match(/[\d,.]+/);
       return value && Number(value[0].replaceAll(',', '')) === total;
     }, q.pricing.finalTotal);
+    await page.screenshot({path: 'test-results/live-inbox/quote-' + page.viewportSize().width + '.png', fullPage: true});
     console.log('LIVE_CHECKOUT', JSON.stringify({at: new Date(), path, color,
       via: bag ? 'desktop bag' : 'mobile Buy Now', pin, total: q.pricing.finalTotal,
       courierConfirmed: q.deliveryReview.courierCoverageConfirmed, submitted: false}));
@@ -250,6 +253,17 @@ async function check(browser, product, bag) {
 
 // One option per candidate, capped regardless of catalogue size. A product-level stock
 // flag does not prove that the sampled colour and size are also available.
+function sampleOption(p) {
+  const colors = p.colors?.length ? p.colors : [''];
+  const sizes = p.sizes?.length ? p.sizes : [''];
+  for (const selectedColor of colors) {
+    for (const selectedSize of sizes) {
+      if (getVariantStock(p, selectedSize, selectedColor) > 0)
+        return {id: p._id, quantity: 1, selectedColor, selectedSize};
+    }
+  }
+  return null;
+}
 async function checkCatalogue(data) {
   const rows = Array.isArray(data) ? data : data.products || data.data;
   const candidates = rows.filter(p => !p.catalogueOnly && p.purchasable !== false &&
@@ -259,8 +273,11 @@ async function checkCatalogue(data) {
   const offset = Math.floor(Date.now() / 86400000) * 10;
   for (let i = 0; i < Math.min(10, candidates.length); i++) {
     const p = candidates[(offset + i) % candidates.length];
-    const item = {id: p._id, quantity: 1, selectedColor: p.colors?.[0] || '',
-      selectedSize: p.sizes?.includes('M') ? 'M' : p.sizes?.[0] || ''};
+    const item = sampleOption(p);
+    if (!item) {
+      console.log('::warning::No selectable inventory for in-stock product ' + p._id);
+      continue;
+    }
     await new Promise(resolve => setTimeout(resolve, 1000));
     const response = await fetch(quote, {method: 'POST', redirect: 'error',
       signal: AbortSignal.timeout(12000), headers: {'Content-Type': 'application/json'},
@@ -297,6 +314,14 @@ async function checkActivation(data, request = fetch, pause = wait, log = consol
     ['6b1e3a136d59792a103b2a51', 'Black', 'XS'],
     ['6b1e3a086d59792a103b2a42', 'Grey', 'M'],
     ['6b1e3a166d59792a103b2a54', 'Black', 'L'],
+    // Easy Move has a separate four-size probe above. Together these
+    // exercise the ten priority listings regardless of publication state.
+    ['6b1e3a206d59792a103b2a60', 'Black', 'XS'],
+    ['6b1e3a1d6d59792a103b2a5d', 'Maroon', 'XS'],
+    ['6b1e3a0a6d59792a103b2a45', 'Red', 'XL'],
+    ['6b1e39f06d59792a103b2a24', 'blue', 'S'],
+    ['6b1e39f96d59792a103b2a30', 'grey', 'M'],
+    ['6b1e3a1a6d59792a103b2a5a', 'Light Grey', 'L'],
   ]) {
     const p = rows.find(row => row._id === id);
     const item = { id, quantity: 1, selectedColor, selectedSize };
@@ -380,4 +405,4 @@ async function run() {
 }
 
 if (require.main === module) run().catch(error => { console.error(error); process.exitCode = 1; });
-module.exports = {allowed, chooseProduct, checkCatalogue, checkLavender, brandEvidence, inspectQuote, checkActivation};
+module.exports = {allowed, chooseProduct, checkCatalogue, checkLavender, brandEvidence, inspectQuote, checkActivation, sampleOption};
