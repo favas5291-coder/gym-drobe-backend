@@ -36,8 +36,9 @@ async function suggestions(term, timings) {
     return card ? [{ ...customerView(card), id: String(card._id) }] : [];
   });
   const answers = searchCatalogue(rows, term, { limit: 4 });
-  // Expired candidate metadata never supplies customer-facing labels.
-  const labels = stale ? answers : result;
+  // Rebuild labels from matches whenever even one candidate is hidden,
+  // including the small window between a save and cache invalidation.
+  const labels = stale || fresh.length !== ids.length ? answers : result;
   if (timings) {
     timings.index = loaded - begin;
     timings.rank = ranked - loaded;

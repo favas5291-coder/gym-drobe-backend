@@ -98,11 +98,15 @@ test("reused suggestions check live visibility, descriptions and price before re
   live = [{...item,price:699}];
   assert.equal((await suggestions("shirt")).matches[0].price,699);
   live = [];
+  assert.deepEqual((await suggestions("shirt")).brands,[]);
   now += 18000;
+  live = [{...item,brand:"Current"}];
+  assert.deepEqual((await suggestions("shirt")).brands,["Current"]);
+  live = [];
   const last = await suggestions("shirt");
   assert.deepEqual(last.matches,[]);
   assert.deepEqual(last.brands,[]);
   assert.deepEqual(last.categories,[]);
-  assert.equal(reads,3);
+  assert.equal(reads,5);
   await settle();
 });

@@ -2,7 +2,7 @@
 
 // Only search candidates are reusable. Every returned product is re-read
 // through the public visibility filter before prices and stock are returned.
-function searchCache(build, clock = Date.now) {
+function searchCache(build, clock = () => Date.now()) {
   const freshFor = 15000, refreshAt = 90000, maximum = 120000;
   let current, pending, retryAt = 0, generation = 0;
   function invalidate() {
