@@ -330,6 +330,9 @@ async function checkActivation(data, request = fetch, pause = wait, log = consol
     ['6b1e3a276d59792a103b2a66', 'Black', 'XS'],
     ['6b1e39f06d59792a103b2a24', 'blue', 'S'],
     ['6b1e39f96d59792a103b2a30', 'grey', 'M'],
+    ['6b1e39f26d59792a103b2a27', 'grey', 'M'],
+    ['6b1e39f46d59792a103b2a2a', 'grey', 'M'],
+    ['6b1e39f76d59792a103b2a2d', 'grey', 'M'],
     ['6b1e3a1a6d59792a103b2a5a', 'Light Grey', 'L'],
   ]) {
     const p = rows.find(row => row._id === id);

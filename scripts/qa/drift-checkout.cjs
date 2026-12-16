@@ -180,10 +180,10 @@ async function run() {
     body: { source: String(source._id), revision: source.configurationRevision },
     user: { _id: supplier },
   });
-  async function sync({ activatedVariants } = {}) {
-    let id;
-    if (activatedVariants == null) id = (await enqueue(source._id, "sync"))._id;
-    else {
+  async function sync({ activatedVariants, queuedJob } = {}) {
+    let id = queuedJob;
+    if (!id && activatedVariants == null) id = (await enqueue(source._id, "sync"))._id;
+    else if (!id) {
       // An unsaved review cannot supply evidence or be overwritten.
       const snapshot = await Listing.findOne({ connection: source._id }).lean();
       const raw = { ...snapshot.source, variants: snapshot.source.variants.map(v => ({ ...v, mrp: 1999 })) };
@@ -242,16 +242,22 @@ async function run() {
   }
   // Use the same importer handler, persisted supplier rules, populated
   // products and recovery events as the administrator's review.
-  const readiness = async (mrps = "") => {
-    const plan = await handlers.get("/repair/preview")({
-      body: { source: source._id, mrps }, user: { _id: supplier },
-    });
-    return plan.salesReadiness;
-  };
+  const review = (mrps = "") => handlers.get("/repair/preview")({
+    body: { source: source._id, mrps }, user: { _id: supplier },
+  });
   const held = await sync();
   assert.equal(product.catalogueOnly, true);
   assert.equal(held.mrpMissing, true);
-  const draft = await readiness("v_" + targetId + ",999");
+  const mrps = "v_" + targetId + ",999";
+  const pending = await review(mrps);
+  const draft = pending.salesReadiness;
+  assert.equal(pending.candidates, 1);
+  assert.equal(pending.rows[0].mrpVerified, false);
+  assert.equal(pending.rows[0].verifiedVariants, 1);
+  assert.equal(pending.rows[0].shoppableVariants, 0);
+  assert.equal(pending.rows[0].missingVariants, item.variants.length - 1);
+  assert.equal(pending.rows[0].variants.find(v => v.sku === target.sku).mrp, 999);
+  assert.equal((await review()).candidates, 0);
   assert.equal(draft.shoppable, 0);
   assert.equal(draft.inStockRestricted, 1);
   assert.equal(draft.missingVariants, item.variants.length);
@@ -287,17 +293,23 @@ async function run() {
     "source variants.",
   );
   // This price declaration is fictional and confined to the disposable fixture.
-  await Connection.updateOne(
-    { _id: source._id },
-    { $set: { verifiedMrps: { ["v_" + targetId]: 999 } } },
-  );
-  await sync();
+  const submit = value => handlers.get("/repair/apply")({
+    body: { source: source._id, mrps: value, token: pending.token, confirm: true, publish: true },
+    user: { _id: supplier },
+  });
+  await assert.rejects(submit(mrps.replace("999", "899")), /changed/i);
+  const queued = await submit(mrps);
+  await sync({ queuedJob: queued.job });
   assert.equal(product.isActive, true);
   assert.equal(product.catalogueOnly, false);
   assert.equal(product.price, 799);
   assert.equal(product.availabilityOptions.length, 1);
   assert.equal(product.availabilityOptions[0].remaining, 1);
-  const applied = await readiness();
+  const activated = await review();
+  const applied = activated.salesReadiness;
+  assert.equal(activated.mrp.shoppableVariants, 1);
+  assert.equal(activated.rows[0].shoppableVariants, 1);
+  assert.deepEqual(activated.rows[0].variants.filter(v => v.shoppable).map(v => v.sku), [target.sku]);
   assert.equal(applied.shoppable, 1);
   assert.equal(applied.inStockRestricted, 0);
   assert.equal(applied.missingVariants, item.variants.length - 1);
@@ -364,6 +376,10 @@ async function run() {
   );
   const after = await Product.findById(product._id).lean();
   assert.equal(after.availabilityOptions[0].remaining, 0);
+  const consumed = await review();
+  assert.equal(consumed.mrp.shoppableVariants, 0);
+  assert.ok(consumed.rows[0].variants.find(v => v.sku === target.sku)
+    .blockers.includes("One-unit allowance reserved"));
   await sync();
   assert.equal(
     product.availabilityOptions.find((v) => v.color === "Grey" && v.size === "M").remaining,

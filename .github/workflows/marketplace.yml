@@ -62,6 +62,7 @@ jobs:
           PARTNER_TEST_PORT=27018 node scripts/qa/purchasing.cjs
           GYMDROBE_WATCHDOG_MONGO_PORT=27018 node --test tests/operations-watchdog.test.js
           GYMDROBE_WATCHDOG_MONGO_PORT=27018 node --test tests/operations-verification.test.js
+          GYMDROBE_WATCHDOG_MONGO_PORT=27018 node --test tests/performance-samples.test.js
           GYMDROBE_WATCHDOG_MONGO_PORT=27018 node --test tests/operations-marketplace.test.js
           GYMDROBE_WATCHDOG_MONGO_PORT=27018 node --test tests/operations-manual-visibility.test.js
           PARTNER_TEST_PORT=27018 node scripts/qa/department-dispatch.cjs

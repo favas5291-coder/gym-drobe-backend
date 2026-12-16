@@ -2,6 +2,7 @@
 const { tick } = require("./worker");
 const { reconcile } = require("./reservations");
 const { listen } = require("./queueWake");
+const { readPage, activeReaders } = require("../operations/checkoutLoad");
 
 // The audit reads every source document and can take significantly longer
 // than an inventory page. Do not put it on the path to the first refresh.
@@ -237,15 +238,7 @@ function startPartnerWorker() {
   // A second network reader only wakes up while another brand is busy.
   // This lets a small live feed refresh while large private sitemaps wait
   // on crawl delays. Pricing writes remain serial to bound database load.
-  let reading = 0;
-  async function inventory() {
-    reading++;
-    try {
-      return await consume("inventory");
-    } finally {
-      reading--;
-    }
-  }
+  const inventory = () => consume("inventory");
 
   const bootstrap = startLane(async () => {
     if (started) return;
@@ -253,13 +246,13 @@ function startPartnerWorker() {
     if (stopped) return;
     started = true;
     bootstrap();
-    const primary = startLane(inventory, 2000, "Inventory check deferred.");
-    const secondary = startLane(() => reading > 0 && inventory(), 1500, "Inventory check deferred.", 500);
+    const primary = startLane(() => readPage(inventory), 2000, "Inventory check deferred.");
+    const secondary = startLane(() => activeReaders() > 0 && readPage(inventory, true), 1500, "Inventory check deferred.", 500);
     const pricing = startLane(() => consume("pricing"), 1000, "Price and listing check deferred.");
     // When two long-running sitemap reads overlap, a third brand must
     // still be able to start its verification. This lane does no DB work
     // in the ordinary idle or single-reader case.
-    const reserve = startLane(() => reading >= 2 && inventory(), 1800, "Inventory check deferred.", 2500);
+    const reserve = startLane(() => activeReaders() >= 2 && readPage(inventory, true), 1800, "Inventory check deferred.", 2500);
     unsubscribe = listen((role, delay) => {
       if (role === "pricing") return pricing.wake(delay);
       const available = [primary, secondary, reserve].find(lane => !lane.busy());

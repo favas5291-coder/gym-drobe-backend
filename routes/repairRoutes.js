@@ -3,9 +3,10 @@ const mrp = require("../utils/partner/mrp");
 const publication = require("../utils/partner/publication");
 const activation = require("../utils/partner/activation");
 const feed = require("../utils/partner/mrpFeed");
+const projection = require("../utils/partner/repairPreview");
 const mongoose = require("mongoose");
 const { createHash } = require("node:crypto");
-const { Connection, Listing, Job, Audit } = require("../models/PartnerImport");
+const { Connection, Listing, Job, Audit, Failure } = require("../models/PartnerImport");
 
 const Supplier = require("../models/Supplier");
 const { normalized, plain } = require("../utils/partner/product");
@@ -99,13 +100,17 @@ async function plan(req, bad, session = null) {
   await feed.attach(target, { session });
   // Keep the applied feed separate from any draft under review. The report
   // is read-only and does not participate in publication authorization.
-  let live;
+  let live, applied, failed;
   if (!session) {
-    const applied = { ...source };
+    applied = { ...source };
     if (source.mrpPolicy?.mode === "feed") {
-      if (!source.mrpDraft) applied.mrpBook = target.mrpBook;
+      if (!source.mrpDraft) {
+        applied.mrpBook = target.mrpBook;
+        applied.mrpCheckedAt = target.mrpCheckedAt;
+      }
       else await feed.attach(applied);
     }
+    failed = new Set(await Failure.distinct("identity", { connection: source._id, open: true }));
     live = require("../utils/partner/salesReadiness").start(applied);
   }
   const totals = {
@@ -116,6 +121,8 @@ async function plan(req, bad, session = null) {
     priced: 0,
     variants: 0,
     verifiedVariants: 0,
+    missingVariants: 0,
+    shoppableVariants: 0,
     compareVariants: 0,
   };
 
@@ -150,7 +157,6 @@ async function plan(req, bad, session = null) {
     .lean()
     .cursor({ batchSize: 100 });
   for await (const row of cursor) {
-    live?.add(row);
     const raw = row.prepared?.raw || row.source || {},
       issues = [];
     const key = "p_" + row.externalId;
@@ -167,12 +173,7 @@ async function plan(req, bad, session = null) {
           sku: plain(v.sku),
           barcode: plain(v.barcode ?? v.gtin ?? v.ean),
           option: [v.color, v.size].filter(Boolean).join(" "),
-          source: v.sourcePrice ?? raw.sourcePrice,
-          mrp:
-            v.mrp ??
-            raw.mrp ??
-            settings.verifiedMrps[id] ??
-            settings.verifiedMrps[key],
+          mrp: null,
         };
       },
     );
@@ -206,20 +207,18 @@ async function plan(req, bad, session = null) {
     const exempt = mrp.exempt(target, raw);
     result.mrpExempt = exempt;
     if (exempt) totals.exempt++;
-    try {
-      const resolved = mrp.resolve(raw, target);
-      for (const [index, item] of (resolved.variants || [resolved]).entries()) {
-        Object.assign(variants[index], {
-          mrp: item.mrp ?? null,
-          mrpMethod: item.mrpMethod,
-          compareAt: item.compareAtPrice ?? null,
-        });
-      }
-    } catch (e) {
-      issues.push(plain(e.message));
-    }
+    projection.evidence(row, raw, target, variants);
+    if (variants.some(v => v.verificationStatus === "conflict") ||
+        source.platform === "shopify" && raw.pageMrp?.conflicts?.length)
+      issues.push("Official variant prices disagree");
+    if (variants.some(v => v.verificationStatus === "review"))
+      issues.push("Check price evidence and product identity");
+    result.verifiedVariants = variants.filter(v => v.mrp > 0).length;
+    result.missingVariants = source.mrpRequired && !exempt
+      ? variants.length - result.verifiedVariants : 0;
     totals.variants += variants.length;
-    totals.verifiedVariants += variants.filter((v) => v.mrp > 0).length;
+    totals.verifiedVariants += result.verifiedVariants;
+    totals.missingVariants += result.missingVariants;
     totals.compareVariants += variants.filter(
       (v) => Number(v.compareAt) > 0,
     ).length;
@@ -228,7 +227,7 @@ async function plan(req, bad, session = null) {
     result.mrpVerified =
       variants.length > 0 && variants.every((v) => v.mrp > 0);
     if (result.mrpVerified) totals.verified++;
-    else if (!exempt) totals.missing++;
+    else if (result.missingVariants) totals.missing++;
     const product = row.product;
     if (product) result.current = product.price;
     if (row.mediaHealth?.broken)
@@ -270,19 +269,24 @@ async function plan(req, bad, session = null) {
       issues.push("Supply approved supplier costs");
     if (supplier?.marketplaceAccount && !raw.commercialDetails)
       issues.push("Supply marketplace agreement and costs");
+    let subset;
     try {
-      const { fields, stockPending } = normalized(
+      const maySplit = projection.maySplit(row, result, source, target, supplier);
+      const { fields, stockPending, withheld } = normalized(
         body.inr && !raw.currency ? { ...raw, currency: "INR" } : raw,
         target,
         row.overrides,
-        { preview: !supplier?.marketplaceAccount },
+        { preview: !supplier?.marketplaceAccount, isolateCeilings: maySplit },
       );
       if (stockPending) issues.push("Stock verification pending.");
+      if (maySplit && !stockPending && (withheld || result.missingVariants))
+        subset = projection.coveredSubset(row, raw, target, fields);
+      if (withheld && !subset) issues.push(plain(withheld.message));
       result.category = fields.category;
       result.gender = fields.gender;
       result.image = fields.image;
-      result.price = fields.price;
-      totals.priced++;
+      result.price = subset?.price ?? fields.price;
+      if (result.price > 0) totals.priced++;
       if (result.published) {
         const prices = new Map(
           (product.variantPrices || []).map((v) => [
@@ -303,19 +307,7 @@ async function plan(req, bad, session = null) {
         });
       }
       fields.variantPrices.forEach((v, i) => {
-        variants[i].price = v.customerUnitAmount / 100;
-        variants[i].mrp =
-          v.mrpUnitAmount == null ? null : v.mrpUnitAmount / 100;
-        variants[i].discount = v.comparison?.percent;
-        const option = raw.variants?.[i] || raw;
-        variants[i].availability =
-          option.availability === false
-            ? false
-            : option.stock != null
-              ? Number(option.stock) > 0
-              : option.availability;
-        variants[i].quantity = option.stock ?? null;
-        variants[i].option = [v.color, v.size].filter(Boolean).join(" ");
+        projection.price(variants[i], v);
       });
 
       if (fields.availabilityOptions?.length && supplier?.marketplaceAccount)
@@ -335,7 +327,10 @@ async function plan(req, bad, session = null) {
       )
     )
       issues.push("Confirm one-unit fulfilment or provide counts");
-    if (source.mrpRequired && !exempt && !result.mrpVerified)
+    const quoted = variants.map(v => v.price).filter(value => value > 0);
+    result.priceMin = quoted.length ? Math.min(...quoted) : null;
+    result.priceMax = quoted.length ? Math.max(...quoted) : null;
+    if (source.mrpRequired && !exempt && !result.mrpVerified && !subset)
       issues.push("Supply verified MRP");
     result.issues = [...new Set(issues)];
     result.previewCandidate = !supplier?.marketplaceAccount && result.issues.length > 0 &&
@@ -350,11 +345,18 @@ async function plan(req, bad, session = null) {
       JSON.stringify([
         row._id,
         product,
-        { ...result, verifiedAt: undefined },
+        { ...result, verifiedAt: undefined,
+          variants: variants.map(v => ({ ...v, lastCheckedAt: undefined })) },
         row.overrides,
         raw,
       ]),
     );
+    // Operational observations cannot grant approval or alter its token.
+    if (live) {
+      const status = projection.liveStatus(row, raw, result, applied, ready, failed.has(row.externalId));
+      live.add(row, status);
+      totals.shoppableVariants += result.shoppableVariants;
+    }
   }
   if ([...uploadMatches.values()].some((n) => n > 1))
     throw bad(

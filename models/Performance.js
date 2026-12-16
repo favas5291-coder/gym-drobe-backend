@@ -11,14 +11,14 @@ const sweep = new Schema({
   _id: Number, at, token: String, until: Date, completedAt: Date,
   checks: [{
     _id: false, name: String, checkedAt: Date, ms: Number,
-    status: String, failures: Number,
+    status: String, failures: Number, timedOut: Boolean,
   }],
 }, options);
 
 // Aggregate distributions only. No per-visitor events, identifiers, user
 // agents, free-form route strings or serialized request bodies.
 const samples = new Schema({
-  at, histograms: {type: Schema.Types.Mixed, required: true},
+  at, release: String, histograms: {type: Schema.Types.Mixed, required: true},
 }, options);
 
 module.exports = {

@@ -142,4 +142,4 @@ function customerView(product) {
     previewStatus: publicPreview(product.previewStatus),
     stock: 0, stockStatus: "unavailable", delivery: { available: false } };
 }
-module.exports = { visible, authorized, mayDisplay, customerView, syncPreview, compactPreviews };
+module.exports = { visible, authorized, mayDisplay, observation, customerView, syncPreview, compactPreviews };

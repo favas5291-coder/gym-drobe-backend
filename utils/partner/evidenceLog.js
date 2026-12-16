@@ -90,7 +90,7 @@ function report(row, source, now = Date.now()) {
           record.expiresAt = date(Math.min(policy.until, Number(source.mrpCheckedAt) + ttl));
       } else {
         record.lastCheckedAt = method ? date(row.lastVerified) : null;
-        if (!method) record.verifiedAt = date(policy.confirmedAt);
+        record.verifiedAt = date(policy.confirmedAt);
       }
     } else if (["Uploaded variant", "Uploaded product", "Variant MRP", "Product MRP"].includes(method)) {
       const variant = method === "Uploaded variant" || method === "Variant MRP";

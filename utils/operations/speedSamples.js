@@ -3,9 +3,10 @@
 const { randomUUID } = require("node:crypto");
 const { performance } = require("node:perf_hooks");
 const { Samples } = require("../../models/Performance");
+const { activeReaders, beginQuote } = require("./checkoutLoad");
 
 const minute = 60000;
-const targets = { LCP:2500, INP:200, CLS:0.1, TTFB:800 };
+const targets = { LCP:2500, INP:200, CLS:0.1, TTFB:800, Batch:null, RoutePaint:null, Image:null };
 const apiTargets = { Product:300, Search:400, Catalogue:800, Quote:3000 };
 const pages = new Set(["home","shop","search","product","cart","checkout","other"]);
 const devices = new Set(["mobile","desktop"]);
@@ -55,32 +56,62 @@ function accumulate(combined, histograms) {
 }
 
 function distributions(combined) {
-  const field = [], apis = [];
+  const field = [], apis = [], diagnostics = [], errors = [];
   for (const [key,bins] of Object.entries(combined)) {
-    const [origin,metric] = key.split("_");
+    const [origin,metric,group] = key.split("_");
+    if (origin === "error") {
+      errors.push({name:metric,client:bins[1] || 0,server:bins[2] || 0,timeout:bins[3] || 0,closed:bins[4] || 0});
+      continue;
+    }
     const values = percentile(bins);
     if (!values) continue;
     if (origin === "api") apis.push({name:metric,...values,target:apiTargets[metric]});
-    else field.push({device:origin,metric,...values,
+    else if (origin === "timing") diagnostics.push({name:metric + " · " + group,...values});
+    else if (devices.has(origin) && Object.hasOwn(targets,metric)) field.push({device:origin,metric,...values,
       p75:metric === "CLS" ? values.p75 / 1000 : values.p75,target:targets[metric]});
   }
-  return {field, apis};
+  return {field, apis, diagnostics, errors};
+}
+
+// Two non-overlapping windows with enough observations on the same device.
+// Client samples are advisory only. They cannot authorize a repair.
+function fieldTrends(previous, recent, asOf) {
+  const trends = [];
+  for (const {device,metric,samples,p75,target} of recent) {
+    if (!target || samples < 20) continue;
+    const older = previous.find(row => row.device === device && row.metric === metric);
+    if (!older || older.samples < 20 || (older.p75 > target) !== (p75 > target)) continue;
+    trends.push({device,metric,over:p75 > target,samples,previousSamples:older.samples,
+      p75,previousP75:older.p75,target,since:new Date(+asOf - 30 * minute)});
+  }
+  return trends;
 }
 
 async function readings(asOf, minutes = 1440) {
   // Bound memory independently of the number of visits and app replicas.
-  const merged = {}, recent = {};
-  const cursor = Samples.find({at:{$gte:new Date(+asOf - minutes * minute),$lte:asOf}})
-    .select("histograms at -_id").maxTimeMS(5000).lean().cursor({batchSize:60});
+  const merged = {}, recent = {}, previous = {}, releases = new Map();
+  const cursor = Samples.find({at:{$gt:new Date(+asOf - minutes * minute),$lte:asOf}})
+    .select("histograms at release -_id").sort({at:-1}).maxTimeMS(5000).lean().cursor({batchSize:60});
   for await (const row of cursor) {
-    if (minutes > 15) accumulate(merged,row.histograms);
-    if (asOf - row.at <= 15 * minute) accumulate(recent,row.histograms);
+    if (minutes > 30) {
+      accumulate(merged,row.histograms);
+      if (/^[a-f0-9]{12}$/.test(row.release) && (releases.has(row.release) || releases.size < 2)) {
+        if (!releases.has(row.release)) releases.set(row.release, {});
+        const timings = Object.entries(row.histograms).filter(([key]) => key.startsWith("api_"));
+        accumulate(releases.get(row.release),Object.fromEntries(timings));
+      }
+    }
+    if (asOf - row.at < 15 * minute) accumulate(recent,row.histograms);
+    else if (asOf - row.at < 30 * minute) accumulate(previous,row.histograms);
   }
-  return { ...distributions(merged), recentApis:distributions(recent).apis };
-
+  const latest = distributions(recent);
+  return { ...distributions(merged), recentApis:latest.apis,
+    fieldTrends:fieldTrends(distributions(previous).field,latest.field,asOf),
+    releases:Array.from(releases, ([release,bins]) => ({ release, apis:distributions(bins).apis })) };
 }
 
-function meter(save = doc => Samples.create(doc)) {
+function meter(save = doc => Samples.create(doc), commit) {
+  const release = /^[a-f0-9]{40}$/.test(commit) ? commit.slice(0,12) : null;
   let histograms = {}, timer, writing, stopped = false;
   let slot, accepted = 0, responses = 0;
   function admit(browser) {
@@ -107,7 +138,7 @@ function meter(save = doc => Samples.create(doc)) {
     timer = undefined;
     if (writing) return writing;
     if (!Object.keys(histograms).length) return;
-    const doc = {at:new Date(), histograms};
+    const doc = {at:new Date(), histograms, ...(release && {release})};
     histograms = {};
     writing = Promise.resolve().then(() => save(doc))
       .catch(() => console.warn("Speed samples could not be recorded."))
@@ -121,10 +152,34 @@ function meter(save = doc => Samples.create(doc)) {
     const name = apiName(req.method,req.path);
     if (name && !isProbe(req)) {
       const began = performance.now();
-      res.once("finish",() => {
-        if (res.statusCode >= 200 && res.statusCode < 300 && admit(false))
-          record("api_" + name, performance.now() - began);
-      });
+      const startup = process.uptime() < 30;
+      const overlap = activeReaders() > 0;
+      const releaseQuote = name === "Quote" && beginQuote();
+      let ended = false;
+      function end(closed) {
+        if (ended) return;
+        ended = true;
+        if (releaseQuote) releaseQuote();
+        if (!admit(false)) return;
+        const status = res.statusCode;
+        if (closed || status >= 400) {
+          // Disjoint buckets. A disconnect is not proof of a timeout.
+          record("error_" + name, closed ? 4 : status === 408 || status === 504 ? 3 : status >= 500 ? 2 : 1);
+        } else if (status >= 200 && status < 300) {
+          const elapsed = performance.now() - began;
+          record("api_" + name, elapsed);
+          record("timing_" + name + (startup ? "_Starting" : "_Warm"), elapsed);
+          if (name === "Quote") record(overlap ? "timing_Quote_Scanning" : "timing_Quote_Idle", elapsed);
+          if (name === "Catalogue") {
+            for (const entry of String(res.getHeader?.("server-timing") || "").split(",")) {
+              const match = /^(catalogue|products);dur=([0-9]{1,6}(?:\.[0-9]+)?)$/.exec(entry.trim());
+              if (match) record(match[1] === "catalogue" ? "timing_Database_Cards" : "timing_Database_Products", Number(match[2]));
+            }
+          }
+        }
+      }
+      res.once("finish",() => end(false));
+      res.once("close",() => end(true));
     }
     next();
   }
@@ -143,7 +198,10 @@ function meter(save = doc => Samples.create(doc)) {
     await writing;
     await flush();
   }
-  return {observe, vitals, close};
+  // Time from this process starting to its HTTP listener. Upstream hosting
+  // delays before process startup cannot be inferred here.
+  const listening = () => record("timing_Server_Startup", performance.now());
+  return {observe, vitals, close, listening};
 }
 
-module.exports = {accumulate, meter, isProbe, probeId, apiName, valid, readings, distributions};
+module.exports = {accumulate, meter, isProbe, probeId, apiName, valid, readings, distributions, fieldTrends};

@@ -59,7 +59,7 @@ function start(source, asOf = new Date()) {
     nextCheck: next > asOf ? next.toISOString() : null,
   };
   const reasons = new Map();
-  function add(row) {
+  function add(row, applied) {
     if (row.discontinued) return;
     // Only persisted observations and the applied policy. Neither the private
     // prepare snapshot nor a proposed price list can make a customer eligible.
@@ -71,11 +71,16 @@ function start(source, asOf = new Date()) {
     const total = Array.isArray(raw?.variants) ? raw.variants.length : raw ? 1 : 0;
     let verified = 0;
     if (total) {
-      try {
-        const item = mrp.resolve(raw, source, +asOf);
-        verified = (item.variants || [item]).filter(v => v.mrp > 0).length;
-      } catch {
-        issues.add("Check conflicting or invalid price evidence");
+      if (applied) {
+        verified = applied.verified;
+        if (applied.needsReview) issues.add("Check conflicting or invalid price evidence");
+      } else {
+        try {
+          const item = mrp.resolve(raw, source, +asOf);
+          verified = (item.variants || [item]).filter(v => v.mrp > 0).length;
+        } catch {
+          issues.add("Check conflicting or invalid price evidence");
+        }
       }
       summary.totalVariants += total;
       summary.verifiedVariants += verified;
@@ -91,9 +96,9 @@ function start(source, asOf = new Date()) {
     const preview = linked && p.isActive === false && p.catalogueOnly === true;
     if (active || preview) {
       summary.visible++;
-      if (active && orderable(p)) {
+      if (active && orderable(p) && (!applied || applied.shoppable > 0)) {
         summary.shoppable++;
-        const count = saleOptions(p);
+        const count = applied ? applied.shoppable : saleOptions(p);
         summary.shoppableVariants = count === null || summary.shoppableVariants === null
           ? null : summary.shoppableVariants + count;
       } else if (active && p.stockStatus === "out-of-stock") summary.soldOut++;
@@ -112,7 +117,8 @@ function start(source, asOf = new Date()) {
       issues.add("Publication approval needed");
     if (row.problem && /dispatch|quantity feed|supplier account|inventory feed|delivery is unavailable/i.test(row.problem))
       issues.add("Supplier or delivery setup");
-    if (!issues.size && (!active || (p.stockStatus !== "out-of-stock" && !orderable(p))))
+    if (!issues.size && (!active || (p.stockStatus !== "out-of-stock" &&
+        (!orderable(p) || applied?.shoppable === 0))))
       issues.add("Review listing and approval settings");
     for (const issue of issues) reasons.set(issue, (reasons.get(issue) || 0) + 1);
   }

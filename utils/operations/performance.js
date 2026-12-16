@@ -7,22 +7,25 @@ const { meter, isProbe, readings } = require("./speedSamples");
 const { checks, probes, production } = require("./speedProbes");
 
 const minute = 60000;
-const browser = meter();
+const browser = meter(undefined, process.env.RENDER_GIT_COMMIT);
 
 async function measure(definition, previous, now, probe, clock = () => performance.now()) {
   const {name,intervalMinutes,target} = definition;
   if (previous && now - previous.checkedAt < intervalMinutes * minute - 1000)
     return previous;
   const began = clock();
-  let result;
+  let result, timedOut = false;
   try { result = await probe(); }
-  catch { result = false; }
+  catch (error) {
+    timedOut = error?.name === "TimeoutError" || error?.code === 50 || error?.code === "ETIMEDOUT";
+    result = false;
+  }
   const ms = Math.max(0,Math.round(clock() - began));
   // No permitted image URL means no observation. Never call it fast or down.
   if (result === null) return {name,checkedAt:now,ms:null,status:"pending",failures:0};
   const status = !result ? "failed" : ms > target ? "slow" : "ok";
   const failures = status === "ok" ? 0 : (previous?.failures || 0) + 1;
-  return {name,checkedAt:now,ms,status,failures};
+  return {name,checkedAt:now,ms,status,failures,...(timedOut && {timedOut})};
 }
 
 function summarize(row, now) {
@@ -65,9 +68,9 @@ function current(row, asOf, recentApis) {
 }
 
 async function health(asOf = new Date()) {
-  const [row, {recentApis}] = await Promise.all([latest(asOf),readings(asOf,15)]);
+  const [row, {recentApis,fieldTrends}] = await Promise.all([latest(asOf),readings(asOf,30)]);
   const {checks:details, ...result} = current(row,asOf,recentApis);
-  return result;
+  return { ...result, fieldTrends };
 }
 
 function availability(rows) {
@@ -78,6 +81,7 @@ function availability(rows) {
       const data = totals.get(check.name) || {attempts:0,failed:0};
       data.attempts++;
       if (check.status === "failed") data.failed++;
+      if (check.timedOut) data.timeouts = (data.timeouts || 0) + 1;
       totals.set(check.name,data);
     }
   }
@@ -96,6 +100,7 @@ async function report(asOf = new Date()) {
   for (const check of result.checks) {
     const totals = counts.get(check.name);
     check.attempts = totals?.attempts || 0;
+    check.timeouts = totals?.timeouts || 0;
     check.uptimePct = totals ?
       Math.round(10000 * (totals.attempts - totals.failed) / totals.attempts) / 100 : null;
   }
@@ -156,5 +161,5 @@ function start() {
   };
 }
 
-module.exports = {sweep, regressions, start, tick, health, report, isProbe,
+module.exports = {sweep, regressions, start, tick, health, report, isProbe, listening:browser.listening,
   vitals:browser.vitals, observe:browser.observe, measure, summarize, availability};
