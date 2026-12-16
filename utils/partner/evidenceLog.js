@@ -18,6 +18,16 @@ const id = (value, kind, source) => {
   return /^[\w.-]+$/.test(key) ? key : null;
 };
 
+// An authorized supplier feed can declare INR on the product instead of
+// the connection. Never inherit a currency from another row or from a price.
+function hasINR(source, raw) {
+  if (source.currency === "INR") return true;
+  if (source.platform !== "feed" || source.currency || raw.currency !== "INR") return false;
+  return [raw, ...(Array.isArray(raw.variants) ? raw.variants : [])].every(item =>
+    item && [item.currency, item.currencyCode, item.currency_code, item.priceCurrency, item.price_currency]
+      .every(value => value == null || value === "INR"));
+}
+
 // Recompute from the persisted listing and active policy only. Do not persist
 // this projection or let a preview, a supplier URL or policy notes escape.
 function report(row, source, now = Date.now()) {
@@ -27,7 +37,7 @@ function report(row, source, now = Date.now()) {
   const variants = Array.isArray(raw.variants) ? raw.variants : [raw];
   let resolved, exempt, stamp;
   try {
-    if (source.currency !== "INR" || row.verificationError ||
+    if (!hasINR(source, raw) || row.verificationError ||
         (row.externalId && raw.id != null && row.externalId !== String(raw.id)) ||
         (row.canonical && row.canonical !== canonicalUrl(raw.url, source.origin)))
       throw Error("Review product identity or currency.");
@@ -107,4 +117,4 @@ function report(row, source, now = Date.now()) {
   });
   return { productId, options };
 }
-module.exports = { report };
+module.exports = { report, hasINR };

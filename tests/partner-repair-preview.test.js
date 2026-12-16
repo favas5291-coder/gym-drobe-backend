@@ -136,3 +136,21 @@ test("invalid feed timestamps and stale books cannot survive a refresh or TTL de
     assert.equal(source.mrpBook, undefined);
   }
 });
+
+test("private INR feeds declare a price on the item when the connection has no default currency", () => {
+  const feed = { ...saved, platform: "feed", currency: "" };
+  const raw = { id: "style-1", url: "/products/style-1", currency: "INR", mrp: 1499,
+    variants: ["M", "L"].map(size => ({ sku: "style-1-" + size, size, color: "Black", sourcePrice: 999 })) };
+  const check = (item, source) => {
+    const options = item.variants.map(() => ({}));
+    projection.evidence({ source:item, externalId:item.id, canonical:origin + item.url, lastVerified:stamp },
+      item, source, options);
+    return options.map(o => [o.mrp, o.source]);
+  };
+  assert.deepEqual(check(raw,feed), [[1499,999],[1499,999]]);
+  for (const [item, source] of [
+    [{...raw, currency:undefined}, feed], [{...raw, currency:"USD"}, feed],
+    [raw, {...feed, currency:"USD"}], [raw, {...feed, platform:"shopify"}],
+    [{...raw, variants:[raw.variants[0],{...raw.variants[1],currencyCode:"USD"}]},feed],
+  ]) assert.deepEqual(check(item,source), [[null,null],[null,null]]);
+});

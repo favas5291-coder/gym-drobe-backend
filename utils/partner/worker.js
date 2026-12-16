@@ -1146,6 +1146,13 @@ async function processJob(job, reader, role) {
             _id: { $ifNull: ["$inventory.state", "unknown"] },
             products: { $sum: 1 },
             soldVariants: { $sum: "$inventory.sold" },
+            // Outcomes include unexpired checks from earlier jobs. Only an
+            // attempt recorded on a listing inspected during this job is new.
+            pageAttempts: { $sum: { $cond: [{ $and: [
+              { $eq: ["$lastSeen", current._id] },
+              { $gte: ["$source.pageMrp.attemptedAt", current.scanStartedAt ? +current.scanStartedAt : +scanFinishedAt + 1] },
+              { $lte: ["$source.pageMrp.attemptedAt", +scanFinishedAt] },
+            ] }, 1, 0] } },
             manufacturerChecks: { $sum: { $cond: [{ $and: [
               { $eq: ["$source.pageMrp.manufacturerRevision", require("./pageMrp").manufacturerRevision] },
               { $in: ["$source.pageMrp.outcome", ["evidence", "missing", "conflict"]] },
@@ -1198,7 +1205,8 @@ async function processJob(job, reader, role) {
           next: c.nextRun,
           interval: c.interval,
           pageOutcomes: outcomes,
-          recheckedPages: totals.reduce((sum, x) => sum + (x.manufacturerChecks || 0), 0),
+          listingsWithFreshPageAttempt: totals.reduce((sum, x) => sum + (x.pageAttempts || 0), 0),
+          validManufacturerChecks: totals.reduce((sum, x) => sum + (x.manufacturerChecks || 0), 0),
           totals,
         }),
       );

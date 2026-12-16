@@ -1,6 +1,6 @@
 "use strict";
 
-const { report } = require("./evidenceLog");
+const { report, hasINR } = require("./evidenceLog");
 const { plain } = require("./product");
 const { observation } = require("./storeVisibility");
 const { tuple, stockAt, orderable, reconcileStock, identities } = require("./variantLedger");
@@ -22,11 +22,12 @@ function evidence(row, raw, target, variants) {
   const { options } = report({
     ...row, source: raw, lastVerified: row.prepared?.at || row.lastVerified,
   }, target);
+  const confirmedINR = hasINR(target, raw);
   variants.forEach((variant, i) => {
     const item = raw.variants?.[i] || raw;
     const proof = options[i];
     const stock = observation(item);
-    const inr = target.currency === "INR" && [raw, item].every(v =>
+    const inr = confirmedINR && [raw, item].every(v =>
       [v.currency, v.currencyCode, v.currency_code, v.priceCurrency, v.price_currency]
         .every(code => code == null || code === "INR"));
     Object.assign(variant, {
