@@ -167,9 +167,12 @@ function decode(html, url, source) {
     options = axis?.optionValues;
   verify(
     (p.options?.length === 1 || p.options?.length === 2) &&
-      /^(size|colou?r|title|capacity|volume|pack size|net weight|weight|length)$/i.test(
+      (/^(size|colou?r|title|capacity|volume|pack size|net weight|weight|length)$/i.test(
         axis.name,
-      ) &&
+      ) ||
+        // Only the option-aware adapter retains a named accessory size.
+        // Keep the full supplier label for every variant identity check.
+        (source.repairEnabled && /^accessory size$/i.test(axis.name))) &&
       Array.isArray(options) &&
       options.length &&
       options.length <= 250,
