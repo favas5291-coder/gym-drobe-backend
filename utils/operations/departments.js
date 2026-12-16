@@ -5,7 +5,7 @@
 const roster = {
   supervision: ["Operations", "Operations director", "Reliability lead", ["Incident triage", "Lease recovery"]],
   research: ["Catalogue", "Catalogue lead", "Merchandising lead", ["Source discovery", "Identity matching"]],
-  activation: ["Product verification and sales activation", "Sales activation lead", "Pricing lead",
+  activation: ["GymDrobe Product Availability & Sales Recovery Department", "Sales activation lead", "Pricing lead",
     ["Official MRP verification", "Variant matching", "Publication recovery", "Checkout verification"]],
   pricing: ["Pricing and MRP", "Pricing lead", "Catalogue lead", ["Official evidence", "SKU matching", "Price validation"]],
   inventory: ["Inventory", "Inventory lead", "Reliability lead", ["Stock checks", "Reservation review"]],

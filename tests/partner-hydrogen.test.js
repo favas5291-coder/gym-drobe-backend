@@ -269,6 +269,28 @@ test("a private v2 scan can revisit missed option combinations once without repe
     restricted,
   );
 });
+test("an explicit accessory size stays tied to its own variant and never supplies an MRP", () => {
+  const page = (selectedName = "Accessory size") => render((p) => {
+    const axis = p.options[0];
+    axis.name = "Accessory size";
+    axis.optionValues.length = 1;
+    const opt = axis.optionValues[0];
+    opt.name = "One size";
+    opt.firstSelectableVariant.selectedOptions = [{ name: selectedName, value: opt.name }];
+  });
+  const row = parse(page(), url, source);
+  assert.deepEqual(row.optionNames, ["accessory size", "color"]);
+  assert.equal(row.labels.size, "Size");
+  assert.equal(row.variants.length, 1);
+  const variant = row.variants[0];
+  assert.equal(variant.size, "One size");
+  assert.equal(variant.availability, true);
+  assert.equal(variant.sku, "SKU-S");
+  assert.ok(variant.mrp == null);
+  assert.throws(() => parse(page("Size"), url, source), /variant/);
+  assert.throws(() => parse(page(), url, { ...source, repairEnabled: false }), /axis/);
+});
+
 test("capacity labels keep the original decimal and stock selection", () => {
   const row = parse(
     render((p) => {
