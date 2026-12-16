@@ -48,6 +48,7 @@ test("metrics use fixed names, disjoint errors and bounded local demand signals"
   const { errors, diagnostics, apis } = distributions(docs[0].histograms);
   assert.deepEqual(errors, [{name:"Catalogue",client:1,server:1,timeout:2,closed:1}]);
   assert.equal(diagnostics.find(row => row.name === "Database · Cards").p75,34);
+  assert.equal(diagnostics.find(row => row.name === "Response · Cards").samples,1);
   assert.equal(diagnostics.find(row => row.name === "Quote · Scanning").samples,1);
   assert.equal(apis.find(row => row.name === "Quote").samples,1);
   assert.equal(docs[0].release,"f".repeat(12));

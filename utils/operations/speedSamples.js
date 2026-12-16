@@ -173,7 +173,12 @@ function meter(save = doc => Samples.create(doc), commit) {
           if (name === "Catalogue") {
             for (const entry of String(res.getHeader?.("server-timing") || "").split(",")) {
               const match = /^(catalogue|products);dur=([0-9]{1,6}(?:\.[0-9]+)?)$/.exec(entry.trim());
-              if (match) record(match[1] === "catalogue" ? "timing_Database_Cards" : "timing_Database_Products", Number(match[2]));
+              if (match) {
+                const view = match[1] === "catalogue" ? "Cards" : "Products";
+                record("timing_Database_" + view, Number(match[2]));
+                record("timing_Response_" + view, elapsed);
+                break;
+              }
             }
           }
         }
