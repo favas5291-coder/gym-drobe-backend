@@ -1,8 +1,8 @@
 "use strict";
 
 const { Parser } = require("htmlparser2");
-const { label } = require("./mrp");
-const { hasMarker, concealed, maximum } = require("./mrpDeclarations");
+const { label, amount } = require("./mrp");
+const { hasMarker, concealed, sharedDeclaration } = require("./mrpDeclarations");
 const { conflictingGtin } = require("./mrpIdentity");
 const { hundredths, restrictedPrice } = require("./pricing");
 const { selections } = require("./selection");
@@ -10,23 +10,11 @@ const { selections } = require("./selection");
 const manufacturerHeading = /^(?:manufactured(?: (?:and|&) marketed)? by|manufacturer (?:details|information)|निर्माता का विवरण|निर्माता की जानकारी|നിർമ്മാതാവിന്റെ വിവരങ്ങൾ|உற்பத்தியாளர் விவரங்கள்)$/iu;
 const optionHint = /\b(?:sizes?|colou?rs?|variants?|sku)\b|आकार|रंग|साइज़|साइज|वेरिएंट|വലുപ്പം|നിറം|സൈസ്|அளவு|நிறம்/iu;
 
-// An explicit group label may cover different current selling prices. The
-// supplier must name all variants or every option axis of this exact item.
-const allOptions = new RegExp("^" + maximum.source +
-  " (?:for all ([a-z &]+)|\\(all ([a-z &]+)\\)) *[:–-] *(?=₹|INR|Rs\\.?)", "i");
 function sharedPrice(lines, axes) {
   const declarations = lines.filter(hasMarker);
-  if (declarations.length !== 1 || declarations[0].length > 200) return;
-  const match = allOptions.exec(declarations[0]);
-  if (!match) return;
-  const scope = (match[1] || match[2]).trim().toLowerCase();
-  if (scope !== "variants") {
-    const covered = scope.split(/ (?:and|&) /).map(s => s.replace("colour", "color")).sort();
-    const expected = axes.map(a => a.replace("colour", "color") + "s").sort();
-    if (!covered.every(s => s === "colors" || s === "sizes") ||
-        covered.join(",") !== expected.join(",")) return;
-  }
-  return label("MRP: " + declarations[0].slice(match[0].length));
+  if (declarations.length !== 1) return;
+  const price = sharedDeclaration(declarations[0], axes);
+  if (price) return amount(price);
 }
 
 // T4S storefronts put product details in a sibling Shopify section. Require

@@ -82,9 +82,10 @@ function isReady(supplier) {
     supplier.fulfillment?.dispatchToCustomer === true
   );
 }
-async function applyItem(raw, source, job, session, batch, entry) {
+async function applyItem(raw, source, job, session, batch, entry, rechecking) {
   const { id, canonical, identityKeys, listing } = entry;
-  if (job.mode === "activate" &&
+  if (rechecking && !require("./linkedPages").matches(listing, raw)) return "outOfScope";
+  if ((job.mode === "activate" || rechecking) &&
       !activation.inScope(source, entry, batch.products.get(String(listing?.product))))
     return "outOfScope";
   if (
@@ -252,7 +253,7 @@ async function applyItem(raw, source, job, session, batch, entry) {
     row.overrides?.price == null &&
     row.applied?.fields &&
     PRICE.some((k) => !same(product.get(k), row.applied.fields[k]));
-  if (job.mode === "activate" && editedPrice) return "outOfScope";
+  if ((job.mode === "activate" || rechecking) && editedPrice) return "outOfScope";
   const updatePrice = source.syncPrice && !editedPrice;
   const canRelease = updatePrice && row.overrides?.price == null &&
     !batch.supplier?.marketplaceAccount && isReady(batch.supplier) &&
@@ -573,6 +574,12 @@ async function applyItem(raw, source, job, session, batch, entry) {
   });
   const measured = coverage.measure(raw, allFields.variantPrices, product);
   if (orderable(product)) {
+    // Recovery has its own audit event. Record direct activations here so
+    // today's totals also include new products that went straight on sale.
+    if (!wasOrderable && !mayRecover) batch.events.push({
+      connection: source._id, job: job._id, listing: row._id, type: "first-activation",
+      message: "First orderable option released on an approved listing.",
+    });
     if (!wasOrderable && job.activatedProducts != null) job.activatedProducts++;
     // Count real changes to orderable selections, including partial releases
     // on a product that was already active. Evidence alone never counts.
@@ -758,6 +765,7 @@ async function processJob(job, reader, role) {
       !source.releaseWhenReady && !source.pendingSync
         ? source.feedEtag
         : null,
+      job,
     );
     if (!job.existingOnly) await require("./media").enrich(source, data.rows, reader, Listing, {
       prepare: job.mode === "prepare",
@@ -772,6 +780,7 @@ async function processJob(job, reader, role) {
       const name = plain(data.rows[0].brand, 100);
       await Connection.updateOne({ _id: source._id }, { $set: { name } });
     }
+    await require("./viewPriority").prioritize(source, job, data, Listing);
     const nextDigest = data.next
       ? crypto.createHash("sha256").update(String(data.next)).digest("hex")
       : null;
@@ -827,7 +836,7 @@ async function processJob(job, reader, role) {
         const batch = await loadBatch(rows, source, locked.mode, session);
         // A settings edit may land while the network read is in progress.
         // Discard the page rather than applying it under different terms.
-        if (locked.mode === "activate" && (!isReady(batch.supplier) ||
+        if ((locked.mode === "activate" || job.staged.rechecking) && (!isReady(batch.supplier) ||
             !await Connection.exists({
               _id: source._id, configurationRevision: locked.observedRevision,
               paused: { $ne: true },
@@ -840,7 +849,7 @@ async function processJob(job, reader, role) {
         }
         for (const [index, item] of rows.entries()) {
           const entry = batch.entries[index];
-          const outcome = await applyItem(item, source, locked, session, batch, entry);
+          const outcome = await applyItem(item, source, locked, session, batch, entry, job.staged.rechecking);
           if (outcome === "duplicate") continue;
           locked[outcome]++;
           locked.discovered++;

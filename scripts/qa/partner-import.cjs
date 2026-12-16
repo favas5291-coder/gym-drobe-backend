@@ -292,6 +292,7 @@ const item = (id, stock = 3, price = 1000) => ({
     assert.equal(firstBatch.published, 28);
     assert.equal(await Product.countDocuments({ name: /^Product batch-/ }), 30);
     assert.equal(await models.Audit.countDocuments({ job: firstBatch._id, type: "imported" }), 30);
+    assert.equal(await models.Audit.countDocuments({ job: firstBatch._id, type: "first-activation" }), 28);
     await models.Listing.updateOne(
       { connection: c._id, externalId: "batch-4" },
       { $set: { publicationHold: true, publicationState: "excluded" } },

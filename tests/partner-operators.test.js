@@ -83,7 +83,7 @@ test("long catalogue scans report recent page progress separately from complete 
 
 test("the supervisor keeps a slow brand open without attempting duplicate scheduler recovery", async t => {
   const { plan, restore } = require("../utils/operations/dispatch");
-  const { roles } = require("../utils/operations/health");
+  const { roles, catalogueWork } = require("../utils/operations/health");
   const { Job, Connection, Listing } = require("../models/PartnerImport");
   const { Task } = require("../models/DepartmentCase");
   const now = new Date(), old = new Date(+now-720000);
@@ -106,15 +106,28 @@ test("the supervisor keeps a slow brand open without attempting duplicate schedu
   assert.deepEqual(row.observedAt, old);
   assert.equal(await restore(source, now), false);
   const inventory = state("inventory", {heartbeat:now}, [brand], new Map([["A",job]]), +now);
-  const result = roles({catalogue:{inventory, pricing:inventory}, brands:1, pending:1}, +now);
+  // A second brand has already staged its page for the pricing worker.
+  // Preserve its valid lease when the first brand's reader stalls.
+  const pricingJob = { ...job, connection:"B", staged:{rows:[]} };
+  const pricing = state("pricing", {heartbeat:now}, [{...brand,_id:"B",syncPrice:true,lastPriceSync:now}],
+    new Map([["B",pricingJob]]), +now);
+  t.mock.method(Job, "aggregate", pipeline => ({
+    option: async () => pipeline[0].$match.active ? [job, pricingJob].map(row => ({
+      pricing: !!row.staged, running: row.status === "running", leaseUntil: row.leaseUntil,
+    })) : [],
+  }));
+  const result = roles({catalogue:{inventory, pricing}, brands:2, work:await catalogueWork(now)}, +now);
   assert.match(result.find(r=>r.id==="inventory").detail, /1 delayed · 1 with recent page progress/);
+  assert.equal(result.find(r=>r.id==="research").status, "Processing");
   job.leaseUntil = old;
   assert.match((await plan({}, {}, now))[0].row.action, /stalled/);
   const stalled = state("inventory", {heartbeat:now}, [brand], new Map([["A",job]]), +now);
-  const stages = roles({catalogue:{inventory:stalled, pricing:inventory}, brands:2, pending:2,
+  const stages = roles({catalogue:{inventory:stalled, pricing}, brands:2, work:await catalogueWork(now),
     latest:{updatedAt:now}}, +now);
   assert.equal(stages.find(r=>r.id==="research").status, "Delayed");
   assert.equal(stages.find(r=>r.id==="listing").status, "Processing");
+  const unknown = roles({catalogue:{inventory, pricing}, brands:2, latest:{updatedAt:now}}, +now);
+  assert.equal(unknown.find(r=>r.id==="listing").status, "No recent signal");
 });
 
 test("short schedules meet the 3 AM India recovery run and manual schedules stay manual", () => {

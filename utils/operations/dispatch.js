@@ -332,30 +332,53 @@ function present(row) {
     observedAt: row.observedAt, lastAttempt: row.lastAttempt, nextTry: row.nextTry };
 }
 
+function departmentHead(id, signal, assigned, resolved, events, now) {
+  const durations = resolved.filter(row => row.openedAt && row.verifiedAt <= now && row.openedAt <= row.verifiedAt)
+    .map(row => row.verifiedAt - row.openedAt);
+  const first = assigned[0];
+  return {
+    id, ...team(id), status: signal?.status || "No recent signal",
+    heartbeat: signal?.heartbeat || null, validUntil: signal?.validUntil || null,
+    lastWork: signal?.lastWork || null, cadence: signal?.cadence, detail: signal?.detail,
+    open: assigned.length, overdue: assigned.filter(t => t.dueAt <= now).length,
+    opened24h: events.filter(e => e.opened).length,
+    reopened24h: events.filter(e => e.reopened).length,
+    verified24h: events.filter(e => e.verified).length,
+    attempts: assigned.reduce((sum, t) => sum + (t.attempts || 0), 0),
+    // Reopened incidents have a different opening time. Never pair an old
+    // resolution event with a new opening or treat it as a zero-duration fix.
+    timedCases: durations.length,
+    meanResolutionMs: durations.length ?
+      Math.round(durations.reduce((sum, duration) => sum + duration, 0) / durations.length) : null,
+    priority: first && { owner: first.owner, reason: first.reason, brand: first.brand },
+    action: first ? present(first).action : signal?.action,
+  };
+}
+
 async function summary(now, roles = []) {
   const since = new Date(+now - 1440 * minute);
   const [latest, tasks, events] = await Promise.all([
     Lease.findById("department-dispatch").select("lastWork").maxTimeMS(maxTimeMS).lean(),
     Task.find({ $or: [{ state: { $ne: "resolved" } }, { verifiedAt: { $gte: since } }] })
       .select("-listings -pending -signature").sort({ escalated: -1, dueAt: 1 }).maxTimeMS(maxTimeMS).lean(),
-    Event.find({ at: { $gte: since, $lte: now }, $or: [{ verified: true }, { reopened: true }] })
-      .select("verified reopened role").maxTimeMS(maxTimeMS).lean(),
+    Event.find({ at: { $gte: since, $lte: now }, $or: [{ verified: true }, { reopened: true }, { opened: true }] })
+      .select("verified reopened opened role").maxTimeMS(maxTimeMS).lean(),
   ]);
   const asOf = latest?.lastWork || null;
   const open = tasks.filter(t => t.state !== "resolved");
-  const stale = !asOf || asOf > now || now - asOf > 6 * minute;
+  const stale = !asOf || asOf > now || now - asOf >= 6 * minute;
   const heads = ids.map(id => {
     const assigned = open.filter(t => t.role === id);
     // Only a committed dispatcher pass proves that the activation lead ran.
     const signal = id === "activation" ? {
       status: stale ? "No recent signal" : assigned.length ? "Needs review" : "Active",
+      heartbeat: asOf, validUntil: asOf && new Date(+asOf + 6 * minute),
+      cadence: "Every 3 minutes", detail: "Reviews restrictions and checks recovered products at checkout.",
       lastWork: asOf, action: "Monitor eligibility and independently verify recovered listings.",
     } : roles.find(r => r.id === (id === "checkout" ? "quality" : id));
-    return { id, ...team(id), status: signal?.status || "No recent signal",
-      lastWork: signal?.lastWork || null, open: assigned.length,
-      overdue: assigned.filter(t => t.dueAt <= now).length,
-      verified24h: events.filter(e => e.role === id && e.verified).length,
-      action: assigned.length ? present(assigned[0]).action : signal?.action };
+    return departmentHead(id, signal, assigned,
+      tasks.filter(t => t.role === id && t.state === "resolved"),
+      events.filter(e => e.role === id), now);
   });
   return { asOf, stale, heads,
     cases: tasks.map(present), open: open.length,

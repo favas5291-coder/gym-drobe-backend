@@ -65,6 +65,16 @@ router.get(
     };
   }),
 );
+router.get("/marketplace", async (req, res) => {
+  try {
+    const result = await require("../utils/operations/marketplace").report(req.query);
+    res.json({ success: true, ...result });
+  } catch (error) {
+    if (error.filter)
+      return res.status(400).json({ success: false, message: "Choose valid marketplace filters." });
+    res.status(503).json({ success: false, message: "Marketplace activity is temporarily unavailable." });
+  }
+});
 router.get("/performance", read(({ asOf }) =>
   require("../utils/operations/performance").report(asOf)));
 router.get(

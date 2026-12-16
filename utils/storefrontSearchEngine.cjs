@@ -1,6 +1,6 @@
 // Generated from gym-store/src/utils/smartSearch.js by scripts/build-search-engine.mjs.
 Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
-// src/utils/productPricing.js
+//#region src/utils/productPricing.js
 function number(value, fallback = 0) {
 	const n = Number(value);
 	return Number.isFinite(n) ? n : fallback;
@@ -19,7 +19,11 @@ function getOriginalPrice(product, size, color) {
 }
 function getDiscountPercentage(product, size, color) {
 	const variant = marketplaceVariantPrice(product, size, color);
-	if (variant) return variant.mrpUnitAmount ? Math.max(0, 100 * (1 - variant.customerUnitAmount / variant.mrpUnitAmount)) : 0;
+	if (variant) {
+		const { mrpUnitAmount: mrp, customerUnitAmount: paid } = variant;
+		if (!Number.isSafeInteger(mrp) || mrp <= paid) return 0;
+		return Math.floor((mrp - paid) * 100 / mrp);
+	}
 	return Math.min(100, Math.max(0, number(product?.discount)));
 }
 function getDiscountedPrice(product, size, color) {
@@ -27,7 +31,8 @@ function getDiscountedPrice(product, size, color) {
 	if (variant) return variant.customerUnitAmount / 100;
 	return Math.round(getOriginalPrice(product) * (1 - getDiscountPercentage(product) / 100));
 }
-// src/utils/cartUtils.js
+//#endregion
+//#region src/utils/cartUtils.js
 function isObject(value) {
 	return value != null && typeof value === "object" && !Array.isArray(value);
 }
@@ -67,9 +72,12 @@ function validSelection(product, size, color) {
 }
 function getVariantStock(product, selectedSize = null, selectedColor = null) {
 	if (unavailable(product) || !validSelection(product, selectedSize, selectedColor)) return 0;
-  const allowance = product.availabilityOptions?.find(v=>v.size===(option(selectedSize)||"") && v.color===(option(selectedColor)||""));
-  if (allowance) return allowance.available && allowance.remaining===1 ? 1 : 0;
-	if (!hasVariants(product)) return count(product.stock);
+	const allowance = product.availabilityOptions?.find((v) => v.size === (option(selectedSize) || "") && v.color === (option(selectedColor) || ""));
+	if (allowance) return allowance.available === true && allowance.remaining === 1 ? 1 : 0;
+	if (!hasVariants(product)) {
+		if (product.availabilityOptions?.length) return 0;
+		return count(product.stock);
+	}
 	const sizes = options(product.sizes);
 	const colors = options(product.colors);
 	let group = product.variants;
@@ -89,8 +97,10 @@ function getVariantStock(product, selectedSize = null, selectedColor = null) {
 	}
 	return own(group, "default") ? count(group.default) : 0;
 }
-// src/utils/catalogueOffer.js
+//#endregion
+//#region src/utils/catalogueOffer.js
 function catalogueOffer(product, matchingColors = product.colors?.length ? product.colors : [null], matchingSizes = product.sizes?.length ? product.sizes : [null], { minimum = 0, maximum = Infinity, ceiling = Infinity } = {}) {
+	const eligible = product.isActive !== false && !product.catalogueOnly && product.purchaseEligible !== false && product.purchasable !== false && product.delivery?.available !== false;
 	const withinBudget = (price) => price >= minimum && price <= maximum && price < ceiling;
 	if (Array.isArray(product.variantPrices) && product.variantPrices.length) {
 		let cheapest;
@@ -104,7 +114,7 @@ function catalogueOffer(product, matchingColors = product.colors?.length ? produ
 		if (!row) return null;
 		return {
 			price: row.customerUnitAmount / 100,
-			available: Boolean(cheapestAvailable),
+			available: eligible && Boolean(cheapestAvailable),
 			color: row.color || null,
 			size: row.size || null
 		};
@@ -113,7 +123,7 @@ function catalogueOffer(product, matchingColors = product.colors?.length ? produ
 	if (price !== null && !withinBudget(price)) return null;
 	for (const color of matchingColors) for (const size of matchingSizes) if (getVariantStock(product, size, color) > 0) return {
 		price,
-		available: true,
+		available: eligible && price > 0,
 		color,
 		size
 	};
@@ -125,7 +135,8 @@ function catalogueOffer(product, matchingColors = product.colors?.length ? produ
 	};
 }
 Object.freeze(["return", "exchange"]);
-// src/utils/productInformation.js
+//#endregion
+//#region src/utils/productInformation.js
 function productText(value) {
 	return typeof value === "string" ? value.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim() : "";
 }
@@ -150,7 +161,8 @@ function optionLabels(product) {
 		].includes(color) ? color : "Colour"
 	};
 }
-// src/utils/smartSearch.js
+//#endregion
+//#region src/utils/smartSearch.js
 /**
 * Catalogue-aware, bounded on-device search for the public product list.
 * No network request or private supplier fields are needed for suggestions.
@@ -435,7 +447,6 @@ function score(item, terms, queryText, originalQuery, index) {
 	else if (item.name.normalized === queryText) total += 1500;
 	else if (item.name.normalized.includes(queryText)) total += 260;
 	if (item.brand.normalized === queryText || item.category.normalized === queryText) total += 450;
-	if (Number(item.product.stock) > 0) total += 1;
 	return total;
 }
 function matchingOptions(options, terms, query) {
@@ -487,7 +498,7 @@ function searchCatalogue(productsOrIndex, query, { strict = false, limit = Infin
 			...offer
 		});
 	}
-	relevant.sort((a, b) => b.score - a.score);
+	relevant.sort((a, b) => b.score - a.score || Number(b.available) - Number(a.available));
 	const counts = (property) => {
 		const tally = /* @__PURE__ */ new Map();
 		for (const { product } of relevant) {
@@ -532,6 +543,7 @@ function searchCatalogue(productsOrIndex, query, { strict = false, limit = Infin
 		related
 	};
 }
+//#endregion
 exports.createSearchIndex = createSearchIndex;
 exports.indexForCatalogue = indexForCatalogue;
 exports.matchingOffer = matchingOffer;

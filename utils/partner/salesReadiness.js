@@ -125,4 +125,4 @@ function start(source, asOf = new Date()) {
   }
   return { add, report };
 }
-module.exports = { start, periods };
+module.exports = { start, periods, saleOptions };

@@ -124,7 +124,7 @@ async function prepareReport(context, state) {
     if (delta) Object.assign(main.counts, delta);
   }
   const notes = [digest(slot, main, supplemental, open, catalogue)];
-  if (slot.h === 21) notes.push(await verification.daily(slot, now, main.counts));
+  if (slot.h === 21) notes.push(await verification.daily(slot, now, main.counts, main.finance));
   await save(notes, context);
   return slot.at.toISOString();
 }

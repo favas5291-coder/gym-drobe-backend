@@ -156,6 +156,7 @@ const listing = new Schema(
     publicationState: {type:String,enum:["approval","approved","protected","excluded","blocked","published"]},
     prepared: mixed,
     lastVerified: Date,
+    linkedPageRetryAt: Date,
     baseline: mixed,
     inventory: mixed,
     verificationError: String,
@@ -165,6 +166,8 @@ const listing = new Schema(
   },
   options,
 );
+// Keep progress polling proportional to changes since the last read.
+listing.index({ updatedAt: 1 });
 listing.index({ connection: 1, externalId: 1 }, { unique: true });
 listing.index(
   { connection: 1, canonical: 1 },

@@ -344,3 +344,164 @@ test("a headless sitemap checkpoints at ten fresh items and resumes without dupl
   assert.equal(last.next, null);
   assert.deepEqual([...first.rows, ...last.rows].map(r => r.url), pages);
 });
+
+function approvedShop(host) {
+  const origin = "https://" + host + ".example";
+  return {
+    ...source, _id: "shop", origin, supplier: "supplier",
+    autoPublish: true, releaseWhenReady: true, dispatchConfirmed: true,
+    syncStock: true, syncPrice: true,
+    cataloguePermission: { approvedAt: new Date(), supplier: "supplier", origin, showPending: true },
+  };
+}
+const linkedQuery = rows => ({
+  select() { return this; }, limit() { return this; }, maxTimeMS() { return this; },
+  lean: () => rows,
+});
+
+test("an approved inventory pass prioritizes older linked pages, then checks a separate, bounded list of stale previews", async t => {
+  const { plan } = require("../utils/partner/linkedPages");
+  const { Listing } = require("../models/PartnerImport");
+  const shop = approvedShop("ordered");
+  const link = handle => shop.origin + "/products/" + handle;
+  const row = (handle, age = 20) => ({
+    canonical: link(handle), lastVerified: new Date(Date.now() - age * 60000),
+    publicationState: "blocked",
+  });
+  const query = t.mock.method(Listing, "find", filter => {
+    assert.equal(filter.connection, shop._id);
+    assert.equal(filter["source.hydrogen"], true);
+    assert.equal(filter.discontinued.$ne, true);
+    assert.equal(filter.publicationHold.$ne, true);
+    return linkedQuery([
+      row("polo", 26), row("cap", 30), row("fresh", 2),
+      { ...row("blocked", 45), linkedPageRetryAt: new Date(Date.now() + 86400000) },
+      { ...row("other", 60), canonical: "https://private.example/products/other" },
+      { ...row("sellable", 2), publicationState: "published" },
+      { ...row("not-listed", 80), publicationState: "published" },
+      row("test?query=unsafe", 60), row("../admin", 40),
+      row("a"), row("b"), row("c"), row("d"),
+    ]);
+  });
+  const pages = ["new", "polo", "second", "cap", "sellable"].map(link);
+  const state = { pages };
+  for (const job of [
+    undefined, { mode: "prepare" }, { mode: "import" }, { mode: "sync", existingOnly: true },
+  ]) await plan(shop, job, state);
+  for (const patch of [
+    { autoPublish: false }, { paused: true }, { credential: "private" }, { cataloguePermission: {} },
+  ]) await plan({ ...shop, ...patch }, { mode: "sync" }, state);
+  assert.equal(query.mock.callCount(), 0);
+  assert.deepEqual(state, { pages });
+  await plan(shop, { mode: "sync" }, state);
+  assert.deepEqual(state.pages, ["sellable", "cap", "polo", "new", "second"].map(link));
+  assert.deepEqual(state.rechecks, ["a", "b", "c"].map(link));
+  const partial = { pages, skipped: 1 };
+  await plan(shop, { mode: "sync" }, partial);
+  assert.equal(partial.rechecks, undefined);
+});
+
+test("an omitted preview needs fresh canonical Hydrogen evidence and every matching variant, never estimated MRP", async t => {
+  const { Listing } = require("../models/PartnerImport");
+  const { matches } = require("../utils/partner/linkedPages");
+  const shop = approvedShop("omitted");
+  const job = { mode: "sync" };
+  const canonical = shop.origin + "/products/test";
+  const html = render().replaceAll(source.origin, shop.origin);
+  const old = parse(html, canonical, shop);
+  const listing = { _id: "row", externalId: String(old.id), canonical, source: old,
+    publicationState: "blocked", lastVerified: new Date(Date.now() - 3600000) };
+  t.mock.method(Listing, "findOne", query => {
+    assert.equal(query["source.url"], canonical);
+    assert.equal(query.publicationState, "blocked");
+    assert.ok(query.lastVerified.$lte < new Date());
+    return linkedQuery(listing);
+  });
+  const calls = [];
+  const reader = async (_, address) => {
+    calls.push(address);
+    return { buffer: Buffer.from(address === canonical ? html : ""), url: address };
+  };
+  const cursor = JSON.stringify({
+    maps: [], pages: [], rechecks: [canonical], hydrogen: true, checked: 5, found: 5,
+  });
+  const result = await require("../utils/partner/adapters").page(shop, cursor, reader, null, job);
+  assert.equal(result.next, null);
+  assert.equal(result.total, 6);
+  assert.equal(result.rechecking, true);
+  assert.deepEqual(calls, [shop.origin + "/robots.txt", canonical]);
+  const [raw] = result.rows;
+  assert.ok(raw.offerProof);
+  assert.equal(raw.pageMrp.outcome, "missing");
+  assert.ok(matches(listing, raw));
+  for (const patch of [
+    { discontinued: true }, { publicationRestricted: true }, { id: 112 }, { brand: "different" },
+    { url: canonical + "-next" }, { variants: raw.variants.slice(1) }, { offerProof: undefined },
+    { fulfillmentReady: false }, { hydrogen: false },
+    ...["sku", "id", "color", "size"].map(field => ({
+      variants: raw.variants.map((v, i) => i === 2 ? { ...v, [field]: "changed" } : v),
+    })),
+  ]) assert.equal(matches(listing, { ...raw, ...patch }), false);
+  assert.equal(matches({ ...listing, discontinued: true }, raw), false);
+  assert.equal(matches({ ...listing, publicationState: "protected" }, raw), false);
+});
+
+test("a vanished or robots-denied linked page cannot refresh stock and repeated requests are suppressed", async t => {
+  const { Listing } = require("../models/PartnerImport");
+  const { recheck } = require("../utils/partner/linkedPages");
+  const writes = [];
+  t.mock.method(Listing, "findOne", query => linkedQuery({
+    _id: "row", canonical: query.canonical, lastVerified: new Date(Date.now() - 3600000),
+  }));
+  t.mock.method(Listing, "updateOne", (filter, change, options) => writes.push({ filter, change, options }));
+  const calls = [];
+  for (const denied of [false, true]) {
+    const shop = approvedShop(denied ? "denied" : "gone");
+    const reader = async (_, address) => {
+      if (address.endsWith("/robots.txt")) return {
+        buffer: Buffer.from(denied ? "User-agent: *\nDisallow: /products/" : ""),
+      };
+      calls.push(address);
+      throw Object.assign(Error("Missing product"), { httpStatus: 404 });
+    };
+    await assert.rejects(recheck(shop, { mode: "sync" }, shop.origin + "/products/test", reader),
+      error => denied ? error.code === "ROBOTS_DENIED" : error.httpStatus === 404);
+    const { filter, change, options } = writes.at(-1);
+    assert.equal(filter._id, "row");
+    assert.equal(filter.canonical, shop.origin + "/products/test");
+    assert.deepEqual(Object.keys(change.$set), ["linkedPageRetryAt"]);
+    assert.ok(change.$set.linkedPageRetryAt > Date.now() + 3600000);
+    assert.equal(options.timestamps, false);
+  }
+  assert.equal(writes.length, 2);
+  assert.deepEqual(calls, ["https://gone.example/products/test"]);
+});
+
+test("a Hydrogen product group verifies only exact complete offers and is checked again before payment", async () => {
+  const { resolve } = require("../utils/partner/mrp");
+  const shop = approvedShop("group");
+  const canonical = shop.origin + "/products/test";
+  const html = render().replaceAll(source.origin, shop.origin);
+  const row = parse(html, canonical, shop);
+  const group = {
+    "@type": "ProductGroup", productGroupID: String(row.id), url: canonical,
+    description: "MRP for all variants: ₹1,599",
+    hasVariant: row.variants.map(v => ({
+      "@type": "Product", sku: v.sku, size: v.size, color: v.color,
+      url: canonical + "?variant=" + v.id,
+      offers: { "@type": "Offer", price: v.sourcePrice, priceCurrency: "INR" },
+    })),
+  };
+  const read = patch => parse(html + '<script type="application/ld+json">' +
+    JSON.stringify({ ...group, ...patch }) + "</script>", canonical, shop);
+  const confirmed = read();
+  const prices = item => resolve(item, shop).variants.map(v => v.mrp);
+  assert.deepEqual(prices(confirmed), Array(5).fill(1599));
+  for (const patch of [
+    { productGroupID: "other" }, { description: "MRP for all sizes: ₹1599" },
+    { hasVariant: group.hasVariant.slice(1) }, { description: "₹1599" },
+  ]) assert.deepEqual(prices(read(patch)), Array(5).fill(undefined));
+  const refreshed = await liveProduct(shop, { source: confirmed }, async (_, address) =>
+    ({ buffer: Buffer.from(address === canonical ? html : "") }));
+  assert.deepEqual(prices(refreshed), Array(5).fill(undefined));
+});

@@ -1,7 +1,8 @@
 "use strict";
 const { Parser } = require("htmlparser2");
 const { hundredths, restrictedPrice } = require("./pricing");
-const { usable, fingerprint } = require("./pageMrp");
+const { usable, fingerprint, extract } = require("./pageMrp");
+const { conflictingGtin } = require("./mrpIdentity");
 function verify(condition, reason = "product") {
   if (!condition) throw Error("Cannot verify " + reason + ".");
 }
@@ -231,6 +232,7 @@ function decode(html, url, source) {
     if (v.id === selected.id)
       verify(
         v.sku === selected.sku &&
+          !conflictingGtin(v, selected, doc, offer) &&
           v.availableForSale === selected.availableForSale &&
           money(v.price) === publicAmount,
         "price match",
@@ -238,6 +240,7 @@ function decode(html, url, source) {
     return {
       id: gid(v.id, "ProductVariant"),
       sku: v.sku,
+      barcode: v.barcode,
       price: v.price.amount,
       available: v.availableForSale,
       option1: opt.name,
@@ -299,14 +302,18 @@ function decode(html, url, source) {
   row.sitemapProduct = true;
   row.offerPage = true;
   row.hydrogen = true;
-  // This page has just been checked. Record the observation only. Shopify
-  // declarations retain their original product/variant scope in mrpEvidence.
-  // Never turn the public offer into page evidence or a price ceiling.
-  row.pageMrp = {
-    attemptedAt: Date.now(), checkedAt: Date.now(),
-    outcome: declared.length || row.variants.some(v => v.mrpEvidence?.length)
-      ? "evidence" : "missing",
-  };
+  // Hydrogen bypasses the generic price crawler. If the same response
+  // includes a ProductGroup, check the complete group against these exact
+  // IDs, option labels, SKUs and INR offers. Re-run at payment as well.
+  // The default offer on its own remains scoped to the selected variant.
+  const checkedAt = Date.now();
+  row.pageMrp = html.includes("ProductGroup")
+    ? extract(html, row, checkedAt, true)
+    : { attemptedAt: checkedAt, checkedAt, outcome: "missing" };
+  if (row.pageMrp.outcome === "missing" &&
+      (declared.length || row.variants.some(v => v.mrpEvidence?.length) ||
+       require("./mrp").sharedProductPrice(row, row.description)))
+    row.pageMrp.outcome = "evidence";
   // Only corroborate a common price when ALL variants actually carry it.
   // Neither this nor compare-at is evidence of MRP or permission to buy.
   if (

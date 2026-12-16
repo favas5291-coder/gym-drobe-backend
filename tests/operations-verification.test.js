@@ -8,6 +8,10 @@ const { changes, warnings, changesNote, daily, dailyNote, checkLeases } = requir
 const { Message } = require("../models/FounderInbox");
 const { Job, Audit, Connection } = require("../models/PartnerImport");
 const { Sweep } = require("../models/Performance");
+const { catalogueWork, roles } = require("../utils/operations/health");
+const { summary } = require("../utils/operations/dispatch");
+const { Lease } = require("../models/Operations");
+const { Task, Event } = require("../models/DepartmentCase");
 
 const now = new Date("2026-12-15T15:30:00Z");
 const since = new Date(+now - 21 * 3600000);
@@ -46,6 +50,39 @@ test("daily report labels synthetic checks, measured scan speed and unavailable 
   const missing = dailyNote(slot, now, {});
   assert.match(missing.body, /Checkout probe results unavailable/);
   assert.doesNotMatch(missing.body, /NaN|undefined|0%|closures · 0/);
+});
+
+test("the private daily summary distinguishes current sales readiness from activity and unknown revenue", () => {
+  const note = dailyNote(slot, now, {
+    market: { brands: 3, added: 4, since, asOf: now, adding: 1, queued: 5, shoppable: 14, variants: null,
+      unknown: 3, mrp: 7, secret: "private" },
+    discovered: 6, activations: 4, orders: 2, paid: 1,
+    finance: { sales: 129900, estimatedContribution: -800, received: null, token: "private" },
+  });
+  assert.match(note.body, /Orders placed · 2 · Paid in full · 1/);
+  assert.match(note.body, /₹1,299 .*Receipts before refunds · pending .*Estimated contribution · ₹-8/);
+  assert.match(note.body, /New source listings discovered · 6/);
+  assert.match(note.body, /Added since midnight IST on 2026-12-15 · 4/);
+  assert.match(note.body, /activated or restored · 4/);
+  assert.match(note.body, /Being added · 1 · Queued additions · 5/);
+  assert.match(note.body, /Shoppable products · 14 · Shoppable variants · unavailable/);
+  assert.doesNotMatch(JSON.stringify(note), /private|undefined|NaN/);
+  assert.equal(insert(note, prefs, now).updateOne.update.$setOnInsert.delivery, "inbox");
+});
+
+test("research and listing work require their own current lease and a fresh worker signal", () => {
+  const runner = { status: "Active", brands: 1, delayed: 0, heartbeat: now, lastWork: since };
+  const lane = { active: 1, queued: 0, stalled: 0, leaseUntil: new Date(+now + 10000) };
+  const team = asOf => roles({ brands: 1, catalogue: { pricing: runner, inventory: runner },
+    work: { research: lane, listing: { active: 0, queued: 1, stalled: 0 } } }, asOf);
+  const [reader, writer] = team(now);
+  assert.equal(reader.status, "Processing");
+  assert.deepEqual(reader.validUntil, lane.leaseUntil);
+  assert.equal(writer.status, "Queued");
+  assert.equal(writer.lastWork, since);
+  assert.notEqual(team(reader.validUntil)[0].status, "Processing");
+  assert.equal(team(new Date(+now + 90000))[0].status, "No recent signal");
+  assert.equal(team(new Date(+now + 90000))[2].status, "No recent signal");
 });
 
 const port = process.env.GYMDROBE_WATCHDOG_MONGO_PORT;
@@ -112,6 +149,42 @@ test("brand changes, expired leases, quote deduplication and timed scans on a di
     assert.ok(alerts.every(a => insert(a, prefs, end).updateOne.update.$setOnInsert.delivery === "inbox"));
     await Connection.updateOne({ _id: connection }, { $set: { lastSuccess: end } });
     assert.equal((await warnings(range.since, end)).length, 1);
+    await Audit.collection.insertMany([
+      { type: "first-activation", createdAt: at, connection, listing },
+      { type: "first-activation", createdAt: at, connection, listing: id() },
+      { type: "first-activation", createdAt: end, connection, listing: id() },
+    ]);
+    const updated = await daily(range, end, { caseVerified: 0 });
+    assert.match(updated.body, /Distinct listings activated or restored · 2/);
+    assert.match(updated.body, /Connected brands · 1 · Imported products · 0/);
+    assert.match((await changes(range.since, new Date(+end - 1)))[0].body, /New listings opened for sale · 2/);
+    await Job.collection.insertOne({ connection: id(), active: true, status: "queued", due: end,
+      staged: { page: "private" } });
+    const lanes = await catalogueWork(end);
+    assert.equal(lanes.research.active, 1);
+    assert.equal(lanes.research.stalled, 1);
+    assert.equal(lanes.listing.active, 0);
+    assert.equal(lanes.listing.queued, 1);
+    assert.equal(lanes.finished.passes, 1);
+    assert.doesNotMatch(JSON.stringify(lanes), /private/);
+
+    await Lease.collection.insertOne({ _id: "department-dispatch", lastWork: end });
+    const open = { _id: "hold", state: "evidence", attempts: 3, role: "activation", owner: "Pricing lead",
+      reason: "Verify official MRP", brand: "Sample", dueAt: at, openedAt: at, pending: ["private"] };
+    await Task.collection.insertMany([open, { ...open, _id: "closed", state: "resolved", verifiedAt: end }]);
+    await Event.collection.insertMany([{ role: open.role, opened: true, at },
+      { role: open.role, reopened: true, at }, { role: open.role, verified: true, at }]);
+    const dispatch = await summary(end);
+    const head = dispatch.heads.find(row => row.id === "activation");
+    assert.deepEqual(head.priority, { owner: open.owner, brand: open.brand, reason: open.reason });
+    assert.deepEqual(head.heartbeat, end);
+    assert.equal(head.attempts, 3);
+    assert.equal(head.verified24h, 1);
+    assert.equal(head.reopened24h, 1);
+    assert.equal(head.opened24h, 1);
+    assert.equal(head.meanResolutionMs, 120000);
+    assert.doesNotMatch(JSON.stringify(dispatch), /private/);
+    assert.equal((await summary(new Date(+end + 370000))).stale, true);
   } finally {
     if (mongoose.connection.name === db) await mongoose.connection.dropDatabase();
     await mongoose.disconnect();

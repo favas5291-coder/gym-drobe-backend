@@ -142,7 +142,7 @@ async function plan(req, bad, session = null) {
     .populate({
       path: "product",
       select:
-        "price isActive catalogueOnly previewStatus.pending stockStatus stock variants availabilityOptions.color availabilityOptions.size availabilityOptions.available availabilityOptions.remaining variantPrices.size variantPrices.color variantPrices.customerUnitAmount +partnerListing +partnerArchived",
+        "price isActive catalogueOnly delivery.available previewStatus.pending stockStatus stock variants availabilityOptions.color availabilityOptions.size availabilityOptions.available availabilityOptions.remaining variantPrices.size variantPrices.color variantPrices.customerUnitAmount +partnerListing +partnerArchived",
       options: { session },
       retainNullValues: true,
       transform: (doc, id) => doc || { _id: id, missing: true },

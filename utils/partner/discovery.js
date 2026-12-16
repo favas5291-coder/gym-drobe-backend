@@ -169,7 +169,7 @@ async function upgradeCursor(source, job, readCompleted) {
     done, checked: 0, pages: state.pages || [], found: state.found, skipped: 0, reasons: {},
   });
 }
-async function sitemap(source, cursor, reader) {
+async function sitemap(source, cursor, reader, job) {
   const { structured } = require("./adapters");
   const state = cursor
     ? JSON.parse(cursor)
@@ -193,7 +193,7 @@ async function sitemap(source, cursor, reader) {
   // because Ajax returned 404. Replay once only when no product was imported.
   if (!state.pageFormats && !state.found && state.skipped &&
       state.skipped === state.reasons?.http404 && source.platform === "shopify")
-    return sitemap(source, null, reader);
+    return sitemap(source, null, reader, job);
   state.done ??= [];
   state.found ??= 0;
   state.skipped ??= 0;
@@ -257,20 +257,28 @@ async function sitemap(source, cursor, reader) {
     source.platform === "shopify" &&
     !policy.getCrawlDelay("GymDrobePartnerImporter");
   const pairedLimit = source.syncPrice === false || source.interval >= 60 ? 3 : 5;
+  if (standard && !state.maps.length && !state.checked && !state.done.length && state.pages.length)
+    await require("./linkedPages").plan(source, job, state);
+  // A separate pricing batch lets the worker recheck prior approval and
+  // identity transactionally, without changing normal sitemap discovery.
+  const rechecking = !state.pages.length && Boolean(state.rechecks?.length);
+  const pending = rechecking ? state.rechecks : state.pages;
   let bytes = 0;
   for (
     let i = 0;
     i < (standard ? (state.hydrogen ? 10 : pairedLimit) : 1) &&
     bytes < 1000000 &&
     !state.maps.length &&
-    state.pages.length &&
+    pending.length &&
     Date.now() - start < 10000;
     i++
   ) {
-    const url = state.pages.shift();
+    const url = pending.shift();
     state.done.push(url);
     try {
-      const products = await product(source, url, reader, state);
+      const products = rechecking
+        ? [await require("./linkedPages").recheck(source, job, url, reader)]
+        : await product(source, url, reader, state);
       bytes += Buffer.byteLength(JSON.stringify(products));
       rows.push(...products);
       state.found += products.length;
@@ -289,7 +297,7 @@ async function sitemap(source, cursor, reader) {
       skip(e);
     }
   }
-  const more = state.maps.length || state.pages.length;
+  const more = state.maps.length || state.pages.length || state.rechecks?.length;
   if (!more && !state.found) throw Object.assign(connectionError(),{
     discoverySummary:{discoverySkipped:state.skipped, discoveryReasons:state.reasons, discoveryMethod:"sitemap"}
   });
@@ -300,11 +308,12 @@ async function sitemap(source, cursor, reader) {
   }
   return {
     rows,
+    ...(rechecking ? { rechecking: true } : {}),
     discoveryMethod: "sitemap",
     skipped: state.skipped,
     reasons: state.reasons,
     ...(source.platform === "shopify" && !state.maps.length
-      ? { total: state.checked + state.pages.length }
+      ? { total: state.checked + state.pages.length + (state.rechecks?.length || 0) }
       : {}),
     next: more ? JSON.stringify(state) : null,
   };
