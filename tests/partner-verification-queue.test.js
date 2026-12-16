@@ -74,6 +74,43 @@ test("private verification from a new source, resumed jobs and safe targeted ret
   };
   const first = await create("new");
   const fresh = [product("one"), product("two")];
+  await t.test("an unreadable policy can be rechecked once for a private import, a policy denial cannot", async()=>{
+    const c=await create("migration",{configuredBy:actor,mrpDraft:{mode:"auto",id:"private",check:"failed"}});
+    const health=require("../utils/partner/sourceHealth");
+    const outcome={issue:"needs-access",active:false,observedRevision:0};
+    const scanError="Cannot confirm website crawl permission. Use an official partner feed.";
+    assert.equal(await health.recover(c,{...outcome,scanError:"Partner robots policy excludes this page."},read(fresh)),undefined);
+    assert.deepEqual(await health.recover(c,{...outcome,scanError},read(fresh)),{valid:true,queued:true});
+    const active=await Job.findOne({connection:c._id,active:true});
+    assert.equal(active.mode,"prepare");
+    assert.equal((await finish(active._id,read(fresh))).inspectedProducts,2);
+    assert.equal(await health.recover(c,{...outcome,scanError},read(fresh)),undefined);
+    assert.equal(await Product.countDocuments(),0);
+  });
+  await t.test("anonymous root feed recovers through private website discovery, retaining the saved connection", async()=>{
+    const c=await create("root",{platform:"feed",feed:"https://root.example.com/"});
+    const a=await call(c);
+    const result=await finish(a.job,read(fresh));
+    assert.equal(result.inspectedProducts,2,result.scanError);
+    const saved=await Connection.findById(c._id);
+    assert.equal(saved.feed,c.origin+"/");
+    assert.equal(saved.lastReadable.type,"website");
+    assert.ok(saved.lastReadable.fields.includes("variants"));
+    assert.equal(await Product.countDocuments(),0);
+  });
+  await t.test("expired price evidence cannot block the private inventory scan or authorize a live change", async()=>{
+    const c=await create("book",{mrpDraft:{mode:"feed",until:0,id:"expired",check:"pending"}});
+    const a=await call(c);
+    const result=await finish(a.job,read(fresh));
+    assert.equal(result.inspectedProducts,2,result.scanError);
+    assert.equal(result.issue,"mrp-source");
+    assert.equal(result.stage,"verification");
+    const saved=await Connection.findById(c._id);
+    assert.equal(saved.mrpDraft.check,"partial");
+    assert.equal(saved.lastReadable.valid,true);
+    assert.equal(saved.lastGoodVerification?.at,undefined);
+    assert.equal(await Product.countDocuments(),0);
+  });
   await t.test("one action detects the advertised feed, verifies privately and imports no duplicates", async () => {
     const [a, b] = await Promise.all([call(first), call(first, "prepare")]);
     assert.equal(String(a.job), String(b.job));

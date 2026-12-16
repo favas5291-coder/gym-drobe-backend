@@ -55,7 +55,29 @@ module.exports = async function check(server, customer, admin, order) {
   assert.equal((await call(customer)).unread, 0);
   await call(customer, "DELETE", "/" + item.id);
   assert.ok(!(await call(customer)).items.some(message => message.id === item.id));
+  // Simulate messages queued through the quiet hours. No push credentials or
+  // device addresses are present in this disposable test database.
+  const { Dispatch } = require("../../models/Communication");
+  const owner = "u:" + customer;
+  await call(customer, "PATCH", "/preferences", { stock:true, offers:true });
+  await Dispatch.insertMany([
+    { _id:"customer-stock", owner, topic:"stock" },
+    { _id:"customer-offer", owner, topic:"offers" },
+    { _id:"customer-order", owner, topic:"orders" },
+    { _id:"admin-stock", owner:"u:" + admin, topic:"stock" },
+  ].map(row => ({...row, status:"queued", due:new Date(Date.now() + 3600000)})));
+  const state = async key => (await Dispatch.findById(key)).status;
+  await call(customer, "PATCH", "/preferences", { stock:false });
+  assert.equal(await state("customer-stock"), "suppressed");
+  assert.equal(await state("customer-offer"), "queued");
+  assert.equal(await state("customer-order"), "queued");
+  assert.equal(await state("admin-stock"), "queued");
   await call(customer, "PATCH", "/preferences", { orders:false, payments:false, delivery:false });
+  assert.equal(await state("customer-order"), "suppressed");
+  await call(customer, "PATCH", "/preferences", { push:false });
+  assert.equal(await state("customer-offer"), "suppressed");
+  assert.equal(await state("admin-stock"), "queued");
+  console.info("PASS queued sends suppressed by purpose and channel after withdrawal, other accounts untouched.");
   await Order.collection.updateOne({_id:id}, {$set:{status:"shipped", updatedAt:new Date()}});
   const withdrawn = await poll();
   assert.equal(withdrawn.unread, 0);

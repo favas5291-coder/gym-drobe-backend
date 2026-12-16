@@ -161,13 +161,14 @@ async function loadBatch(rows, source, mode, session) {
       if (changed.length)
         await Product.bulkSave(changed, { session, validateBeforeSave: false });
       if (pending.length) await Listing.bulkSave(pending, { session });
-      if (events.length) await Audit.insertMany(events, { session });
+      const written = events.length ? await Audit.insertMany(events, { session }) : [];
       if (successful.length)
         await Failure.updateMany(
           { connection: source._id, identity: { $in: successful }, open: true },
           { $set: { open: false } },
           { session },
         );
+      return written;
     },
   };
 }

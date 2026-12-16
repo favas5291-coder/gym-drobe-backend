@@ -57,7 +57,8 @@ async function readHtml(source, url, reader) {
 }
 
 async function extractProduct(html,url,source,structured) {
-  const rows = structured(html,url);
+  const rows = require("./supplementPage").extract(html,url,structured(html,url));
+  if(rows[0]?.sourceFormat==="public-option-tree") return rows;
   const renderer = require("./renderedPage");
   if (!rows.length || renderer.needsInspection?.(rows)) {
     const verified = await renderer.inspect(html,url,source,structured);

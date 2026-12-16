@@ -46,7 +46,7 @@ test("p75 weights by observation, not number of server windows", () => {
   accumulate(bins,{api_Product:{200:1,400:1},mobile_CLS:{123:1,900:1}});
   const {field,apis} = distributions(bins);
   assert.deepEqual(field,[{device:"mobile",metric:"CLS",samples:4,p75:0.123,target:0.1}]);
-  assert.deepEqual(apis,[{name:"Product",samples:4,p75:200,target:300}]);
+  assert.deepEqual(apis,[{name:"Product",samples:4,p50:100,p75:200,p95:400,target:300}]);
   assert.equal(regressions([{samples:19,p75:301,target:300}]),0);
   assert.equal(regressions([{samples:20,p75:301,target:300}]),1);
 });
@@ -55,7 +55,7 @@ test("streaming one hundred thousand observations uses a bounded histogram", () 
   const bins = {};
   for (let n=0; n<100000; n++) accumulate(bins,{api_Search:{[n%10]:1}});
   assert.equal(Object.keys(bins.api_Search).length,10);
-  assert.deepEqual(distributions(bins).apis[0],{name:"Search",p75:7,samples:100000,target:400});
+  assert.deepEqual(distributions(bins).apis[0],{name:"Search",p50:4,p75:7,p95:9,samples:100000,target:400});
 });
 
 test("API telemetry omits private routes and distinguishes internal requests", () => {

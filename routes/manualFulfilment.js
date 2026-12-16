@@ -4,7 +4,7 @@ const { isObjectIdOrHexString } = require("mongoose");
 const { protect, adminOnly } = require("../middleware/authMiddleware");
 const Order = require("../models/Order");
 const { Line } = require("../models/ManualFulfilment");
-const { invalid, edits, review } = require("../utils/partner/manualLine");
+const { invalid, edits, review, awaitingReceipt } = require("../utils/partner/manualLine");
 const { indicators } = require("../utils/partner/manualMonitor");
 
 const { transaction } = require("../utils/purchasing/policy");
@@ -125,6 +125,13 @@ async function write(req, action) {
     } else {
       if (!view.allowedStatuses.includes(req.body.status) ||
           (owner && !view.assignedToMe)) throw conflict();
+      // A reported submission locks this line until the assigned operator
+      // supplies the receipt. This endpoint never places a supplier order.
+      if (req.body.status === awaitingReceipt && (req.body.submitted !== true ||
+          Object.keys(req.body).some(key => !["version", "status", "submitted"].includes(key))))
+        throw invalid("Confirm the submission before locking this item for review.", 409);
+      if (req.body.status === "Purchased" && view.receiptOnly && req.body.receiptConfirmed !== true)
+        throw invalid("Confirm an existing receipt for this exact item. Do not order again.", 409);
       const changes = edits(order, line, req.body, at);
       if (!line.purchasedAt && !changes.purchasedAt &&
           ["supplierOrderNumber", "purchasePaise"].some(k => changes[k] != null))
@@ -137,7 +144,7 @@ async function write(req, action) {
       const result = review(order, { ...line, ...changes }, listing, connection);
       if (result.status !== changes.status) throw conflict();
       Object.assign(fields, changes, indicators(result));
-      audit = fields.status;
+      audit = view.receiptOnly && fields.purchasedAt ? "Supplier receipt reconciled" : fields.status;
     }
     const fence = await Order.updateOne(
       { _id: line.order }, { $inc: { __v: 1 } }, { session, timestamps: false },

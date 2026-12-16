@@ -55,7 +55,7 @@ test("daily report labels synthetic checks, measured scan speed and unavailable 
 test("the private daily summary distinguishes current sales readiness from activity and unknown revenue", () => {
   const note = dailyNote(slot, now, {
     market: { brands: 3, added: 4, since, asOf: now, adding: 1, queued: 5, shoppable: 14, variants: null,
-      unknown: 3, mrp: 7, secret: "private" },
+      unknown: 3, mrp: 7, secret: "private", actions: ["Sample brand · Check the catalogue address."] },
     discovered: 6, activations: 4, orders: 2, paid: 1,
     finance: { sales: 129900, estimatedContribution: -800, received: null, token: "private" },
   });
@@ -65,6 +65,7 @@ test("the private daily summary distinguishes current sales readiness from activ
   assert.match(note.body, /Added since midnight IST on 2026-12-15 · 4/);
   assert.match(note.body, /activated or restored · 4/);
   assert.match(note.body, /Being added · 1 · Queued additions · 5/);
+  assert.match(note.body, /Next steps by brand\nSample brand · Check the catalogue address/);
   assert.match(note.body, /Shoppable products · 14 · Shoppable variants · unavailable/);
   assert.doesNotMatch(JSON.stringify(note), /private|undefined|NaN/);
   assert.equal(insert(note, prefs, now).updateOne.update.$setOnInsert.delivery, "inbox");

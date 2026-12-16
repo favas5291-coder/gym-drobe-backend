@@ -40,12 +40,16 @@ function valid(body) {
     value >= 0 && value <= (key === "CLS" ? 100 : 120000));
 }
 
-// Nearest-rank p75 for discrete times (rounded to ms) and shifts (0.001).
-function percentile(counts) {
+// Nearest-rank percentiles for discrete times (rounded to ms) and shifts (0.001).
+function percentile(counts, api) {
   const bins = Object.keys(counts).map(Number).sort((a,b) => a - b);
   const samples = bins.reduce((sum,bin) => sum + counts[bin], 0);
-  let rank = Math.ceil(samples * 0.75);
-  for (const bin of bins) if ((rank -= counts[bin]) <= 0) return {p75:bin, samples};
+  if (!samples) return;
+  function at(q) {
+    let rank = Math.ceil(samples * q);
+    for (const bin of bins) if ((rank -= counts[bin]) <= 0) return bin;
+  }
+  return {p75:at(0.75), samples, ...(api && {p50:at(0.5), p95:at(0.95)})};
 }
 
 function accumulate(combined, histograms) {
@@ -63,7 +67,7 @@ function distributions(combined) {
       errors.push({name:metric,client:bins[1] || 0,server:bins[2] || 0,timeout:bins[3] || 0,closed:bins[4] || 0});
       continue;
     }
-    const values = percentile(bins);
+    const values = percentile(bins, origin === "api");
     if (!values) continue;
     if (origin === "api") apis.push({name:metric,...values,target:apiTargets[metric]});
     else if (origin === "timing") diagnostics.push({name:metric + " · " + group,...values});
@@ -93,13 +97,15 @@ async function readings(asOf, minutes = 1440) {
   const cursor = Samples.find({at:{$gt:new Date(+asOf - minutes * minute),$lte:asOf}})
     .select("histograms at release -_id").sort({at:-1}).maxTimeMS(5000).lean().cursor({batchSize:60});
   for await (const row of cursor) {
-    if (minutes > 30) {
-      accumulate(merged,row.histograms);
-      if (/^[a-f0-9]{12}$/.test(row.release) && (releases.has(row.release) || releases.size < 2)) {
-        if (!releases.has(row.release)) releases.set(row.release, {});
-        const timings = Object.entries(row.histograms).filter(([key]) => key.startsWith("api_"));
-        accumulate(releases.get(row.release),Object.fromEntries(timings));
-      }
+    if (minutes > 30) accumulate(merged,row.histograms);
+    // For health checks retain only the two latest backend releases within
+    // the recent window. This separates a rollout from its predecessor.
+    if ((minutes > 30 || asOf - row.at < 15 * minute) &&
+        /^[a-f0-9]{12}$/.test(row.release) && (releases.has(row.release) || releases.size < 2)) {
+      if (!releases.has(row.release)) releases.set(row.release, {});
+      const timings = Object.entries(row.histograms).filter(([key]) =>
+        /^api_(?:Catalogue|Product|Search|Quote)$/.test(key) || /^mobile_(?:LCP|INP|CLS|Batch)$/.test(key));
+      accumulate(releases.get(row.release),Object.fromEntries(timings));
     }
     if (asOf - row.at < 15 * minute) accumulate(recent,row.histograms);
     else if (asOf - row.at < 30 * minute) accumulate(previous,row.histograms);
@@ -107,7 +113,10 @@ async function readings(asOf, minutes = 1440) {
   const latest = distributions(recent);
   return { ...distributions(merged), recentApis:latest.apis,
     fieldTrends:fieldTrends(distributions(previous).field,latest.field,asOf),
-    releases:Array.from(releases, ([release,bins]) => ({ release, apis:distributions(bins).apis })) };
+    releases:Array.from(releases, ([release,bins]) => {
+      const {apis, field} = distributions(bins);
+      return {release, apis, mobile:field};
+    }) };
 }
 
 function meter(save = doc => Samples.create(doc), commit) {
@@ -150,6 +159,15 @@ function meter(save = doc => Samples.create(doc), commit) {
   }
   function observe(req,res,next) {
     const name = apiName(req.method,req.path);
+    // Prioritise payment and reconciliation while active, without collecting
+    // their routes or status codes in telemetry.
+    if (!name && req.method === "POST" &&
+        /^\/api\/(?:payment-webhooks(?:\/|$)|payments\/razorpay\/(?:verify|order|check)\/?$)/.test(req.path) &&
+        !isProbe(req)) {
+      const release = beginQuote();
+      res.once("finish", () => release(res.statusCode));
+      res.once("close", () => release());
+    }
     if (name && !isProbe(req)) {
       const began = performance.now();
       const startup = process.uptime() < 30;
@@ -159,14 +177,14 @@ function meter(save = doc => Samples.create(doc), commit) {
       function end(closed) {
         if (ended) return;
         ended = true;
-        if (releaseQuote) releaseQuote();
+        const elapsed = performance.now() - began;
+        if (releaseQuote) releaseQuote(closed ? 0 : res.statusCode, elapsed);
         if (!admit(false)) return;
         const status = res.statusCode;
         if (closed || status >= 400) {
           // Disjoint buckets. A disconnect is not proof of a timeout.
           record("error_" + name, closed ? 4 : status === 408 || status === 504 ? 3 : status >= 500 ? 2 : 1);
         } else if (status >= 200 && status < 300) {
-          const elapsed = performance.now() - began;
           record("api_" + name, elapsed);
           record("timing_" + name + (startup ? "_Starting" : "_Warm"), elapsed);
           if (name === "Quote") record(overlap ? "timing_Quote_Scanning" : "timing_Quote_Idle", elapsed);

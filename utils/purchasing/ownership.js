@@ -3,7 +3,7 @@ const { Attempt, Policy, Control } = require("../../models/Purchasing");
 const Supplier = require("../../models/Supplier");
 const User = require("../../models/User");
 const Ticket = require("../../models/SupportTicket");
-const { serialize } = require("../partner/manualLine");
+const { serialize, awaitingReceipt } = require("../partner/manualLine");
 const { hydrate } = require("../partner/manualMonitor");
 const { eligible, verifiedOrder } = require("./rules");
 const { inScope, waitUntil } = require("./policy");
@@ -52,7 +52,13 @@ function decision(row, actor, attempt, policy, control, operator, supplier, hold
   // A claim may stop automation while a listing needs attention. No link or
   // recipient details are authorized until the source checks also pass.
   const canClaim = Boolean(safe && (available || (checking && !line.assignedTo)));
-  const canOpen = owner && authorized && !!view.sourceUrl && view.sourceEligible;
+  const waitingReceipt = line.status === awaitingReceipt;
+  const canOpen = owner && !waitingReceipt && authorized && !!view.sourceUrl && view.sourceEligible;
+  // A manual purchase can consume the last unit. Reconcile an existing
+  // receipt only for the same validated supplier, product and exact option.
+  // No other operator, automatic submission or changed identity qualifies.
+  const receiptOnly = Boolean(owner && authorized && result.sourceUrl &&
+    (waitingReceipt || view.availability !== "available"));
   const auto = inScope(policy, control, order);
   const queued = safe && available && auto && (line.version === 0 || line.released);
   const until = queued && waitUntil(policy, line);
@@ -63,6 +69,7 @@ function decision(row, actor, attempt, policy, control, operator, supplier, hold
   else if (stopping) purchaseState = "Waiting for automation to stop";
   else if (checking) purchaseState = "Automatic check in progress";
   else if (hold) purchaseState = "Customer issue under review";
+  else if (owner && waitingReceipt) purchaseState = "Check supplier receipt";
   else if (owner) purchaseState = "Assigned to you";
   else if (safe && assignedTo) purchaseState = "Assigned to " + assignedTo;
   else if (queued) purchaseState = until > Date.now() ? "Waiting for takeover" : "Automatic purchasing";
@@ -75,9 +82,10 @@ function decision(row, actor, attempt, policy, control, operator, supplier, hold
   }
   if ((!line.purchasedAt && !owner) || (line.assignedTo && !assignedToMe))
     view.allowedStatuses = [];
-  if (owner && !canOpen) view.allowedStatuses = view.allowedStatuses.filter(s => s !== "Purchased");
+  if (owner && !canOpen && !receiptOnly)
+    view.allowedStatuses = view.allowedStatuses.filter(s => s !== "Purchased");
   return {
-    ...view, assignedToMe, assignedTo, canClaim, canRelease, purchaseState,
+    ...view, assignedToMe, assignedTo, canClaim, canRelease, purchaseState, receiptOnly,
     waitUntil: until > Date.now() ? until : null,
   };
 }

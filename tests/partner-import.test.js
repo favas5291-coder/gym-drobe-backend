@@ -126,7 +126,9 @@ test("Shopify, WooCommerce and Magento detection selects the matching adapter", 
     ["woocommerce", "woocommerce"],
     ["Magento_Page", "magento"],
   ]) {
-    const reader = async () => ({ buffer: Buffer.from(html) });
+    const reader = async (_source, url) => url.endsWith("/robots.txt")
+      ? { type: "text/plain", buffer: Buffer.from("User-agent: *\nAllow: /") }
+      : { type: "text/html", buffer: Buffer.from(html) };
     assert.equal((await detect(base, reader)).platform, platform);
   }
   const records = Array.from({ length: 50 }, (_, id) => ({

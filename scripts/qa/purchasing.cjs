@@ -713,6 +713,61 @@ async function run() {
     assert.equal((await adminSource(stopped, owner)).meeshoProductLink, "");
     console.log("PASS wait countdown, stale preference, competing admins, private delivery, both screens and receipt replay");
 
+    // The purchase itself can exhaust supplier stock. A receipt records that
+    // existing purchase without reopening links, exposing the recipient or
+    // handing the line back to the automatic buyer.
+    const receiptBrand = await fixture("Last unit");
+    await approve(receiptBrand);
+    const last = await order([receiptBrand]);
+    const immediate = await order([receiptBrand]);
+    assert.equal((await take(last.line, 0)).status, 200);
+    assert.equal((await take(immediate.line, 0)).status, 200);
+    const initialClaim = await manualView(last.line);
+    assert(initialClaim.sourceUrl && initialClaim.canRelease);
+    await Listing.updateOne({ _id: receiptBrand.listing }, { $set: { "source.variants.0.stock": 0 } });
+    const late = await manualView(last.line);
+    assert.equal(late.receiptOnly, true);
+    assert(!late.sourceUrl && !late.deliveryText);
+    assert.equal((await call("/manual/" + immediate.line, "PATCH", {
+      ...manualReceipt, supplierOrderNumber: "RECEIPT-AVAILABLE", receiptConfirmed: true,
+    })).status, 200);
+    assert((await manualView(immediate.line)).purchasedAt);
+    const pendingReceipt = { version: initialClaim.version, status: "Awaiting supplier receipt" };
+    const editLast = (body, actor) => call("/manual/" + last.line, "PATCH", body, actor);
+    assert.equal((await editLast(manualReceipt)).status, 409);
+    assert.equal((await editLast(pendingReceipt)).status, 409);
+    assert.equal((await editLast({ ...pendingReceipt, submitted: true }, second)).status, 409);
+    assert.equal((await editLast({ ...pendingReceipt, submitted: true })).status, 200);
+    const waitingReceipt = await manualView(last.line);
+    assert.equal(waitingReceipt.status, pendingReceipt.status);
+    assert(waitingReceipt.urgent && !waitingReceipt.canRelease && !waitingReceipt.sourceUrl);
+    await Listing.updateOne({ _id: receiptBrand.listing }, { $set: { "source.variants.0.stock": 10 } });
+    const beforeReceipt = submissions.length;
+    await worker.tick();
+    assert.equal(submissions.length, beforeReceipt);
+    const restocked = await manualView(last.line);
+    assert(restocked.receiptOnly && !restocked.canClaim && !restocked.canRelease);
+    assert(!restocked.deliveryText && !restocked.sourceUrl);
+    assert.deepEqual(restocked.allowedStatuses, ["Purchased"]);
+    assert.equal((await call("/manual/" + last.line + "/release", "POST",
+      { version: restocked.version, confirmed: true })).status, 409);
+    assert.equal((await editLast({ version: restocked.version, status: "Awaiting purchase" })).status, 409);
+    const reconcile = { ...manualReceipt, version: restocked.version,
+      supplierOrderNumber: "LAST-UNIT", receiptConfirmed: true };
+    assert.equal((await editLast({ ...reconcile, supplierOrderNumber: "" })).status, 400);
+    assert.equal((await editLast({ ...reconcile, receiptConfirmed: false })).status, 409);
+    assert.equal((await editLast(reconcile, second)).status, 409);
+    await Listing.updateOne({ _id: receiptBrand.listing }, { $set: { "source.variants.0.id": "wrong" } });
+    assert.equal((await editLast(reconcile)).status, 409);
+    await Listing.updateOne({ _id: receiptBrand.listing }, { $set: { "source.variants.0.id": "M1" } });
+    assert.equal((await editLast(reconcile)).status, 200);
+    assert.equal((await editLast(reconcile)).status, 409);
+    const recorded = await manualView(last.line);
+    assert(recorded.purchasedAt && !recorded.sourceUrl && !recorded.canClaim && !recorded.canRelease);
+    assert.equal(recorded.supplierOrderNumber, "LAST-UNIT");
+    assert.equal((await Line.findById(last.line)).history.at(-1).status, "Supplier receipt reconciled");
+    console.log("PASS last-unit receipt, unresolved submission fenced through restock and worker run, no duplicate purchase");
+
     const deferred = await order([brand]);
     await worker.tick();
     assert.deepEqual(await states(deferred), [undefined]);

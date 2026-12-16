@@ -456,7 +456,7 @@ async function attach(c, { job, session, failClosed = false } = {}) {
         Error(
           "Supplier MRP source unavailable or invalid. Check read access, file format and INR prices.",
         ),
-        { retryAfterMs: e.retryAfterMs },
+        { code: "MRP_SOURCE", retryAfterMs: e.retryAfterMs },
       );
     }
     const blocked = await ambiguous(c, rows);

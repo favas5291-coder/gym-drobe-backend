@@ -16,8 +16,8 @@ const maxTimeMS = 5000;
 const id = String;
 const fields = keys => Object.fromEntries(keys.split(" ").map(k => [k, 1]));
 const sourceFields = fields("brand name supplier origin interval createdAt paused syncStock syncPrice lastStockSync lastPriceSync nextRun failures awaitingPublication importNew");
-const jobFields = fields("active status mode leaseUntil due updatedAt observedAt scanStartedAt scanFinishedAt activatedProducts activatedVariants offset expected page discovered inspectedProducts inspectedVariants failed inspectionErrors discoverySkipped notModified outOfScope attempts remaining activeOnly existingOnly");
-const listingFields = fields("connection externalId product publicationState publicationHold problem mrpMissing discontinued overrides.unpublish lastVerified inventory.state mediaHealth.broken source.name");
+const jobFields = fields("active status mode leaseUntil due updatedAt observedAt scanStartedAt scanFinishedAt activatedProducts activatedVariants offset expected page discovered inspectedProducts inspectedVariants failed inspectionErrors discoverySkipped notModified outOfScope attempts remaining activeOnly existingOnly createdAt issue stage methodA methodB duplicates recovered imported updated skipped review");
+const listingFields = fields("connection externalId product publicationState publicationHold problem mrpMissing discontinued overrides.unpublish lastVerified inventory.state mediaHealth.broken source.name identityKeys lastSeen importMethod prepared.raw.name prepared.job");
 const asText = (s, fallback) => typeof s === "string" && plain(s, 140) || fallback;
 
 // The active job and last finished job may contain megabytes of discovery
@@ -37,6 +37,8 @@ async function sources(session) {
               { $or: [{ $eq: ["$mode", "import"] }, { $and: ["$$syncNew", { $eq: ["$mode", "sync"] }] }] }] },
             "$staged.rows", "$$REMOVE",
           ] },
+          pageMethod: { $or: [{ $eq: ["$staged.method", "page"] },
+            { $eq: ["$staged.discoveryMethod", "sitemap"] }, { $eq: ["$staged.rechecking", true] }] },
           current: { $cond: ["$active", { $let: {
             vars: { row: { $arrayElemAt: ["$staged.rows", { $ifNull: ["$offset", 0] }] } },
             in: "$$row.name",
@@ -93,9 +95,9 @@ async function incoming(source, job, known, session, now) {
         for (const [url, matches] of await manualMatches(Product, urls, session))
           if (matches.length) exclude.add("url:" + url);
     }
-    for (const { i, keys } of group) {
+    for (const { i, keys, identityKeys } of group) {
       if (keys.some(k => exclude.has(k))) continue;
-      result.push({ id: id(job._id) + "-" + i, name: asText(rows[i].name, "Incoming product"),
+      result.push({ id: id(job._id) + "-" + i, identityKeys, method: job.pageMethod ? "page" : "bulk", name: asText(rows[i].name, "Incoming product"),
         state: i < end ? "adding" : "queued", at: job.observedAt || null });
     }
   }
@@ -163,13 +165,19 @@ async function read(now, previous, session) {
       current: scan.state === "running" && job.status === "running" ? asText(job.current, null) : null,
       speed: scan.productsPerMinute, startedAt: scan.startedAt, finishedAt: scan.finishedAt,
       lastSuccess: scan.lastSuccess, nextRun: scan.nextRun,
+      lastPrice: c.lastPriceSync || null,
+      stage: job?.stage || null,
+      queuedAt: scan.active && !c.paused && (job.status === "queued" || job.status === "partial")
+        ? job.due || job.createdAt || null : null,
+      ...Object.fromEntries(["methodA", "methodB", "duplicates", "recovered", "imported", "updated", "skipped", "review"]
+        .map(key => [key, Number.isSafeInteger(job?.[key]) ? job[key] : null])),
     };
     if (job) delete job.rows;
     brands.push({ id: id(c._id), name, source: c, status, candidates });
   }
   const operators = await Operator.find({ _id: { $in: ["inventory", "pricing"] } })
     .session(session).maxTimeMS(maxTimeMS).lean();
-  const failures = await Failure.find({ open: true }).select("connection identity updatedAt")
+  const failures = await Failure.find({ open: true }).select("connection identity updatedAt job")
     .session(session).maxTimeMS(maxTimeMS).lean();
   return { base: refresh ? previous.base : +now, asOf: now,
     listings, products, brands, operators, failures };

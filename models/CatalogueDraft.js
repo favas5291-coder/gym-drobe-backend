@@ -11,6 +11,9 @@ const batch = new Schema({
   cursor: { type: String, select: false },
   visited: { type: [String], select: false },
   rows: { type: [Schema.Types.Mixed], select: false },
+  mapping: { type: Schema.Types.Mixed },
+  fileRejected: Number,
+  corrections: { type: [Schema.Types.Mixed], select: false },
   skipped: Number, repeated: Number, checked: Number, added: Number,
 }, { timestamps: true });
 batch.index({status: 1, due: 1});

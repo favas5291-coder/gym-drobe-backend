@@ -48,3 +48,37 @@ test("newly advertised feeds and their continuation links stay public and read-o
  assert.deepEqual((await adapters.page(detected,null,reader)).rows,[]);
  await assert.rejects(()=>adapters.page(detected,source.origin+"/cart",reader),/public catalogue/);
 });
+
+test("spreadsheet imports keep exact option label facts and skip unsafe rows independently",()=>{
+ const {validateRows,validatedMapping}=require("../utils/partner/catalogueUpload");
+ const layout="0".repeat(64);
+ const mapping={layout,columns:["name","url","sku","","weightUnit"]};
+ assert.deepEqual(validatedMapping({...mapping,other:"untrusted"}),mapping);
+ for(const columns of [["name","sku"],["url","name","name"],["url","name","autoPublish"]])
+   assert.equal(validatedMapping({layout,columns}),null);
+ const product={url:"/a",id:"001",name:"Supplement",autoPublish:true,
+   variants:[{sku:"00023",weight:"500",weightUnit:"g",ingredients:"Berry",nutritionPer100g:"23 g protein",
+     stock:"",verified:true,autoPublish:true,servingSize:"50g",url:"/a?variant=3"}]};
+ const {rows,rejected}=validateRows([product,{...product,url:"https://other.example/x"},
+   {...product,variants:[{sku:"1",stock:"-2"}]},{...product,variants:[{sku:"2",mrp:0}]}],origin);
+ assert.equal(rows.length,1);
+ assert.deepEqual(rejected.map(r=>r.row),[2,3,4]);
+ assert.deepEqual(rows[0],{id:"001",url:origin+"/a",name:"Supplement",
+   variants:[{sku:"00023",weight:"500",weightUnit:"g",ingredients:"Berry",nutritionPer100g:"23 g protein",
+     servingSize:"50g",url:origin+"/a?variant=3"}]});
+ const {facts:label}=require("../utils/partner/productFacts");
+ assert.deepEqual(label({net_weight:"2 kg",shippingWeight:"2.4 kg",servingSize:"30 g",
+   nutrition_per_serving:"20 g protein",importer:"India Inc",usage:"1 scoop",
+   additionalProperty:[{name:"Nutrition per 100 g",value:"66 g protein"}]}),
+   {weight:"2 kg",shippingWeight:"2.4 kg",servingSize:"30 g",nutritionPerServing:"20 g protein",
+    importer:"India Inc",usage:"1 scoop",nutritionPer100g:"66 g protein"});
+});
+
+test("private correction reports keep only source line numbers and known repair codes",()=>{
+ const {readCorrections}=require("../utils/partner/catalogueUpload");
+ const input=[{variants:[{},{}]},{}], lines=[[2,3],[5]];
+ assert.deepEqual(readCorrections({lines,corrections:[[4,"link"]]},input,[{row:2}]),
+   {lines:[[2,3]],corrections:[[4,"link"],[5,"invalid"]]});
+ for(const corrections of [[[5,"link"]],[[0,"stock"]],[[4,"secret=token"]],[[4,"invalid","value"]]])
+   assert.equal(readCorrections({lines,corrections},input,[]),null);
+});

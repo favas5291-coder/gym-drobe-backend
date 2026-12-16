@@ -22,14 +22,21 @@ async function loadRules(source, reader) {
   const url = secureUrl("/robots.txt", source.origin);
   let text = "";
   try {
-    text = (
-      await reader(source, url, ["text/plain"], { anonymous: true })
-    ).buffer.toString();
+    const result = await reader(source, url, ["text/plain"], { anonymous: true });
+    text = result.buffer.toString();
+    if ((result.type && result.type !== "text/plain") || /^\s*</.test(text) ||
+        (text.trim() && !/^\s*(?:user-agent\s*:|sitemap\s*:|#)/im.test(text)))
+      throw Error("Unrecognised website policy.");
   } catch (e) {
-    if (e.httpStatus !== 404)
-      throw Error(
-        "Cannot confirm website crawl permission. Use an official partner feed.",
-      );
+    if (e.httpStatus !== 404) {
+      const transient = e.retryAfterMs != null || e.httpStatus >= 500 ||
+        [408,429].includes(e.httpStatus) ||
+        /timed? ?out|temporar|network|ECONN|EAI_AGAIN|ENOTFOUND|aborted/i.test(e.message);
+      throw Object.assign(Error("Cannot confirm website crawl permission. Use an official partner feed."), {
+        code: transient ? "POLICY_DELAY" : "POLICY_UNKNOWN",
+        httpStatus: e.httpStatus, retryAfterMs: e.retryAfterMs,
+      });
+    }
   }
   const policy = parseRobots(url, text);
   const entry = { policy, expires: Date.now() + 600000, next: cache.get(source.origin)?.next || 0 };
