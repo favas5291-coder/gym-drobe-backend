@@ -43,7 +43,13 @@ const connectDB = async () => {
   try {
     configureMongoDns();
 
+    // Large public catalogues are repetitive. Negotiate compression with
+    // MongoDB, preserving any deployment-specific connection policy. The
+    // driver uses ordinary messages if the server does not offer zlib.
+    const configured = /[?&](?:compressors|zlibCompressionLevel)=/i.test(mongoURI);
     const conn = await mongoose.connect(mongoURI, {
+      ...(!configured && process.env.GYMDROBE_DB_COMPRESSION !== "off"
+        ? { compressors: ["zlib"], zlibCompressionLevel: 1 } : {}),
       serverSelectionTimeoutMS: 10000,
     });
 

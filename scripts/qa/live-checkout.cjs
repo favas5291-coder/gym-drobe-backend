@@ -363,6 +363,15 @@ async function run() {
   const regression = require('./store-options.cjs');
   const products = Array.isArray(data) ? data : data.products || data.data;
   const releaseCheck = process.env.GITHUB_EVENT_NAME === 'pull_request';
+  // Compare exact public membership across deployments without logging
+  // whole product records or customer data.
+  const ids = products.map(p => String(p._id)).sort();
+  console.log("PUBLIC_MEMBERSHIP", JSON.stringify({
+    visible: ids.length,
+    previews: products.filter(p => p.catalogueOnly).length,
+    idsSha256: require("node:crypto").createHash("sha256").update(ids.join("\n")).digest("hex"),
+    serverTiming: response.headers.get("server-timing"),
+  }));
   if (releaseCheck) regression.saveSnapshot(products);
   let sourceProbeBlocked = false;
   const failures = await checkLavender({
