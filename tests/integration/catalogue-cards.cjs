@@ -195,7 +195,57 @@ async function run() {
     assert.equal(preview.variantPrices, undefined);
     assert.equal(preview.supplier, undefined);
     assert.equal(preview.images.length, 3);
+    const fromPreview = await read("?view=cards&brand=Atlas");
+    assert.equal(fromPreview.products[0].purchasable, false);
+    assert.equal(fromPreview.products[0].price, null);
+    assert.equal(fromPreview.products[0].previewStatus.options[0].estimatePaise, undefined);
+    assert.equal(fromPreview.products[0].variantPrices, undefined);
+    assert.equal((await read("?view=cards&brand=Missing&page=2")).offset, 0);
     console.log("Passed card ranking, cursors, filtered totals, literal category, private-field projection, review equivalence and three direct product identifiers.");
+
+    const scroll = Array.from({ length: 60 }, (_, i) => ({
+      ...rows[0], _id: new mongoose.Types.ObjectId(), name: "Scroll " + i, sku: "SCROLL-" + i, slug: "scroll-" + i,
+      brand: "Scrolling", stock: i < 48 ? 10 : 0, stockStatus: i < 48 ? "in-stock" : "out-of-stock",
+    }));
+    await Product.collection.insertMany(scroll);
+    const path = "?view=cards&brand=Scrolling&limit=12";
+    const seen = [];
+    for (let i = 0; i < 5; i++) {
+      const batch = await read(path + (cursor ? "&after=" + cursor : ""));
+      assert.equal(batch.count, 12);
+      assert.equal(batch.total, 60);
+      assert.equal(Boolean(batch.nextCursor), i !== 4);
+      if (i === 2) assert.deepEqual(await read(path + "&page=3"), { ...batch, offset: 24 });
+      seen.push(...batch.products.map(item => item.id));
+      cursor = batch.nextCursor;
+    }
+    assert.deepEqual(seen, scroll.map(item => String(item._id)));
+
+    const compressed = await fetch(base + path, { headers: { "Accept-Encoding": "gzip" } });
+    assert.equal(compressed.headers.get("content-encoding"), "gzip");
+    assert.match(compressed.headers.get("vary"), /Accept-Encoding/i);
+    assert.match(compressed.headers.get("server-timing"), /cards;dur=[\d.]+, catalogue;dur=[\d.]+, serialize;dur=[\d.]+/);
+    const plain = await fetch(base + path, { headers: { "Accept-Encoding": "identity" } });
+    assert.equal(plain.headers.get("content-encoding"), null);
+    assert.deepEqual(await compressed.json(), await plain.json());
+    assert.ok(Number(compressed.headers.get("content-length")) < Number(plain.headers.get("content-length")));
+
+    // An identical request must observe reservations and withdrawals immediately.
+    await Product.collection.updateOne({ _id: scroll[0]._id }, { $set: {
+      stock: 0, availabilityOptions: [{ available: true, remaining: 0 }],
+    } });
+    assert.equal((await read(path)).products[0].id, seen[1]);
+    await Product.collection.updateOne({ _id: scroll[0]._id }, { $set: {
+      "availabilityOptions.0.remaining": 1, price: 799,
+    } });
+    const restored = await read(path);
+    assert.equal(restored.products[0].id, seen[0]);
+    assert.equal(restored.products[0].price, 799);
+    await Product.collection.updateOne({ _id: scroll[0]._id }, { $set: { isActive: false } });
+    const changed = await read(path);
+    assert.equal(changed.total, 59);
+    assert.equal(changed.products[0].id, seen[1]);
+    console.log("Passed five distinct batches, offset continuation, gzip equivalence, source privacy and fresh availability.");
   } finally {
     await new Promise(resolve => server.close(resolve));
     if (mongoose.connection.name === dbName) await mongoose.connection.dropDatabase();

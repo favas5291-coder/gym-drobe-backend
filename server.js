@@ -414,6 +414,7 @@ async function boot() {
       };
 
       const onReady = () => {
+        speed?.listening();
         server.off(
           "error",
           onError,

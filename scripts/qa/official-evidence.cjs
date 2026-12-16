@@ -15,6 +15,7 @@ const sample = [
   "compression full sleeves t shirt", "dry fit delt tank top",
   "curves flex crop compression t shirt", "nova racerback sports bra tank",
   "coitonic signature cap",
+  "off duty oversize hoodie", "off duty straight fit sweatpants", "old school raw wash sweatpants",
   "velocity wind cheater", "old school raw wash hoodie", "flex belle crop top",
 ];
 const clean = s => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -44,6 +45,32 @@ function hints(html) {
   return counts;
 }
 
+// Count public evidence in the catalogue independently of private supplier
+// confirmations. A comparison alone never authorizes a price or activation.
+function comparisonCoverage(rows, source) {
+  const counts = {explicit: 0, comparisonOnly: 0, neither: 0, invalid: 0, productsWithComparisonOnly: 0};
+  for (const row of rows) {
+    let found = false;
+    let variants;
+    try {
+      if (!usable(row, source) || row.unsupported) throw Error("unmatched");
+      variants = resolve(row, source).variants;
+    } catch {
+      counts.invalid += row.variants?.length || 1;
+      continue;
+    }
+    for (const v of variants) {
+      if (v.mrp > 0) counts.explicit++;
+      else if (Number(v.compareAtPrice) > 0 && Number.isFinite(Number(v.compareAtPrice))) {
+        counts.comparisonOnly++;
+        found = true;
+      } else counts.neither++;
+    }
+    if (found) counts.productsWithComparisonOnly++;
+  }
+  return counts;
+}
+
 async function audit(source, read = fetchPage, log = console.log) {
   const rows = new Map();
   let complete = false;
@@ -64,6 +91,7 @@ async function audit(source, read = fetchPage, log = console.log) {
   log("OFFICIAL_CATALOGUE", JSON.stringify({ products: all.length, complete,
     variants: all.reduce((sum, p) => sum + (p.variants?.length || 0), 0),
     exactIdentities: all.filter(p => usable(p, source)).length }));
+  log("OFFICIAL_PRICE_COVERAGE", JSON.stringify(comparisonCoverage(all, source)));
   const checked = [];
   for (const name of sample) {
     // Men's and women's lines can share a prefix. Examine distinct pages
@@ -85,6 +113,7 @@ async function audit(source, read = fetchPage, log = console.log) {
       const variants = resolve({ ...row, pageMrp: proof }, source).variants;
       const observation = {
         name, url: row.url, variants: variants.length, matched: proof.matches.length,
+        comparisonOnly: variants.filter(v => !v.mrp && Number(v.compareAtPrice) > 0).length,
         explicit: variants.filter(v => v.mrp > 0).length, conflicts: proof.conflicts.length,
         outcome: proof.outcome, hints: hints(html),
       };
@@ -121,4 +150,4 @@ async function audit(source, read = fetchPage, log = console.log) {
   }
   return checked;
 }
-module.exports = { hints, audit };
+module.exports = { hints, audit, comparisonCoverage };

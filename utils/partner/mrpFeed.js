@@ -436,6 +436,10 @@ async function ambiguous(c, rows) {
 }
 const cache = new Map();
 async function attach(c, { job, session, failClosed = false } = {}) {
+  // A reused connection must not keep the previous book when the approval
+  // expires or the current refresh cannot verify its timestamp.
+  delete c.mrpBook;
+  delete c.mrpCheckedAt;
   const p = c.mrpPolicy;
   if (p?.mode !== "feed" || !current(p)) return;
   const query = { connection: c._id, policy: p.id };
@@ -471,11 +475,13 @@ async function attach(c, { job, session, failClosed = false } = {}) {
       { upsert: true, returnDocument: "after" },
     ).lean();
   }
-  if (
-    !entry ||
-    Date.now() - entry.checkedAt >
-      Math.max((c.interval || 1440) * 2, 15) * 60000
-  ) {
+  // TTL cleanup is asynchronous. Do not trust a stale, future-dated or
+  // malformed observation simply because the document still exists.
+  const now = Date.now();
+  const checked = Number(entry?.checkedAt);
+  if (!Number.isFinite(checked) || checked <= 0 || checked > now ||
+      (entry.expires != null && !(Number(entry.expires) > now)) ||
+      now - checked >= Math.max((c.interval || 1440) * 2, 15) * 60000) {
     if (failClosed) throw Error("Supplier MRP verification is stale.");
     return;
   }

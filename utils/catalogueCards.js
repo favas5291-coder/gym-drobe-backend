@@ -63,46 +63,81 @@ const projection = {
 };
 
 function catalogueCardPipeline({ match, cursor, limit, offset = 0 }) {
-  const stages = [
-    { $set: { cardRank: { $add: [{ $cond: [available, 2, 0] }, { $cond: ["$isFeatured", 1, 0] }] } } },
-  ];
-  if (cursor) stages.push({ $match: { $or: [
+  const keys = [];
+  if (cursor) keys.push({ $match: { $or: [
     { cardRank: { $lt: cursor.rank } }, { cardRank: cursor.rank, _id: { $gt: cursor.id } },
   ] } });
-  stages.push(
-    { $sort: { cardRank: -1, _id: 1 } }, { $limit: offset + limit + 1 },
-    ...(offset ? [{ $skip: offset }] : []),
-    { $project: projection },
-    // Ratings live in the separate reviews collection. Aggregate only the
-    // requested rows' numeric summaries, using Review's product index.
-    reviewSummaryLookup(),
-  );
-  return [{ $match: match }, { $facet: { totals: [{ $count: "count" }], rows: stages } }];
+  keys.push({ $sort: { cardRank: -1, _id: 1 } }, { $limit: offset + limit + 1 });
+  if (offset) keys.push({ $skip: offset });
+  return [
+    { $match: match },
+    // Sorting complete products makes deep offsets hold thousands of galleries,
+    // price lists and option ledgers. Only rank and ID belong in this sort.
+    { $project: { cardRank: { $add: [{ $cond: [available, 2, 0] }, { $cond: ["$isFeatured", 1, 0] }] } } },
+    { $facet: { totals: [{ $count: "count" }], keys } },
+    // Keep the lookahead key for continuation, without reading its media or
+    // ratings. Reapply visibility in case a listing changed during this read.
+    { $set: { selected: { $slice: ["$keys._id", limit] } } },
+    { $lookup: {
+      from: Product.collection.name, localField: "selected", foreignField: "_id",
+      pipeline: [{ $match: match }, { $project: projection }, reviewSummaryLookup()],
+      as: "rows",
+    } },
+  ];
 }
 
-async function readCatalogueCards(query) {
-  const page = cardPage(query);
-  const [result] = page.placement
-    ? await Product.aggregate(homePlacementPipeline(page.placement, projection))
-    : await Product.aggregate(catalogueCardPipeline(page)).collation({ locale: "en", strength: 2 });
-  const { totals } = result;
-  // A bookmarked last page may have shrunk. Clamp once, without walking all
-  // earlier cursors or fetching their galleries and ratings over the wire.
-  const count = totals[0]?.count || 0;
-  if (page.offset && page.offset >= count && count) {
-    page.offset = Math.floor((count - 1) / page.limit) * page.limit;
-    const [lastPage] = await Product.aggregate(catalogueCardPipeline(page)).collation({ locale: "en", strength: 2 });
-    result.rows = lastPage.rows;
+async function queryCards(page) {
+  if (page.placement) {
+    const [result] = await Product.aggregate(homePlacementPipeline(page.placement, projection));
+    return { products: placedRows(result, page.placement, page.limit), total: result.totals[0]?.count || 0 };
   }
-  const rows = page.placement ? placedRows(result, page.placement, page.limit) : result.rows;
-  const more = rows.length > page.limit;
-  if (more) rows.pop();
-  const last = rows.at(-1);
-  const nextCursor = more ? last.cardRank + "." + last._id : null;
-  const products = rows.map(({ cardRank, summary, ...card }) => ({
+  const find = params => Product.aggregate(catalogueCardPipeline(params)).collation({ locale: "en", strength: 2 });
+  let { offset, limit } = page;
+  let [result] = await find(page);
+  // A bookmarked last page may have shrunk. Clamp once, without walking
+  // earlier cursors. The empty catalogue has no nonzero starting offset.
+  const count = result.totals[0]?.count || 0;
+  if (offset && offset >= count) {
+    offset = count ? Math.floor((count - 1) / limit) * limit : 0;
+    if (count) [result] = await find({ ...page, offset });
+  }
+  // A lookup has no order guarantee. Use the sorted keys for both the cards
+  // and the cursor, including when an item was withdrawn between stages.
+  const cards = new Map(result.rows.map(card => [String(card._id), card]));
+  const products = result.keys.slice(0, limit).map(k => cards.get(String(k._id))).filter(Boolean);
+  const last = result.keys.length > limit ? result.keys[limit - 1] : null;
+  return { products, offset, total: result.totals[0]?.count || 0,
+    nextCursor: last ? last.cardRank + "." + last._id : null };
+}
+
+// Share only simultaneous reads of an identical public page. Keep no results
+// between requests. A reservation, withdrawal or restock must take effect on
+// the next read, even if another shopper just loaded the same page.
+const pending = new Map();
+async function readCatalogueCards(query, timing = {}) {
+  const page = cardPage(query);
+  const key = JSON.stringify(page);
+  const start = performance.now();
+  let work = pending.get(key);
+  if (!work) {
+    work = queryCards(page);
+    if (pending.size < 64) pending.set(key, work);
+  }
+  let result;
+  try {
+    result = await work;
+  } finally {
+    if (pending.get(key) === work) pending.delete(key);
+  }
+  const read = performance.now();
+  timing.catalogue = read - start;
+  const products = result.products.map(({ cardRank, summary, ...card }) => ({
     ...customerView(card), id: String(card._id), ...publicReviewSummary(summary),
   }));
-  return { success: true, view: "cards", ...(page.offset !== undefined ? { offset: page.offset } : {}), ...(page.placement ? { placement: page.placement } : {}), count: products.length, total: totals[0]?.count || 0, products, nextCursor };
+  timing.serialize = performance.now() - read;
+  return { success: true, view: "cards", ...(result.offset !== undefined ? { offset: result.offset } : {}),
+    ...(page.placement ? { placement: page.placement } : {}), count: products.length,
+    total: result.total, products, nextCursor: result.nextCursor || null };
 }
 
 module.exports = { cardProjection: projection, readCatalogueCards, cardPage, catalogueCardPipeline };

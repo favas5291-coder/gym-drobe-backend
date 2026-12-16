@@ -128,8 +128,8 @@ function caseNote(event, task = {}) {
     body: detail.join(" · "), severity: resolved ? "recovered" : urgent ? "urgent" : "review",
     path: operations,
     // Critical emails for these source groups already have an independent sender.
-    existingAlert: !resolved && ["urgent", "review", "uncertain", "integrations", "workers",
-      "support", "payments"].includes(task.code),
+    existingAlert: task.code === "vitals" || (!resolved && ["urgent", "review", "uncertain", "integrations", "workers",
+      "support", "payments"].includes(task.code)),
   };
 }
 

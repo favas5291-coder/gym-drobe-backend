@@ -47,3 +47,15 @@ test("avoid attributing stock or prices to a mismatched option", async () => {
     assert.equal(arc.blackXS, undefined);
   }
 });
+
+test("coverage counts declared ceilings, comparison only and missing evidence separately", () => {
+  const {comparisonCoverage} = require("../scripts/qa/official-evidence.cjs");
+  const {shopify} = require("../utils/partner/adapters");
+  const row = shopify({id: 910, title:"Top", handle:"top", options:[{name:"Size"}],
+    variants:["S","M","L","XL"].map((size,i) => ({id:51+i, option1:size, sku:"SKU"+i,
+      price:"699.00", compare_at_price: i < 3 ? "999.00" : null})), images:[]},source);
+  row.variants[0].mrp = "999.00";
+  assert.deepEqual(comparisonCoverage([row], source),
+    {explicit:1, comparisonOnly:2, neither:1, invalid:0, productsWithComparisonOnly:1});
+  assert.equal(row.variants[1].mrp, undefined);
+});

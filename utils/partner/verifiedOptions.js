@@ -20,7 +20,7 @@ const verified = v => Number.isSafeInteger(v?.mrpUnitAmount) &&
 function verifiedOptions(fields, source, raw, prior) {
   const slots = fields.availabilityOptions;
   if (!source.mrpRequired || !slots?.length || !canSplit(source) ||
-      fields.stock !== 0 || slots.length !== fields.variantPrices.length ||
+      fields.stock !== 0 || prior?.stock > 0 || slots.length !== fields.variantPrices.length ||
       slots.length !== raw.variants?.length || raw.pageMrp?.conflicts?.length ||
       require("./mrp").exempt(source, raw)) return;
   const prices = fields.variantPrices.filter(verified);

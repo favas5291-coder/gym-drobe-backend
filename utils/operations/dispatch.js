@@ -17,8 +17,22 @@ const safeName = c => [c.brand, c.name].find(v =>
   typeof v === "string" && /^[\p{L}\p{M}0-9_.&' ()+-]{1,100}$/u.test(v)) ||
   "Brand " + String(c._id).slice(-6);
 
+// Advisory tickets only. Browser timings never drive automatic retries,
+// change listing state or send external messages.
+const fieldId = row => "vitals:" + row.device + ":" + row.metric;
+
 function signals(groups, responsibilities, now) {
   const work = new Map();
+  for (const trend of groups.services?.speed?.fieldTrends || []) {
+    if (!trend.over) continue;
+    const id = fieldId(trend);
+    work.set(id, { _id:id, code:"vitals", role:"speed", tool:"health", impact:1,
+      reason:trend.device + " " + trend.metric + " over target in two 15-minute windows. " +
+        "p75 " + trend.previousP75 + " then " + trend.p75 + " across " +
+        trend.previousSamples + " and " + trend.samples + " samples.",
+      action:"Check the latest release and repeat the affected journey under controlled conditions.",
+      observedAt:now, signature:hash([id]) });
+  }
   for (const [code, role] of Object.entries(leads)) {
     const count = groups[code]?.length;
     if (!count) continue;
@@ -263,6 +277,10 @@ async function plan(groups, responsibilities, now, verify = verifyListing) {
     if (["checkout", "quality"].includes(key.code) &&
         (!(groups.qualityCheckedAt > prior?.lastSeen) || groups.checkoutDefects !== 0)) verified = false;
     if (key.code === "payments" && !groups.paymentsHealthy) verified = false;
+    // Quiet periods are inconclusive. Require two fresh, populated windows
+    // under target after the last observation that raised this case.
+    if (key.code === "vitals" && !groups.services?.speed?.fieldTrends?.some(trend =>
+      fieldId(trend) === id && !trend.over && trend.since > prior?.lastSeen)) verified = false;
     if (["communications", "founder", "speed"].includes(key.code)) {
       // Require newly completed work after the first clean observation.
       const service = groups.services?.[key.code];
@@ -324,7 +342,9 @@ async function persist(updates, now, session) {
 function present(row) {
   const { _id: id, role, owner, state, brand, connection, reason, impact, openedAt,
     lastSeen, dueAt, attempts, checks, reopens, escalated, tool, verifiedAt } = row;
-  const action = state === "verifying" ? "Verify the affected records again before closing."
+  const action = state === "verifying" && row.code === "vitals" ?
+    "Awaiting two fresh 15-minute windows within target, with at least 20 samples in each."
+    : state === "verifying" ? "Verify the affected records again before closing."
     : state === "evidence" ? "Download the missing variants and match them to one official India MRP list by SKU or variant ID."
     : state === "resolved" ? "Independent check completed." : row.action;
   return { id, ...team(role), owner, state, brand, connection, reason, action, impact,

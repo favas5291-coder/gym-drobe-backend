@@ -125,7 +125,9 @@ function normalized(raw, source, overrides = {}, { preview = false, isolateCeili
       throw Error("Ambiguous size and colour. Supply distinct offers.");
     keys.add(identity);
     if (raw.variants && v.id != null) {
-      const id = String(v.id).trim();
+      // Shopify numeric and Admin GID keys refer to the same option.
+      // Never let both copies inherit a single supplier approval.
+      const id = require("./mrp").shopifyId(String(v.id).trim(), "ProductVariant", source.platform);
       if ((!Number.isSafeInteger(v.id) && typeof v.id !== "string") ||
           !id || id.length > 512 || ids.has(id))
         throw Object.assign(Error("Ambiguous or invalid source variant ID."), { code: "VARIANT_IDENTITY" });

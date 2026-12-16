@@ -14,6 +14,7 @@ const checks = [
   ["cart", "Cart HTML and subtotal", 5, 2500],
   ["quote", "Checkout quote (local, PIN 673001)", 10, 6000],
   ["database", "Database ping", 15, 500],
+  ["read", "Catalogue database query", 5, 800],
   ["photo", "Catalogue image headers", 60, 2500],
 ].map(([name,label,intervalMinutes,target]) => ({name,label,intervalMinutes,target}));
 
@@ -153,6 +154,8 @@ function probes() {
     async database() {
       return (await mongoose.connection.db.command({ping:1}, {timeoutMS:3000})).ok === 1;
     },
+    // Reuse the same bounded read as the other five-minute probes.
+    async read() { return Array.isArray(await rows()); },
     async photo() {
       const allowed = (await rows()).flatMap(p => [p.image,...(p.images || [])])
         .map(photoUrl).filter(Boolean);

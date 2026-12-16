@@ -41,6 +41,7 @@ function assess(now, leases, delivery, speed, uptime = process.uptime()) {
     const healthy = !!(!alert && !starting && !late(lastWork, now));
     services[id] = {
       heartbeat, lastWork, healthy, alert,
+      ...(id === "speed" && {fieldTrends:speed?.fieldTrends || []}),
       status: unknown ? "No recent signal" : recentError ? "Retrying" :
         (stale && !warming) ? "Delayed" : alert ? "Needs review" : healthy ? "Monitoring" : "Checking",
       retry: !!(stale && !warming && !(lease?.until > now)),

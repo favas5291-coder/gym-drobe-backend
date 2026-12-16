@@ -8,6 +8,7 @@ const {
 } = require("../../utils/meeshoUrl");
 
 const mongoose = require("mongoose");
+const gzip = require("node:util").promisify(require("node:zlib").gzip);
 
 const {
   normalizeProductVideo,
@@ -1805,6 +1806,20 @@ async function validateSupply(
   }
 }
 
+// Public lists repeat many image paths and variant labels. Compress the
+// response asynchronously when the client supports it. Keep personalised
+// data, checkout and other routes out of this optimisation.
+async function sendPublicList(req, res, body) {
+  res.vary?.("Accept-Encoding");
+  if (req.acceptsEncodings?.("gzip", "identity") !== "gzip") return res.json(body);
+  const json = JSON.stringify(body);
+  res.type("application/json; charset=utf-8");
+  if (json.length < 1024) return res.send(json);
+  const bytes = await gzip(json, { level: 1 });
+  res.set("Content-Encoding", "gzip");
+  return res.send(bytes);
+}
+
 async function getProducts(req, res) {
   res.set(
     "Cache-Control",
@@ -1840,7 +1855,7 @@ async function getProducts(req, res) {
       `serialize;dur=${(performance.now() - reviewsRead).toFixed(1)}`,
     ].join(", "));
 
-    return res.json({
+    return await sendPublicList(req, res, {
       success: true,
       count: reviewed.length,
 
@@ -2746,9 +2761,11 @@ async function getCatalogueCards(req, res, next) {
   res.set("Cache-Control", "no-store");
   try {
     const started = performance.now();
-    const body = await readCatalogueCards(req.query);
-    res.set("Server-Timing", `cards;dur=${(performance.now() - started).toFixed(1)}`);
-    return res.json(body);
+    const timing = {};
+    const body = await readCatalogueCards(req.query, timing);
+    res.set("Server-Timing", Object.entries({ cards: performance.now() - started, ...timing })
+      .map(([name, ms]) => name + ";dur=" + ms.toFixed(1)).join(", "));
+    return await sendPublicList(req, res, body);
   } catch (error) {
     return sendError(res, error, "Unable to load product cards.");
   }
