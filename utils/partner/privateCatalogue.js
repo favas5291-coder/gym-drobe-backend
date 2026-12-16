@@ -45,6 +45,23 @@ function facts(raw, origin) {
   if (Buffer.byteLength(JSON.stringify(result)) > 250000) throw Error("Oversized facts");
   return result;
 }
+// Never replace an intact observation with a failed page fallback or
+// a subset of its original options. A partial scan keeps the prior date.
+function regressed(old, next) {
+  if (next.facts.unsupported || old.options.length > next.options.length) return true;
+  const key = o => o.id != null ? "id:"+o.id : o.sku ? "sku:"+o.sku :
+    JSON.stringify([o.color,o.size,o.pack,o.weight,o.flavour || o.flavor]);
+  const choices = new Map(next.options.map(v => [key(v), v]));
+  if (choices.size !== next.options.length) return true;
+  return old.options.some(option => {
+    const current = choices.get(key(option));
+    return !current || ["sku","barcode","color","size","weight","flavour","flavor","pack"].some(
+      field => option[field] != null && option[field] !== current[field]
+    ) || ["mrp","sourcePrice","stock","availability"].some(
+      field => option[field] != null && current[field] == null
+    );
+  });
+}
 // A private upload can supply candidate facts only. It cannot create a verified
 // price, set a release flag, attach a seller, or forward credentials.
 async function enqueue(entry, actor, rows) {
@@ -133,7 +150,7 @@ async function tick(reader = read) {
       if(!await Batch.exists({...fence,until:{$gt:new Date()}}).session(session)) throw Error("Lease lost");
       const ids = [...options.values()].map(i=>i.externalId).filter(Boolean);
       const old = await Draft.find({batch:batch._id,$or:[{url:{$in:[...options.keys()]}},{externalId:{$in:ids}}]})
-        .select("externalId url generation").session(session).lean();
+        .select("externalId url generation options").session(session).lean();
       const byURL=new Map(old.map(item=>[item.url,item]));
       const byId=new Map(old.filter(o=>o.externalId).map(item=>[item.externalId,item]));
       const writes=[];
@@ -144,6 +161,7 @@ async function tick(reader = read) {
         if ((byExternal && byExternal.url!==record.url) ||
             (existing?.externalId && existing.externalId!==record.externalId)) {conflict++; continue;}
         if (existing?.generation===batch.generation) {duplicate++;continue;}
+        if (existing && regressed(existing, record)) {conflict++;continue;}
         if (!existing) added++;
         const values={...record,generation:batch.generation,observedAt,method,source:batch.kind};
         writes.push({updateOne:{filter:{batch:batch._id,url:record.url},update:{$set:values},upsert:true}});

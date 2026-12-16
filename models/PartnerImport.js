@@ -11,6 +11,7 @@ const connection = new Schema(
     configuredBy: id,
     name: String,
     feed: String,
+    discoveredFeed: Boolean,
     platform: String,
     brand: String,
     currency: String,

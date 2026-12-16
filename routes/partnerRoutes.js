@@ -404,6 +404,7 @@ function router() {
         const feed = req.body.feed ? secureUrl(req.body.feed, s.origin) : "";
         if (feed !== (s.feed || "")) {
           values.feed = feed;
+          values.discoveredFeed = false;
           values.platform = feed ? "feed" : "";
         }
       }

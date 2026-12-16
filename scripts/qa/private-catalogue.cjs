@@ -35,6 +35,11 @@ const uri="mongodb://127.0.0.1:"+Number(process.env.PARTNER_TEST_PORT || 27157)+
     assert.equal(again.added,0);
     assert.equal(again.skipped,1);
     assert.equal(await Draft.countDocuments(),125);
+    const first=await Draft.findOne({externalId:"0"}).lean();
+    await enqueue(origin,actor,[{...rows[0],unsupported:true,variants:[{sku:"SKU0",size:"M"}]}]);
+    await tick(offline);
+    assert.equal((await Batch.findOne()).status,"partial");
+    assert.deepEqual(await Draft.findById(first._id).lean(),first);
     const entry="https://other.example";
     await enqueue(entry,actor);
     const reader=async (source,url,types,opts)=>{

@@ -32,3 +32,19 @@ test("private feeds use robots rules before fetching and never send supplier aut
  }),/robots/);
  assert.deepEqual(calls,[origin+"/robots.txt"]);
 });
+test("newly advertised feeds and their continuation links stay public and read-only",async()=>{
+ const adapters=require("../utils/partner/adapters");
+ const source={origin:"https://discovery.example",credential:"unused-private-value"};
+ const reader=async (s,url,types,options)=>{
+   assert.equal(options.anonymous,true);
+   const path=new URL(url).pathname;
+   if(path==="/robots.txt")return {buffer:Buffer.from("User-agent: *\nAllow: /\n")};
+   if(path==="/")return {buffer:Buffer.from('<link rel="product-feed" href="/checkout">')};
+   assert.equal(path,"/catalogue");
+   return {type:"application/json",buffer:Buffer.from('{"products":[]}')};
+ };
+ await assert.rejects(()=>adapters.detect(source,reader),/public catalogue/);
+ const detected={...source,feed:source.origin+"/catalogue",platform:"feed",discoveredFeed:true};
+ assert.deepEqual((await adapters.page(detected,null,reader)).rows,[]);
+ await assert.rejects(()=>adapters.page(detected,source.origin+"/cart",reader),/public catalogue/);
+});

@@ -99,6 +99,22 @@ test("private verification from a new source, resumed jobs and safe targeted ret
     assert.equal(await Listing.countDocuments({ connection: first._id }), 2);
     assert.equal(await Product.countDocuments(), 0);
   });
+  await t.test("a private preview cannot opt a saved brand into importing new products on sync", async () => {
+    const c = await create("private", { importNew: false, awaitingPublication: false });
+    const preview = await call(c);
+    const rows = [product("private-only")];
+    await finish(preview.job, read(rows));
+    const filter = { connection: c._id, externalId: "private-only" };
+    const before = await Listing.findOne(filter).lean();
+    assert.ok(before.prepared);
+    const refresh = await enqueue(c._id, "sync", actor);
+    await finish(refresh._id, read(rows));
+    const after = await Listing.findOne(filter).lean();
+    assert.equal(after.product, undefined);
+    assert.equal(after.source, undefined);
+    assert.deepEqual(after.prepared, before.prepared);
+    assert.equal(await Product.countDocuments(), 0);
+  });
   await t.test("empty scan preserves the last good results and never pretends to succeed", async () => {
     const job = await call(first);
     const result = await finish(job.job, read([]));

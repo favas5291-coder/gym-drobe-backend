@@ -494,7 +494,11 @@ async function detect(source, reader = read) {
   for (const [tag] of html.matchAll(/<link\b[^>]{1,2048}>/gi)) {
     if (!/rel=["'](?:product-feed|gymdrobe-catalogue)["']/i.test(tag)) continue;
     const href = tag.match(/\bhref=["']([^"']+)["']/i)?.[1];
-    if (href) return { platform: "feed", feed: secureUrl(href, source.origin) };
+    if (href) {
+      const feed = gaps.usableAddress(href, source.origin);
+      if (!feed) throw Error("Use a public catalogue feed on the approved origin.");
+      return { platform: "feed", feed };
+    }
   }
   if (/cdn\.shopify\.com|Shopify\.shop\b/i.test(html))
     return { platform: source.credential ? "shopify-admin" : "shopify" };
@@ -561,7 +565,10 @@ async function bulkPage(source, cursor, reader, etag, job, coverage) {
   if (source.platform === "feed") {
     const url = secureUrl(cursor || source.feed, source.origin);
     const types = [...JSON_TYPES, ...XML_TYPES, "text/csv", "application/csv"];
-    const result = source.privateDraft
+    const publicFeed = source.privateDraft || source.discoveredFeed;
+    if (publicFeed && !gaps.usableAddress(url, source.origin))
+      throw Error("Use a public catalogue feed on the approved origin.");
+    const result = publicFeed
       ? await require("./crawl").fetchPage(source, url, types, reader, etag)
       : await reader(source, url, types, { etag });
     if (result.notModified) {

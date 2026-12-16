@@ -113,7 +113,10 @@ async function applyItem(raw, source, job, session, batch, entry, rechecking) {
 
   const row = listing || new Listing({ connection: source._id, externalId: id });
   entry.record = row;
-  if (!listing && job.mode === "sync" && !source.importNew)
+  // A private preview may have found this identity first. It does not
+  // authorize creating a product on a refresh of existing items only.
+  const previewOnly = !row.source && !row.product && !row.applied && row.prepared;
+  if ((!listing || previewOnly) && job.mode === "sync" && !source.importNew)
     return "skipped";
 
   // Preparation refreshes the private review snapshot only. Do not change
@@ -692,7 +695,7 @@ const revisionFilter = source => ({
 async function detectPlatform(source, job, reader) {
   const detected = await adapters.detect(source, reader);
   if (!detected?.platform) throw Error("No supported catalogue detected.");
-  const settings = { platform: detected.platform, ...(detected.feed ? { feed: detected.feed } : {}) };
+  const settings = { platform: detected.platform, ...(detected.feed ? { feed: detected.feed, discoveredFeed: !source.feed } : {}) };
   await mongoose.connection.transaction(async session => {
     const claimed = await Job.updateOne(fence(job), { $set: {
       observedRevision: source.configurationRevision, stage: nextStage(job),
