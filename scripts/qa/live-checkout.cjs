@@ -104,8 +104,8 @@ function inspectQuote(status, body, size, productId = leggingsId, color = 'Laven
   assert.equal(q.items.length, 1);
   const item = q.items[0];
   assert.equal(item.product, productId);
-  assert.equal(item.selectedColor, color);
-  assert.equal(item.selectedSize, size);
+  assert.equal(item.selectedColor ?? '', color);
+  assert.equal(item.selectedSize ?? '', size);
   assert.equal(item.quantity, 1);
   assert.equal(q.pricing.currency, 'INR');
   assert.ok(item.price > 0 && q.pricing.finalTotal > 0);
@@ -189,7 +189,8 @@ function allowed(request, productId) {
     item.quantity === 1 && ['', pin].includes(body.pincode ?? '');
 }
 
-async function check(browser, product, bag) {
+async function check(browser, product, bag, selection) {
+  const folder = 'test-results/live-inbox/' + (selection ? 'clothing/' : '');
   const mobile = !bag;
   const context = await browser.newContext({
     viewport: mobile ? {width: 390, height: 844} : {width: 1440, height: 1000},
@@ -201,20 +202,25 @@ async function check(browser, product, bag) {
     const page = await context.newPage();
     page.setDefaultTimeout(45000);
     const path = site + '/product/' + product._id;
-    const color = product._id === preferred && product.colors?.includes('Brown')
-      ? 'Brown' : product.colors?.[0] || '';
-    await page.goto(path + (color ? '?colour=' + encodeURIComponent(color) : ''),
+    const color = selection?.selectedColor ?? (product._id === preferred && product.colors?.includes('Brown')
+      ? 'Brown' : product.colors?.[0] || '');
+    const query = new URLSearchParams();
+    if (color) query.set('colour', color);
+    if (selection?.selectedSize) query.set('size', selection.selectedSize);
+    await page.goto(path + (query.size ? '?' + query : ''),
       {waitUntil: 'domcontentloaded'});
     const layout = page.locator('.product-detail-layout');
     const buy = layout.getByRole('button', {name: /^buy now$/i}).first();
     const add = layout.getByRole('button', {name: /^add to (bag|cart)$/i}).first();
     await buy.waitFor();
     await add.waitFor();
-    await page.screenshot({path: 'test-results/live-inbox/buy-' + page.viewportSize().width + '.png', fullPage: true});
+    await page.screenshot({path: folder + 'buy-' + page.viewportSize().width + '.png', fullPage: true});
     if (bag) {
       await add.click();
       await page.getByRole('link', {name: /View bag & checkout/i}).first().click();
       await page.waitForURL(/\/cart/);
+      await page.locator('.cart-checkout:enabled').first().waitFor();
+      await page.screenshot({path: folder + 'bag-' + page.viewportSize().width + '.png', fullPage:true});
       await page.locator('.cart-checkout:enabled').first().click();
     } else {
       await buy.click();
@@ -236,14 +242,15 @@ async function check(browser, product, bag) {
     assert.ok(q.pricing.finalTotal > 0);
     const selected = response.request().postDataJSON().items[0];
     assert.equal((selected.selectedColor || '').toLowerCase(), color.toLowerCase());
+    if (selection) assert.equal(selected.selectedSize, selection.selectedSize);
     const pay = page.locator('.gd-checkout-pay:enabled').filter({hasText: /pay.*place order/i});
     await pay.waitFor();
     await page.waitForFunction(total => {
       const value = document.querySelector('.gd-checkout-pay')?.textContent.match(/[\d,.]+/);
       return value && Number(value[0].replaceAll(',', '')) === total;
     }, q.pricing.finalTotal);
-    await page.screenshot({path: 'test-results/live-inbox/quote-' + page.viewportSize().width + '.png', fullPage: true});
-    console.log('LIVE_CHECKOUT', JSON.stringify({at: new Date(), path, color,
+    await page.screenshot({path: folder + 'quote-' + page.viewportSize().width + '.png', fullPage: true});
+    console.log('LIVE_CHECKOUT', JSON.stringify({at: new Date(), path, color, size: selection?.selectedSize,
       via: bag ? 'desktop bag' : 'mobile Buy Now', pin, total: q.pricing.finalTotal,
       courierConfirmed: q.deliveryReview.courierCoverageConfirmed, submitted: false}));
   } finally {
@@ -350,6 +357,10 @@ async function run() {
   const response = await fetch(api + '/products', {redirect: 'error', signal: AbortSignal.timeout(40000)});
   assert.ok(response.ok, 'Failed to load the public catalogue');
   const data = await response.json();
+  const regression = require('./store-options.cjs');
+  const products = Array.isArray(data) ? data : data.products || data.data;
+  const releaseCheck = process.env.GITHUB_EVENT_NAME === 'pull_request';
+  if (releaseCheck) regression.saveSnapshot(products);
   let sourceProbeBlocked = false;
   const failures = await checkLavender({
     readPage: async (...args) => {
@@ -366,9 +377,20 @@ async function run() {
   try {
     await check(browser, product, false);
     await check(browser, product, true);
-    const id = '6b1e3a136d59792a103b2a51';
-    const rows = Array.isArray(data) ? data : data.products || data.data;
-    if (rows.some(row => row._id === id)) {
+    // Exercise a real sized item too, through the same non-reserving boundary.
+    const sized = regression.selectable(products).find(item => item.selectedSize);
+    if (sized) {
+      const garment = products.find(p => p._id === sized.id);
+      await check(browser, garment, false, sized);
+      await check(browser, garment, true, sized);
+    }
+    await regression.filterCheck(browser, products, allowed);
+    const samples = [['6b1e3a136d59792a103b2a51', 'bold-arc', 'Black', 'XS']];
+    if (releaseCheck) samples.push(['6b1f9fa5bf076d2d4288aa88','pique','Berry Blue','S'],
+      ['6b1e3a036d59792a103b2a3c','easy-move','Lavender','M'],
+      ['6b1e3a086d59792a103b2a42','drift','Grey','M']);
+    for (const [id, label, colour, size] of samples) {
+      if (!products.some(row => row._id === id)) continue;
       for (const width of [390, 1440]) {
         const context = await browser.newContext({viewport: {width, height: 940}, isMobile: width === 390,
           hasTouch: width === 390, serviceWorkers: 'block'});
@@ -376,14 +398,14 @@ async function run() {
           await context.route('**/*', route => route.request().method() === 'GET' &&
             allowed(route.request(), id) ? route.continue() : route.abort());
           const page = await context.newPage();
-          await page.goto(site + '/product/' + id + '?colour=Black&size=XS', {waitUntil:'domcontentloaded'});
+          await page.goto(site + '/product/' + id + '?' + new URLSearchParams({colour, size}), {waitUntil:'domcontentloaded'});
           const area = page.locator('.product-detail-layout');
           const buy = area.getByRole('button', {name: /^buy now$/i}).first();
           const held = area.locator('.gd-preview-actions');
           await held.or(buy).first().waitFor({timeout: 30000});
           await page.evaluate(() => document.fonts.ready.then(() => true));
-          await page.screenshot({path: 'test-results/live-inbox/bold-arc-' + width + '.png',fullPage:true});
-          console.log('LIVE_BOLD_ARC', JSON.stringify({width, held: await held.isVisible(),
+          await page.screenshot({path: 'test-results/live-inbox/' + label + '-' + width + '.png',fullPage:true});
+          console.log(label === 'bold-arc' ? 'LIVE_BOLD_ARC' : 'LIVE_PREVIEW', JSON.stringify({label, width, held: await held.isVisible(),
             buyNow: await buy.isVisible(), submitted:false}));
         } finally { await context.close(); }
       }
@@ -392,7 +414,8 @@ async function run() {
     await browser.close();
   }
   await checkActivation(data);
-  await checkCatalogue(data);
+  if (releaseCheck) await regression.review(products, quote, pin, inspectQuote);
+  else await checkCatalogue(data);
   // Supplier availability cannot turn a production quote failure into a pass.
   // Share the crawler's rate limit and never retry a throttled source here.
   if (!sourceProbeBlocked) {
