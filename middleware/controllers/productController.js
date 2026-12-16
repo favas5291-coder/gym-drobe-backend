@@ -1820,6 +1820,53 @@ async function sendPublicList(req, res, body) {
   return res.send(bytes);
 }
 
+// This full public index is identical for all visitors. Share only the
+// initial overlapping read, never a completed result. A slow network or a
+// hung DB call must not cause a later refresh to reuse stale prices.
+let pendingIndex;
+async function readIndex() {
+  const started = performance.now();
+  // Return plain records in larger cursor batches. A paused listing needs
+  // its display options, never a second full checkout ledger.
+  const products = await Product.aggregate([
+    { $match: visible },
+    compactPreviews(),
+    { $project: {
+      ...detailProjection, __v: 0, rating: 0, reviewCount: 0,
+      "variantPrices.supplierAmount": 0,
+      "previewStatus.estimateUntil": 0, "previewStatus.options.estimatePaise": 0,
+    } },
+  ]).option({ batchSize: 1000 });
+
+  const productsRead = performance.now();
+
+  const reviewed =
+    await attachReviews(products);
+
+  const reviewsRead = performance.now();
+  const publicProducts = reviewed.map((product) => serializeProduct(product));
+  // Public-catalogue durations separate database work from network/host delay.
+  // No query text, credentials, identifiers or customer information is exposed.
+  const timing = [
+    `products;dur=${(productsRead - started).toFixed(1)}`,
+    `reviews;dur=${(reviewsRead - productsRead).toFixed(1)}`,
+    `serialize;dur=${(performance.now() - reviewsRead).toFixed(1)}`,
+  ].join(", ");
+  return { timing, body: { success: true, count: reviewed.length, products: publicProducts } };
+}
+
+async function sharedIndex() {
+  const now = performance.now();
+  if (pendingIndex && now - pendingIndex.started < 250) return pendingIndex.work;
+  const request = { started: now, work: readIndex() };
+  pendingIndex = request;
+  try {
+    return await request.work;
+  } finally {
+    if (pendingIndex === request) pendingIndex = null;
+  }
+}
+
 async function getProducts(req, res) {
   res.set(
     "Cache-Control",
@@ -1827,40 +1874,9 @@ async function getProducts(req, res) {
   );
 
   try {
-    const started = performance.now();
-    // Return plain records in larger cursor batches. A paused listing needs
-    // its display options, never a second full checkout ledger.
-    const products = await Product.aggregate([
-      { $match: visible },
-      compactPreviews(),
-      { $project: {
-        ...detailProjection, __v: 0, rating: 0, reviewCount: 0,
-        "variantPrices.supplierAmount": 0,
-        "previewStatus.estimateUntil": 0, "previewStatus.options.estimatePaise": 0,
-      } },
-    ]).option({ batchSize: 1000 });
-
-    const productsRead = performance.now();
-
-    const reviewed =
-      await attachReviews(products);
-
-    const reviewsRead = performance.now();
-    const publicProducts = reviewed.map((product) => serializeProduct(product));
-    // Public-catalogue durations separate database work from network/host delay.
-    // No query text, credentials, identifiers or customer information is exposed.
-    res.set("Server-Timing", [
-      `products;dur=${(productsRead - started).toFixed(1)}`,
-      `reviews;dur=${(reviewsRead - productsRead).toFixed(1)}`,
-      `serialize;dur=${(performance.now() - reviewsRead).toFixed(1)}`,
-    ].join(", "));
-
-    return await sendPublicList(req, res, {
-      success: true,
-      count: reviewed.length,
-
-      products: publicProducts,
-    });
+    const { timing, body } = await sharedIndex();
+    res.set("Server-Timing", timing);
+    return await sendPublicList(req, res, body);
   } catch (error) {
     return sendError(
       res,

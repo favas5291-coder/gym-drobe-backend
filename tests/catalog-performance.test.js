@@ -81,3 +81,53 @@ test("full catalogue skips preview reviews without changing order or public revi
   assert.deepEqual(rows.map(row => row.reviewCount), [0,1]);
   assert.equal(rows[1].rating, 4);
 });
+
+test("a burst of full catalogue reads shares one lookup and the next request reads fresh data", async t => {
+  let calls = 0;
+  t.mock.method(Product,"aggregate",() => ({option:async () => {
+    calls++;
+    await new Promise(resolve => setImmediate(resolve));
+    return [];
+  }}));
+  async function read() {
+    let result;
+    await getProducts({}, {
+      set(name,value) { if(name === "Cache-Control") assert.equal(value,"no-store"); },
+      json(body) { result = body; },
+    });
+    return result;
+  }
+  const rows = await Promise.all(Array.from({length:16}, read));
+  assert.ok(rows.every(x => x.success && x.count === 0));
+  assert.equal(calls,1);
+  assert.equal((await read()).success, true);
+  assert.equal(calls,2);
+});
+
+test("the database connection preserves an explicit wire compression policy", async t => {
+  const options = [];
+  t.mock.method(mongoose,"connect", async (uri,config) => {
+    options.push(config);
+    return { connection:{host:"local-test"} };
+  });
+  const connect = require("../config/db");
+  const saved = {...process.env};
+  try {
+    process.env.MONGO_URI = "mongodb://127.0.0.1/fixture";
+    delete process.env.GYMDROBE_DB_COMPRESSION;
+    await connect();
+    process.env.GYMDROBE_DB_COMPRESSION = "off";
+    await connect();
+    delete process.env.GYMDROBE_DB_COMPRESSION;
+    process.env.MONGO_URI += "?replicaSet=rs0&compressors=none";
+    await connect();
+  } finally {
+    for (const key of ["MONGO_URI","GYMDROBE_DB_COMPRESSION"]) {
+      if (saved[key] == null) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  }
+  assert.deepEqual(options[0].compressors,["zlib"]);
+  assert.equal(options[0].zlibCompressionLevel,1);
+  for (const option of options.slice(1)) assert.deepEqual(option,{serverSelectionTimeoutMS:10000});
+});
