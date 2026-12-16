@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const { setImmediate: flush } = require("node:timers/promises");
 
 test("saved work wakes the idle consumer once, never overlaps or restarts after shutdown", async t => {
+  t.mock.method(require("../utils/partner/privateCatalogue"), "tick", async () => false);
   const worker = require("../utils/partner/worker");
   const { wake } = require("../utils/partner/queueWake");
   const { Connection } = require("../models/PartnerImport");
@@ -51,6 +52,7 @@ test("saved work wakes the idle consumer once, never overlaps or restarts after 
 });
 
 test("slow private scans and startup reporting cannot block another brand, pricing, or reservations", async t => {
+  t.mock.method(require("../utils/partner/privateCatalogue"), "tick", async () => false);
   const worker = require("../utils/partner/worker");
   const stock = require("../utils/partner/inventory");
   const reservations = require("../utils/partner/reservations");
@@ -116,6 +118,7 @@ test("cold readers share a robots policy and an origin rate limit, with recovery
 
 test("a slow read renews only its own live lease and stops on lost ownership", async t => {
   const { Connection, Job } = require("../models/PartnerImport");
+  t.mock.method(require("../utils/partner/verificationQueue"), "resume", async () => {});
   const { tick } = require("../utils/partner/worker");
   const { promise, resolve } = Promise.withResolvers();
   const job = { _id: "job", connection: "brand", lease: "active-token" };

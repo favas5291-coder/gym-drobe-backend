@@ -49,7 +49,12 @@ function decrypt(value, origin) {
 }
 async function read(source, url, types, options = {}) {
   const address = secureUrl(url, source.origin);
-  const auth = decrypt(source.credential, source.origin);
+  // A homepage link does not authorize sharing a saved supplier token.
+  // Cover every follow-up read too, including inventory links in the feed.
+  const untrusted = source.discoveredFeed === true && source.platform === "feed";
+  if (untrusted && !require("./catalogueGaps").usableAddress(address, source.origin))
+    throw Error("Use a public catalogue address.");
+  const auth = options.anonymous || untrusted ? "" : decrypt(source.credential, source.origin);
   const shopifyAdmin =
     options.graphql &&
     new URL(address).pathname === "/admin/api/2026-10/graphql.json";
@@ -57,7 +62,7 @@ async function read(source, url, types, options = {}) {
     origin: source.origin,
     types,
     maxBytes: 3000000,
-    publicCatalogue: options.anonymous === true && !source.credential,
+    publicCatalogue: untrusted || (options.anonymous === true && !source.credential),
     authorization:
       options.anonymous ||
       (source.platform === "shopify-admin" && !shopifyAdmin)

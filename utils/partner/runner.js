@@ -37,7 +37,7 @@ async function auditSources(stopping) {
   const { Audit } = require("../../models/PartnerImport");
   const gates = await Connection.find()
     .select(
-      "lastError nextRun awaitingPublication interval supplier origin platform repairEnabled dispatchConfirmed statusSales mrpRequired currency priceMode autoPublish releaseWhenReady mrpPolicy.mode mrpDraft.mode mrpDraft.check paused",
+      "configurationRevision lastError nextRun awaitingPublication interval supplier origin platform repairEnabled dispatchConfirmed statusSales mrpRequired currency priceMode autoPublish releaseWhenReady mrpPolicy.mode mrpDraft.mode mrpDraft.check paused",
     )
     .lean();
   const blockers = await Listing.aggregate([
@@ -73,7 +73,23 @@ async function auditSources(stopping) {
   // A read-only source audit. Do not apply approvals, call suppliers or log item data.
   for (const c of gates) {
     if (stopping()) return;
-    if (c.platform !== "shopify") continue;
+    if (c.platform !== "shopify") {
+      // Aggregate diagnostic only. No customer, site, credential or price values.
+      const { Job } = require("../../models/PartnerImport");
+      const recent = await Job.findOne({connection:c._id}).sort({_id:-1})
+        .select("mode status discovered page failed inspectedProducts observedRevision issues scanError methodA methodB recovered duplicates stage issue").lean();
+      const priorConnectionError = !![c.lastError,recent?.scanError,...(recent?.issues || [])]
+        .some(message=>typeof message==="string" && message.includes("Connect the brand before verifying"));
+      console.info("Catalogue prerequisites", JSON.stringify({
+        key:require("./discoveryReport").key(c._id), platform:c.platform || "undetected",
+        configuredOrigin:!!c.origin, supplierMapped:!!c.supplier, paused:!!c.paused, revision:c.configurationRevision,
+        preview:c.mrpDraft?.check, lastMode:recent?.mode, lastState:recent?.status,
+        lastRevision:recent?.observedRevision, records:await Listing.countDocuments({connection:c._id}),
+        priorConnectionError, stage:recent?.stage, issue:recent?.issue || require("./discoveryReport").problem(c.lastError),
+        methodA:recent?.methodA, methodB:recent?.methodB, recovered:recent?.recovered, duplicates:recent?.duplicates
+      }));
+      continue;
+    }
     await require("./discoveryReport").report(c).catch(()=>console.warn("Discovery audit deferred."));
     const count = {
       products: 0,
@@ -253,13 +269,16 @@ function startPartnerWorker() {
     // still be able to start its verification. This lane does no DB work
     // in the ordinary idle or single-reader case.
     const reserve = startLane(() => activeReaders() >= 2 && readPage(inventory, true), 1800, "Inventory check deferred.", 2500);
+    const drafts = startLane(() => readPage(() => require("./privateCatalogue").tick(), true),
+      15000, "Private catalogue check deferred.", 1500);
     unsubscribe = listen((role, delay) => {
+      if (role === "draft") return drafts.wake(delay);
       if (role === "pricing") return pricing.wake(delay);
       const available = [primary, secondary, reserve].find(lane => !lane.busy());
       (available || primary).wake(delay);
     });
     lanes.push(
-      primary, secondary, reserve, pricing,
+      primary, secondary, reserve, pricing, drafts,
       startLane(digest, 300000, "Inventory digest unavailable."),
       startLane(async () => {
         console.info("Catalogue managers", JSON.stringify(await overview()));

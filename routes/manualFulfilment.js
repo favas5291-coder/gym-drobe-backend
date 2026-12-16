@@ -4,10 +4,13 @@ const { isObjectIdOrHexString } = require("mongoose");
 const { protect, adminOnly } = require("../middleware/authMiddleware");
 const Order = require("../models/Order");
 const { Line } = require("../models/ManualFulfilment");
-const { invalid, edits, serialize } = require("../utils/partner/manualLine");
-const { hydrate, indicators } = require("../utils/partner/manualMonitor");
+const { invalid, edits, review } = require("../utils/partner/manualLine");
+const { indicators } = require("../utils/partner/manualMonitor");
 
-const { pendingLines, transaction } = require("../utils/purchasing/policy");
+const { transaction } = require("../utils/purchasing/policy");
+const { decisions } = require("../utils/purchasing/ownership");
+const { Attempt } = require("../models/Purchasing");
+const { key } = require("../utils/purchasing/rules");
 const router = express.Router();
 router.use(
   (req, res, next) => {
@@ -70,110 +73,127 @@ router.get(
         .lean(),
       Line.countDocuments(match),
     ]);
-    const rows = await hydrate(lines, true);
-    const pending = await pendingLines(rows);
-    const items = rows.map(({ order, line, result }) =>
-      pending.has(String(line._id))
-        ? serialize(
-            order,
-            { ...line, status: "Automatic purchasing" },
-            { ...result, status: "Automatic purchasing" },
-          )
-        : serialize(order, line, result),
-    );
-    return {
-      items,
-      total,
-      page: Number(page),
-      pages: Math.ceil(total / limit),
-    };
+    const items = (await decisions(lines, req.user._id)).map(row => row.view);
+    return { items, total, page: Number(page), pages: Math.ceil(total / limit) };
   }),
 );
 
-router.patch(
-  "/:id",
-  handle(async (req) => {
-    if (!isObjectIdOrHexString(req.params.id))
-      throw invalid("Invalid order line.");
-    const original = await Line.findById(req.params.id).lean();
-    if (!original) throw invalid("Order line not found.", 404);
-    const [state] = await hydrate([original]);
-    if (!state) throw invalid("Original order could not be verified.", 409);
-    if ((await pendingLines([state])).size)
-      throw invalid("This order is assigned to automatic purchasing.", 409);
-    const changes = edits(state.order, original, req.body);
-    const [latest] = await hydrate([{ ...original, ...changes }]);
-    if (!latest || latest.result.status !== changes.status)
-      throw invalid("This order has changed. Review it before saving.", 409);
-    await transaction(async (session) => {
-      const { Attempt } = require("../models/Purchasing");
-      if (
-        original.purchasedAt &&
-        (await Attempt.exists({
-          _id: original._id,
-          status: "purchased",
-        }).session(session))
-      ) {
-        if (
-          ["purchasePaise", "supplierOrderNumber", "shippingPaise"].some(
-            (k) => changes[k] !== undefined && changes[k] !== original[k],
-          )
-        )
-          throw invalid(
-            "Supplier receipt amounts and reference are already confirmed.",
-            409,
-          );
+const conflict = () => invalid("This line changed. Refresh the order first.", 409);
+async function read(req, session = null) {
+  if (!isObjectIdOrHexString(req.params.id)) throw invalid("Invalid order line.");
+  const line = await Line.findById(req.params.id).session(session).lean();
+  if (!line) throw invalid("Order line not found.", 404);
+  if (session && req.body?.version !== line.version) throw conflict();
+  const [row] = await decisions([line], req.user._id, session);
+  if (!row) throw conflict();
+  return row;
+}
+router.get("/:id", handle(async req => ({ item: (await read(req)).view })));
+
+// Serialize with order cancellation and the worker's reservation. The line
+// version never resets, including after an explicit release back to automation.
+async function write(req, action) {
+  await transaction(async session => {
+    const row = await read(req, session);
+    const { order, line, attempt, view, connection, listing } = row;
+    const by = req.user._id, at = new Date();
+    const owner = line.assignedTo;
+    const fields = {};
+    let audit;
+    let transition;
+    if (action === "claim") {
+      if (!view.canClaim) throw conflict();
+      if (attempt?.status === "checking") {
+        // Fence submissions now, but don't hand out the URL until the worker
+        // acknowledges the stop, including on restart after a dead lease.
+        fields.handoverTo = by;
+        transition = "stopping";
+        audit = "Requested manual takeover";
+      } else {
+        fields.assignedTo = by;
+        fields.released = false;
+        transition = "manual";
+        audit = "Claimed for manual purchase";
       }
-      if (changes.purchasedAt) {
-        await Attempt.updateOne(
-          { _id: original._id, status: "review" },
+    } else if (action === "release") {
+      if (!view.canRelease || req.body.confirmed !== true)
+        throw invalid("Confirm that no supplier order was sent before releasing.", 409);
+      fields.assignedTo = null;
+      fields.released = true;
+      transition = "released";
+      audit = "Released to automation";
+    } else {
+      if (!view.allowedStatuses.includes(req.body.status) ||
+          (owner && !view.assignedToMe)) throw conflict();
+      const changes = edits(order, line, req.body, at);
+      if (!line.purchasedAt && !changes.purchasedAt &&
+          ["supplierOrderNumber", "purchasePaise"].some(k => changes[k] != null))
+        throw invalid("Save supplier receipt details with the Purchased status.");
+      if (line.purchasedAt && (changes.supplierOrderNumber != null &&
+          changes.supplierOrderNumber !== line.supplierOrderNumber ||
+          (attempt?.status === "purchased" && ["purchasePaise", "shippingPaise"]
+            .some(k => changes[k] != null && changes[k] !== line[k]))))
+        throw invalid("The confirmed supplier receipt cannot be replaced.", 409);
+      const result = review(order, { ...line, ...changes }, listing, connection);
+      if (result.status !== changes.status) throw conflict();
+      Object.assign(fields, changes, indicators(result));
+      audit = fields.status;
+    }
+    const fence = await Order.updateOne(
+      { _id: line.order }, { $inc: { __v: 1 } }, { session, timestamps: false },
+    );
+    if (!fence.modifiedCount) throw conflict();
+    const applied = await Line.updateOne(
+      { _id: line._id, version: line.version, status: line.status },
+      {
+        $set: fields,
+        $inc: { version: 1 },
+        $push: { history: { by, at, status: audit } },
+      },
+      { session },
+    );
+    if (!applied.modifiedCount) throw conflict();
+    if (transition) {
+      const event = { status: transition, at };
+      if (attempt) {
+        const updated = await Attempt.updateOne(
+          { _id: line._id, status: attempt.status, submittedAt: null, purchasedAt: null },
           {
-            $set: { status: "manual" },
-            $unset: { reason: 1 },
-            $push: { history: { status: "manual", at: new Date() } },
+            // A stopping worker must still acknowledge its original version.
+            $set: { status: transition,
+              ...(transition === "stopping" ? {} : { claimVersion: line.version + 1 }) },
+            $unset: { reason: 1, ...(transition === "stopping" ? {} : { due: 1 }) },
+            $push: { history: event },
           },
           { session },
         );
-        // Acquire the same write fence as the automatic purchase and cancellation.
-        const result = await Order.updateOne(
-          {
-            _id: original.order,
-            status: { $in: ["confirmed", "processing"] },
-            "payment.status": "paid",
-            "payment.amountDue": 0,
-            "cancellation.status": { $ne: "cancelled" },
-            "returnRequest.status": {
-              $nin: ["requested", "approved", "completed"],
-            },
-            "refund.status": {
-              $nin: ["pending", "refunded", "manual-required"],
-            },
-          },
-          { $inc: { __v: 1 } },
-          { session, timestamps: false },
-        );
-        if (!result.modifiedCount)
-          throw invalid("Review this order before purchasing.", 409);
+        if (!updated.modifiedCount) throw conflict();
+      } else {
+        const item = order.items[line.index];
+        await Attempt.create([{
+          _id: line._id, line: line._id, order: line.order, index: line.index,
+          connection: item.sourcing.connection, orderNumber: order.orderNumber,
+          brand: item.brand, reference: key(line.order, line.index),
+          status: transition, claimVersion: line.version + 1, history: [event],
+        }], { session });
       }
-      const applied = await Line.updateOne(
-        { _id: original._id, version: original.version },
+    } else if (!line.purchasedAt) {
+      const receipt = await Attempt.updateOne(
+        { _id: line._id, status: "manual", claimVersion: line.version,
+          submittedAt: null, purchasedAt: null },
         {
-          $set: { ...changes, ...indicators(latest.result) },
-          $inc: { version: 1 },
-          $push: {
-            history: {
-              by: req.user._id,
-              at: new Date(),
-              status: changes.status,
-            },
-          },
+          $set: { claimVersion: line.version + 1,
+            ...(fields.purchasedAt ? { purchasedAt: fields.purchasedAt } : {}) },
+          ...(fields.purchasedAt ? { $push: { history: { status: "Manual receipt recorded", at } } } : {}),
         },
         { session },
       );
-      if (!applied.modifiedCount)
-        throw invalid("This item has changed. Refresh the order first.", 409);
-    });
-    return {};
-  }),
-);
+      if (!receipt.modifiedCount) throw conflict();
+    }
+  });
+  return {};
+}
+router.post("/:id/claim", handle(req => write(req, "claim")));
+router.post("/:id/release", handle(req => write(req, "release")));
+router.patch("/:id", handle(req => write(req, "edit")));
 module.exports = router;

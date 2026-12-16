@@ -8,14 +8,15 @@ const {
   Listing,
   Job,
   Audit,
-  Failure,
+  Failure, PreviewFailure,
 } = require("../../models/PartnerImport");
 const Product = require("../../models/Product");
 const Supplier = require("../../models/Supplier");
 const adapters = require("./adapters");
 const activation = require("./activation");
 const progress = require("./scanProgress");
-const { batchEnd, loadBatch } = require("./batch");
+const verification = require("./verificationQueue");
+const { batchEnd, loadBatch, indexRows } = require("./batch");
 const { identities, reconcileStock, orderable, transition } = require("./variantLedger");
 const { normalized, plain } = require("./product");
 const { secureUrl } = require("./access");
@@ -37,9 +38,15 @@ const same = (a, b) =>
   );
 // Page cache timestamps and failed evidence probes are operational metadata.
 // Continue saving the cache, but only audit changed product or MRP values.
+function stableObservation(row) {
+  if (row?.observation?.inspectedAt == null) return row;
+  const { inspectedAt, ...observation } = row.observation;
+  return { ...row, observation };
+}
 function comparableSource(source) {
-  if (!source?.pageMrp && !source?.offerProof) return source;
-  const { pageMrp, offerProof, ...rest } = source;
+  if (!source) return source;
+  const { pageMrp, offerProof, ...rest } = stableObservation(source);
+  if (Array.isArray(rest.variants)) rest.variants = rest.variants.map(stableObservation);
   if (offerProof) rest.offerProof = {key:offerProof.key};
   if (!pageMrp) return rest;
   if (pageMrp.values?.length) rest.pageMrp = { values: pageMrp.values };
@@ -90,6 +97,7 @@ async function applyItem(raw, source, job, session, batch, entry, rechecking) {
     return "outOfScope";
   if (
     job.mode === "retry" &&
+    job.verifyScope !== "failed" &&
     !(await Listing.exists({
       connection: source._id,
       externalId: id,
@@ -105,20 +113,30 @@ async function applyItem(raw, source, job, session, batch, entry, rechecking) {
 
   const row = listing || new Listing({ connection: source._id, externalId: id });
   entry.record = row;
-  if (!listing && job.mode === "sync" && !source.importNew)
+  // A private preview may have found this identity first. It does not
+  // authorize creating a product on a refresh of existing items only.
+  const previewOnly = !row.source && !row.product && !row.applied && row.prepared;
+  if ((!listing || previewOnly) && job.mode === "sync" && !source.importNew)
     return "skipped";
 
   // Preparation refreshes the private review snapshot only. Do not change
   // publication, checkout identity, verified inventory or price history.
   if (job.mode === "prepare") {
     if (
-      !listing ||
+      (!listing && !job.verifyScope) ||
       row.externalId !== id ||
       (row.canonical && canonical !== row.canonical)
     )
       return "duplicate";
     if (row.prepared?.job?.equals(job._id)) return "duplicate";
-    row.prepared = { job: job._id, raw, at: new Date() };
+    if (!listing) {
+      // A new draft has no Product, checkout source, verified stock or
+      // approval. Only the private preview reads its captured facts.
+      row.canonical = canonical;
+      row.identityKeys = identityKeys;
+      row.publicationState = "approval";
+    }
+    row.prepared = { job: job._id, raw, at: new Date(), revision: source.configurationRevision };
     batch.pending.push(row);
     return "updated";
   }
@@ -639,6 +657,8 @@ async function applyItem(raw, source, job, session, batch, entry, rechecking) {
         "Check MRP policy, live inventory and verified supplier dispatch before publication.",
     });
   if (product.isActive && !before.isActive) job.published++;
+  // The source record was repaired even if commercial approval is outstanding.
+  entry.validated = true;
   if (!product.isActive) return "review";
   return first ? "imported" : changed ? "updated" : "skipped";
 }
@@ -664,6 +684,49 @@ async function checkedPage(job) {
   const next = offset + ids.length;
   return {rows:listings.map(r=>r.source), next:next<job.expected ? String(next) : null};
 }
+const changed = () => Object.assign(Error("Connection settings changed. Refresh and retry."), { code: "SOURCE_CHANGED" });
+const revisionFilter = source => ({
+  _id: source._id, configurationRevision: source.configurationRevision || 0, paused: { $ne: true },
+});
+
+// Detect outside a transaction. Persist only connection details after checking
+// both the lease and the revision. In particular never save an in-memory
+// preview policy or turn on live repair as part of detection.
+async function detectPlatform(source, job, reader) {
+  const detected = await adapters.detect(source, reader);
+  if (!detected?.platform) throw Error("No supported catalogue detected.");
+  const settings = { platform: detected.platform, ...(detected.feed ? { feed: detected.feed, discoveredFeed: !source.feed } : {}) };
+  await mongoose.connection.transaction(async session => {
+    const claimed = await Job.updateOne(fence(job), { $set: {
+      observedRevision: source.configurationRevision, stage: nextStage(job),
+    } }, { session });
+    if (!claimed.matchedCount) throw Error("Lease expired.");
+    const updated = await Connection.updateOne({ ...revisionFilter(source), platform: { $in: [null, ""] } },
+      { $set: settings }, { session });
+    if (!updated.matchedCount) throw changed();
+  });
+  Object.assign(source, settings);
+}
+function nextStage(job) {
+  if (job.verifyScope === "failed" || job.mode === "retry") return "retry";
+  return job.mode === "prepare" ? "verification" : "import";
+}
+function retryStore(job) {
+  return job.mode === "prepare" ? PreviewFailure : Failure;
+}
+function failedKey(raw, source, page, i) {
+  const scalar = v => typeof v === "string" || Number.isSafeInteger(v);
+  try { return indexRows([raw], source.origin)[0].id; }
+  catch { return String([raw?.id, raw?.sku, raw?.url, "page-" + page + "-" + i].find(scalar)).slice(0, 2048); }
+}
+async function failedOnly(source, job, data) {
+  const ids = data.rows.map((raw, i) => failedKey(raw, source, job.page, i));
+  const failures = new Set(await retryStore(job).distinct("identity", {
+    ...verification.retryFilter(source, job.mode === "prepare"), identity: { $in: ids },
+  }));
+  data.rows = data.rows.filter((_, i) => failures.has(ids[i]));
+  delete data.total;
+}
 async function processJob(job, reader, role) {
   const source = await Connection.findById(job.connection).select(
     "+credential",
@@ -685,8 +748,15 @@ async function processJob(job, reader, role) {
       return;
     }
   }
-  if (job.mode === "prepare" && !source.platform)
-    throw Error("Connect the brand before verifying prices.");
+  if (job.observedRevision != null && job.observedRevision !== source.configurationRevision)
+    throw changed();
+  if (!job.staged) {
+    const claimed = await Job.updateOne(fence(job), { $set: {
+      observedRevision: source.configurationRevision, stage: source.platform ? nextStage(job) : "detection",
+    } });
+    if (!claimed.matchedCount) return;
+    if (!source.platform) await detectPlatform(source, job, reader);
+  }
   if (job.mode === "prepare") {
     source.repairEnabled = true;
     if (source.mrpDraft) source.mrpPolicy=source.mrpDraft;
@@ -727,11 +797,7 @@ async function processJob(job, reader, role) {
   }
   await require("./mrpFeed").attach(source,{job});
   if (!job.staged) {
-    if (!source.platform) {
-      Object.assign(source, await adapters.detect(source, reader));
-      await source.save();
-    }
-    if (!source.logoCheckedAt) {
+    if (!source.logoCheckedAt && job.mode !== "prepare" && job.verifyScope !== "failed") {
       let candidate;
       try {
         const probe = (url, image) =>
@@ -749,7 +815,7 @@ async function processJob(job, reader, role) {
         /* Catalogue synchronization does not depend on artwork availability. */
       }
       await Connection.updateOne(
-        { _id: source._id },
+        revisionFilter(source),
         {
           $set: { logoCheckedAt: new Date(), logoCandidate: candidate || null },
         },
@@ -767,18 +833,19 @@ async function processJob(job, reader, role) {
         : null,
       job,
     );
+    if (job.verifyScope === "failed") await failedOnly(source, job, data);
     if (!job.existingOnly) await require("./media").enrich(source, data.rows, reader, Listing, {
       prepare: job.mode === "prepare",
       activate: job.mode === "activate",
     });
     if (
-      !job.discovered &&
+      job.mode !== "prepare" && !job.discovered &&
       !source.brand &&
       data.rows[0]?.brand &&
       source.name === new URL(source.origin).hostname
     ) {
       const name = plain(data.rows[0].brand, 100);
-      await Connection.updateOne({ _id: source._id }, { $set: { name } });
+      await Connection.updateOne(revisionFilter(source), { $set: { name } });
     }
     await require("./viewPriority").prioritize(source, job, data, Listing);
     const nextDigest = data.next
@@ -792,10 +859,13 @@ async function processJob(job, reader, role) {
       throw Error("Pagination did not advance or exceeded the source limit.");
     if (Buffer.byteLength(JSON.stringify(data)) > 8000000)
       throw Error("Partner page too large. Supply smaller pages.");
+    if (!await Connection.exists(revisionFilter(source))) throw changed();
     const observedAt = new Date();
     const saved = await Job.updateOne(fence(job), {
       ...(nextDigest ? { $push: { visited: nextDigest } } : {}),
+      $inc: { duplicates: data.duplicates || 0, recovered: data.recovered || 0 },
       $set: {
+        issue: null,
         ...(Number.isSafeInteger(data.total) ? { expected: data.total } : {}),
         ...(data.discoveryMethod ? { discoveryMethod:data.discoveryMethod,
           discoveryReasons:data.reasons, discoverySkipped:data.skipped || 0 } : {}),
@@ -836,25 +906,30 @@ async function processJob(job, reader, role) {
         const batch = await loadBatch(rows, source, locked.mode, session);
         // A settings edit may land while the network read is in progress.
         // Discard the page rather than applying it under different terms.
-        if ((locked.mode === "activate" || job.staged.rechecking) && (!isReady(batch.supplier) ||
-            !await Connection.exists({
-              _id: source._id, configurationRevision: locked.observedRevision,
-              paused: { $ne: true },
-            }).session(session))) {
+        if (!await Connection.exists(revisionFilter(source)).session(session)) throw changed();
+        if ((locked.mode === "activate" || job.staged.rechecking) && !isReady(batch.supplier)) {
           await Job.updateOne(fence(job), { $set: {
             active: false, status: "needs-review", staged: null, lease: null, leaseUntil: null,
             scanFinishedAt: new Date(), scanError: "Supplier or brand settings changed. Review the connection and retry.",
           } }, { session });
           return 0;
         }
+        const verifiedDrafts = [];
         for (const [index, item] of rows.entries()) {
           const entry = batch.entries[index];
           const outcome = await applyItem(item, source, locked, session, batch, entry, job.staged.rechecking);
-          if (outcome === "duplicate") continue;
+          if (outcome === "duplicate") {
+            if (locked.duplicates != null) locked.duplicates++;
+            continue;
+          }
           locked[outcome]++;
           locked.discovered++;
           if (outcome === "outOfScope") continue;
-          if (outcome !== "review") batch.successful.push(entry.id);
+          const method = job.staged.method === "page" || job.staged.discoveryMethod === "sitemap" ||
+            job.staged.rechecking ? "methodB" : "methodA";
+          if (locked[method] != null) locked[method]++;
+          if (locked.mode === "prepare") verifiedDrafts.push(entry.id);
+          else if (outcome !== "review" || entry.validated) batch.successful.push(entry.id);
           let evidence;
           try {
             evidence = entry.evidence || require("./mrp").stats(item, source);
@@ -868,6 +943,9 @@ async function processJob(job, reader, role) {
             entry.record.mrpMissing = Boolean(source.mrpRequired && !evidence?.verified && !evidence?.exempt);
         }
         await batch.flush();
+        if (verifiedDrafts.length) await PreviewFailure.updateMany({
+          ...verification.retryFilter(source, true), identity: { $in: verifiedDrafts },
+        }, { $set: { open: false } }, { session });
         if (locked.leaseUntil <= Date.now()) throw Error("Lease expired.");
         locked.offset = end;
         locked.leaseUntil = new Date(Date.now() + 60000);
@@ -878,7 +956,7 @@ async function processJob(job, reader, role) {
       if (
         error.errorLabels?.length ||
         error.name === "MongoServerSelectionError" ||
-        error.message === "Lease expired."
+        error.code === "SOURCE_CHANGED" || error.message === "Lease expired."
       )
         throw error;
       if (end > i + 1) {
@@ -894,23 +972,9 @@ async function processJob(job, reader, role) {
           plain([raw?.id, raw?.name, "Product"].find(scalar), 80) +
           ": " +
           plain(error.message, 200);
-        let identity = String(
-          [raw?.id, raw?.sku, raw?.url, "page-" + job.page + "-" + i].find(scalar),
-        ).slice(0, 2048);
-        if (!scalar(raw?.id) && typeof raw?.url === "string") {
-          try {
-            identity = require("./identity").canonicalUrl(
-              raw.url,
-              source.origin,
-            );
-          } catch {
-            /* The invalid URL is itself the failure key. */
-          }
-        }
-        const repeated = await Failure.exists({
-          connection: source._id,
-          identity,
-          job: job._id,
+        const identity = failedKey(raw, source, job.page, i);
+        const repeated = await retryStore(job).exists({
+          connection: source._id, identity, job: job._id,
         }).session(session);
         const seen =
           !repeated &&
@@ -935,6 +999,12 @@ async function processJob(job, reader, role) {
         );
         if (!update.modifiedCount) throw Error("Lease expired.");
         if (repeated) return;
+        if (job.mode === "prepare") {
+          await PreviewFailure.updateOne({ connection: source._id, identity }, { $set: {
+            open: true, job: job._id, revision: source.configurationRevision, message,
+          } }, { session, upsert: true });
+          return;
+        }
         const held = await Listing.updateOne(
           { ...(job.mode === "activate" ? activation.scope(source._id) :
             { connection: source._id }), externalId: identity },
@@ -1009,16 +1079,14 @@ async function processJob(job, reader, role) {
     if (handoff.modifiedCount && advance) wake("inventory", wait);
     return;
   }
-  const mismatch =
-    current.mode !== "retry" &&
-    current.expected != null &&
-    current.discovered !== current.expected;
-  const partial =
-    !!current.discoverySkipped || mismatch ||
-    (current.mode !== "retry" &&
-      !current.discovered &&
-      !current.notModified &&
-      current.expected !== 0);
+  const retry = current.mode === "retry" || current.verifyScope === "failed";
+  const unresolved = retry && await retryStore(current).exists(
+    verification.retryFilter(source, current.mode === "prepare"));
+  const mismatch = !retry && current.expected != null && current.discovered !== current.expected;
+  const empty = !retry && !current.discovered && !current.notModified;
+  const partial = !!(current.discoverySkipped || mismatch || empty || unresolved || current.inspectionErrors);
+  const issue = empty ? "empty" : partial || current.failed ? "partial" :
+    current.mrpMissing ? "missing-mrp" : null;
   let scanFinishedAt;
   const committed = await mongoose.connection.transaction(async (session) => {
     const catalogue = ["publish","import","activate"].includes(current.mode)
@@ -1034,6 +1102,7 @@ async function processJob(job, reader, role) {
       {
         $set: {
           ...(catalogue ? { catalogue } : {}),
+          issue, stage: partial || current.failed ? current.stage : "complete",
           scanFinishedAt,
           ...(noTargets ? { scanError: "No approved linked storefront listings matched this check." } : {}),
           status: partial
@@ -1045,7 +1114,9 @@ async function processJob(job, reader, role) {
             ? {
                 issues: [
                   ...current.issues,
-                  current.discoverySkipped ? current.discoverySkipped+" sitemap entries could not be verified." : mismatch
+                  unresolved ? "Some failed identities were not present in the refreshed source." :
+                    current.inspectionErrors ? "Some product details could not be verified." :
+                    current.discoverySkipped ? current.discoverySkipped+" catalogue entries could not be verified." : mismatch
                     ? "Unique product count differs from the supplied catalogue total."
                     : "No structured products found. Connect an authorized catalogue feed.",
                 ],
@@ -1061,10 +1132,22 @@ async function processJob(job, reader, role) {
     );
     if (!done.modifiedCount) return;
     const latest = await Connection.findById(source._id).session(session);
+    if (!latest || latest.paused || latest.configurationRevision !== source.configurationRevision)
+      throw changed();
+    if (!retry && !partial && !current.failed && current.inspectedProducts &&
+        !current.activeOnly && !current.remaining && !current.existingOnly && !current.outOfScope) {
+      await Connection.updateOne(revisionFilter(source), { $set: { lastGoodVerification: {
+        at: scanFinishedAt, products: current.inspectedProducts, variants: current.inspectedVariants,
+        verified: current.mrpVerified, missing: current.mrpMissing,
+      } } }, { session });
+    }
     if (current.mode === "prepare") {
-      if(latest.mrpDraft) await Connection.updateOne({_id:source._id},{"$set":{"mrpDraft.check":partial||current.failed?"partial":"complete"}},{session});
+      if (latest.mrpDraft) await Connection.updateOne(revisionFilter(source), { $set: {
+        "mrpDraft.check": partial || current.failed || retry ? "partial" : "complete",
+      } }, { session });
       return;
     }
+    if (retry) return;
     if (current.remaining || current.activeOnly) {
       if (latest.pendingSync || !latest.nextRun && latest.interval)
         await Connection.updateOne({_id:source._id},{$set:{nextRun:new Date(),pendingSync:false}},{session});
@@ -1123,7 +1206,7 @@ async function processJob(job, reader, role) {
               ? "Products require review."
               : "",
           failures: 0,
-          nextRun: latest.paused
+          nextRun: latest.paused || empty
             ? null
             : latest.pendingSync
               ? new Date()
@@ -1251,6 +1334,7 @@ async function readWithLease(job, reader) {
 async function tick(reader, role = "combined") {
   const now = new Date();
   if (role !== "pricing") {
+    await verification.resume();
     const scheduled = { paused: { $ne: true }, nextRun: { $type: "date", $lte: now } };
     const earliest = filter => Connection.findOne(filter).sort({ nextRun: 1 }).select("nextRun").lean();
     let due = await earliest(scheduled);
@@ -1258,14 +1342,14 @@ async function tick(reader, role = "combined") {
       // An administrator may be preparing or publishing a subset for hours.
       // Leave its due time intact while scheduling other brands behind it.
       const blocked = await Job.distinct("connection", {
-        active: true, $or: [{ mode: "prepare" }, { remaining: true }, { activeOnly: true }],
+        active: true, $or: [{ mode: { $in: ["prepare", "retry"] } }, { remaining: true }, { activeOnly: true }],
       });
       if (blocked.some(id => String(id) === String(due._id)))
         due = await earliest({ ...scheduled, _id: { $nin: blocked } });
     }
     if (due) {
       const queued = await enqueue(due._id);
-      if (queued && queued.mode !== "prepare" && !queued.remaining && !queued.activeOnly)
+      if (queued && !["prepare", "retry"].includes(queued.mode) && !queued.remaining && !queued.activeOnly)
         await Connection.updateOne(
           { _id: due._id, nextRun: due.nextRun },
           { $set: { nextRun: null } },
@@ -1302,19 +1386,31 @@ async function tick(reader, role = "combined") {
       if (!held) return;
       const source = await Connection.findById(job.connection).session(session);
       held.attempts = (held.attempts || 0) + 1;
-      if (!source || job.mode === "prepare") {
+      held.issue = verification.classify(e);
+      if (held.issue === "changed" || (source && held.observedRevision != null &&
+          held.observedRevision !== source.configurationRevision)) {
+        Object.assign(held, { active: false, status: "cancelled", issue: "changed",
+          scanFinishedAt: new Date(), lease: null, leaseUntil: null, staged: null,
+          scanError: "Connection settings changed. Refresh and retry." });
+        await held.save({ session });
+        return;
+      }
+      if (!source || job.mode === "prepare" || job.verifyScope === "failed") {
         // A private source test cannot mark the active connection stale. Count
         // retries per page, not by document version (which includes progress).
-        const retry = Boolean(source && held.attempts < 3 && e.retryAfterMs);
+        const retry = Boolean(source && held.attempts < 3 && held.issue === "unreachable");
         held.scanError = plain(e.message,200);
         held.status = retry ? "queued" : "needs-review";
         held.active = retry;
-        held.due = new Date(Date.now() + Math.max(30000,e.retryAfterMs || 0));
+        held.due = new Date(Date.now() + Math.max(30000 * (2 ** (held.attempts - 1)), e.retryAfterMs || 0));
         held.lease = null;
         held.leaseUntil = null;
-        if (!retry && source?.mrpDraft)
+        if (!retry && job.mode === "prepare" && source?.mrpDraft)
           await Connection.updateOne({_id:source._id},{$set:{"mrpDraft.check":"failed"}},{session});
-        if (!held.active) held.scanFinishedAt = new Date();
+        if (!held.active) {
+          held.scanFinishedAt = new Date();
+          held.staged = null;
+        }
         await held.save({session});
         return;
       }
@@ -1328,9 +1424,7 @@ async function tick(reader, role = "combined") {
         e.retryAfterMs || 0,
         Math.min(3600000, 30000 * 2 ** Math.min(source.failures - 1, 7)),
       );
-      const needsAccess =
-        [401, 403].includes(e.httpStatus) ||
-        /authorized feed|partner feed|crawl permission/i.test(source.lastError);
+      const needsAccess = verification.stopped(held.issue);
       held.status =
         held.page || held.offset
           ? "partial"
@@ -1342,7 +1436,7 @@ async function tick(reader, role = "combined") {
         held.active = false;
         held.status = needsAccess ? "connection-required" : "needs-review";
         const next = nextRun(source.interval);
-        source.nextRun = !next || source.paused ? null :
+        source.nextRun = needsAccess || !next || source.paused ? null :
           new Date(Math.max(next.getTime(), Date.now() + delay));
       }
       if (source.platform === "shopify" && !source.lastSuccess)

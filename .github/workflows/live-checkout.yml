@@ -2,9 +2,9 @@ name: Live checkout through quote
 on:
   push:
     branches: [main]
-    paths: ['scripts/qa/live-checkout.cjs', '.github/workflows/live-checkout.yml', 'utils/partner/checkout.js']
+    paths: ['scripts/qa/live-inbox.cjs', 'scripts/qa/live-checkout.cjs', '.github/workflows/live-checkout.yml', 'utils/partner/checkout.js']
   pull_request:
-    paths: ['scripts/qa/live-checkout.cjs', '.github/workflows/live-checkout.yml']
+    paths: ['scripts/qa/live-inbox.cjs', 'scripts/qa/live-checkout.cjs', '.github/workflows/live-checkout.yml']
   workflow_dispatch:
   schedule:
     - cron: '43 23 * * *'

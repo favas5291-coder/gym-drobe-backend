@@ -47,6 +47,13 @@ router.post(
   }),
 );
 router.put(
+  "/:id/preference",
+  handle(async (req) => {
+    await policy.preference(req.params.id, req.body, req.user._id);
+    return { message: "Purchasing preference saved." };
+  }),
+);
+router.put(
   "/:id",
   handle(async (req) => {
     await policy.configure(req.params.id, req.body, req.user._id);

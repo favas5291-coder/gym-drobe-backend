@@ -47,7 +47,7 @@ function eligible(connection, supplier) {
     supplier.fulfillment?.dispatchToCustomer === true,
   );
 }
-function verifiedOrder(order) {
+function verifiedOrder(order, manual = false) {
   const payment = order?.payment;
   const amount = Math.round(order?.pricing?.finalTotal * 100);
   return Boolean(
@@ -72,7 +72,7 @@ function verifiedOrder(order) {
     /^order_[a-zA-Z0-9]+$/.test(payment.razorpayOrderId) &&
     payment.transactionId === payment.razorpayPaymentId &&
     Number(payment.verifiedAt) <= Date.now() &&
-    Number(payment.verifiedAt) > Date.now() - 86400000 &&
+    Number(payment.verifiedAt) > (manual ? 0 : Date.now() - 86400000) &&
     payment.amountsReconciled === true &&
     payment.grossCollected === payment.amountPaid,
   );

@@ -6,7 +6,8 @@ const { Listing } = require("../../models/PartnerImport");
 const PaymentAttempt = require("../../models/PaymentAttempt");
 const Order = require("../../models/Order");
 const User = require("../../models/User");
-const { settings, inScope, transaction } = require("./policy");
+const { settings, ready, transaction } = require("./policy");
+const { reviewHolds, held } = require("./ownership");
 const { check, day, key, prepare, validateQuote, receipt } = require("./rules");
 const vendors = require("./adapter");
 const { checkHistory } = require("./history");
@@ -48,7 +49,8 @@ async function claim(line, connection) {
     const order = await orderById(line.order, session);
     const policy = await Policy.findById(connection).session(session).lean();
     const control = await Control.findById("global").session(session).lean();
-    if (!order || !inScope(policy, control, order)) return;
+    if (!order || !ready(policy, control, order, line) ||
+        (line.version !== 0 && !line.released)) return;
     const item = order.items[line.index];
     if (String(item?.sourcing?.connection) !== String(connection)) return;
     // A normal concurrent quote is not an anomaly. Leave other lines queued
@@ -56,7 +58,7 @@ async function claim(line, connection) {
     // the policy fence serializes claims for different lines on this brand.
     const busy = await Attempt.exists({
       connection,
-      status: { $in: ["checking", "submitted"] },
+      status: { $in: ["checking", "stopping", "submitted"] },
     }).session(session);
     if (busy) return;
     await Policy.updateOne(
@@ -70,12 +72,15 @@ async function claim(line, connection) {
         order: order._id,
         index: line.index,
         status: waiting,
-        version: 0,
+        version: line.version,
+        ...(line.version ? { released: true } : {}),
+        assignedTo: null,
+        handoverTo: null,
         purchasedAt: null,
         supplierOrderNumber: null,
       },
       {
-        $set: { status: locked, pending: false },
+        $set: { status: locked, pending: false, released: false },
         $inc: { version: 1 },
         $push: { history: audit(locked) },
       },
@@ -92,31 +97,59 @@ async function claim(line, connection) {
       brand: item.brand,
       reference: key(order._id, line.index),
       adapterKey: policy.adapterKey,
+      claimVersion: line.version + 1,
       status: "checking",
       due: new Date(Date.now() + 120000),
       history: [audit("checking")],
     };
-    await Attempt.create([attempt], { session });
+    if (line.released) {
+      const resumed = await Attempt.updateOne(
+        { _id: line._id, status: "released", reference: attempt.reference,
+          submittedAt: null, purchasedAt: null },
+        {
+          $set: { status: "checking", due: attempt.due, adapterKey: policy.adapterKey,
+            claimVersion: attempt.claimVersion },
+          $push: { history: audit("checking") },
+        },
+        { session },
+      );
+      check(resumed.modifiedCount, "Check manual handover.");
+    } else {
+      await Attempt.create([attempt], { session });
+    }
     return { attempt, policy };
   });
 }
-async function reviewOnly(id, reason) {
-  return transaction(async (session) => {
+async function reviewOnly(attempt, reason) {
+  await transaction(async (session) => {
+    const id = attempt._id;
+    const line = await Line.findById(id).session(session).lean();
+    const transfer = !!line?.handoverTo;
+    const status = transfer ? "manual" : "review";
     const changed = await Attempt.updateOne(
-      { _id: id, status: "checking" },
       {
-        $set: { status: "review", reason },
-        $push: { history: audit("review") },
+        _id: id, status: transfer ? "stopping" : "checking",
+        // Old callbacks cannot release a later claim of the same intent.
+        claimVersion: attempt.claimVersion ?? null,
+        submittedAt: null, purchasedAt: null,
+      },
+      {
+        $set: {
+          status, reason: transfer ? "Operator requested takeover." : reason,
+          ...(transfer ? { claimVersion: line.version + 1 } : {}),
+        },
+        $push: { history: audit(status) },
         $unset: { due: 1 },
       },
       { session },
     );
     if (changed.modifiedCount)
       await changeLine(
-        id,
-        [locked],
-        waiting,
-        { pending: true, urgent: true, alerts: [reason] },
+        id, [locked], waiting,
+        transfer
+          ? { pending: true, urgent: false, alerts: [],
+              assignedTo: line.handoverTo, handoverTo: null }
+          : { pending: true, urgent: true, alerts: [reason] },
         session,
       );
   });
@@ -202,6 +235,10 @@ async function evidence(attempt, policy, session = null) {
     direct,
   } = await settings(attempt.connection, session);
   const order = await orderById(attempt.order, session);
+  const line = await Line.findOne({
+    _id: attempt.line, version: attempt.claimVersion, status: locked,
+    assignedTo: null, handoverTo: null, purchasedAt: null,
+  }).session(session).lean();
   const control = await Control.findById("global").session(session).lean();
   check(
     vendors.liveEnabled() &&
@@ -209,7 +246,7 @@ async function evidence(attempt, policy, session = null) {
       adapter &&
       adapter.key === attempt.adapterKey &&
       order &&
-      inScope(current, control, order) &&
+      line && ready(current, control, order, line) &&
       current.generation === policy.generation,
     "Confirm purchasing authorization and direct shipping.",
   );
@@ -239,7 +276,7 @@ async function evidence(attempt, policy, session = null) {
   )
     .session(session)
     .lean();
-  const ready = prepare(order, { index }, connection, listing);
+  const prepared = prepare(order, { index }, connection, listing);
   const paid = await PaymentAttempt.exists({
     _id: order._id,
     state: "ready",
@@ -259,8 +296,10 @@ async function evidence(attempt, policy, session = null) {
     ],
   }).session(session);
   check(!duplicate, "Review duplicate provider payment reference.");
+  check(!held(await reviewHolds([order], session), order),
+    "Review the open customer issue before purchasing.");
   await checkHistory(order, session);
-  return { adapter, order, data: { ...ready, reference: attempt.reference } };
+  return { adapter, order, data: { ...prepared, reference: attempt.reference } };
 }
 async function reserve(attempt, policy, input, quote) {
   return transaction(async (session) => {
@@ -287,12 +326,7 @@ async function reserve(attempt, policy, input, quote) {
       { session, timestamps: false },
     );
     check(authorized.matchedCount, "Customer order changed.");
-    const lockedLine = await Line.exists({
-      _id: attempt.line,
-      status: locked,
-      purchasedAt: null,
-    }).session(session);
-    check(lockedLine, "Check the operator purchase history.");
+
     for (const [id, max] of [
       [today, policy.dailyPaise],
       [order._id, policy.perOrderPaise],
@@ -313,7 +347,7 @@ async function reserve(attempt, policy, input, quote) {
       due: new Date(Date.now() + 120000),
     };
     const updated = await Attempt.updateOne(
-      { _id: attempt._id, status: "checking" },
+      { _id: attempt._id, status: "checking", claimVersion: attempt.claimVersion },
       { $set: saved, $push: { history: audit("submitted") } },
       { session },
     );
@@ -356,7 +390,8 @@ async function purchase(line, connection) {
           same(data, latest) &&
           quote.expiresAt > Date.now() + 10000 &&
           day() === day(Number(submitted.submittedAt)) &&
-          !!(await Attempt.exists({ _id: attempt._id, status: "submitted" }))
+          !!(await Attempt.exists({ _id: attempt._id, status: "submitted",
+            claimVersion: attempt.claimVersion }))
         );
       },
     );
@@ -365,7 +400,7 @@ async function purchase(line, connection) {
     if (submitted) await uncertain(line._id);
     else
       await reviewOnly(
-        line._id,
+        attempt,
         e.purchaseInput
           ? e.message
           : "Supplier check incomplete. Review manually.",
@@ -373,9 +408,9 @@ async function purchase(line, connection) {
   }
 }
 async function reconcile(attempt) {
-  if (attempt.status === "checking")
+  if (["checking", "stopping"].includes(attempt.status))
     return reviewOnly(
-      attempt._id,
+      attempt,
       "Pre-purchase check interrupted. Review manually.",
     );
   // A restarted process can only query an existing supplier reference.
@@ -402,7 +437,7 @@ async function tick() {
     { upsert: true, returnDocument: "after" },
   ).lean();
   const expired = await Attempt.find({
-    status: { $in: ["checking", "submitted", "uncertain"] },
+    status: { $in: ["checking", "stopping", "submitted", "uncertain"] },
     due: { $lte: new Date() },
   })
     .sort({ due: 1 })
@@ -426,7 +461,9 @@ async function tick() {
         createdAt: { $gte: since },
         pending: true,
         status: waiting,
-        version: 0,
+        $or: [{ version: 0 }, { released: true }],
+        assignedTo: null,
+        handoverTo: null,
         purchasedAt: null,
       })
         .sort({ _id: 1 })
@@ -440,7 +477,7 @@ async function tick() {
         const connection = order?.items?.[line.index]?.sourcing?.connection;
         if (
           !connection ||
-          !inScope(enabled.get(String(connection)), control, order)
+          !ready(enabled.get(String(connection)), control, order, line)
         )
           continue;
         await purchase(line, connection);

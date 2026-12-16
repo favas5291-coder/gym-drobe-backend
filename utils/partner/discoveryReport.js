@@ -41,7 +41,7 @@ async function report(source) {
   const job = await Job.findOne({ connection })
     .sort({ createdAt: -1 })
     .select(
-      "issues page discovered status discoveryMethod expected discoverySkipped discoveryReasons failed createdAt",
+      "issues page discovered mode status stage issue methodA methodB recovered duplicates discoveryMethod expected discoverySkipped discoveryReasons failed createdAt",
     )
     .lean();
   const [data] = await Listing.aggregate([

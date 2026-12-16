@@ -187,9 +187,13 @@ async function verifyPartnerItems(
           if (afterPayment && snapshot?.manualRetail && (
             String(snapshot.connection) !== String(listing.connection) ||
             String(snapshot.supplier) !== String(source.supplier) ||
+            (snapshot.sourceOrigin && snapshot.sourceOrigin !== source.origin) ||
+            (snapshot.sourceProductId && snapshot.sourceProductId !== String(listing.externalId)) ||
+            (snapshot.sourceSku && snapshot.sourceSku !== String(variant.sku || "")) ||
             snapshot.variantId !== variantId
           )) throw unavailable();
           if (!afterPayment) retailSnapshots.set(item, {
+            ...require("./orderLink").sourceSnapshot(listing, source, variant, variantId),
             manualRetail: true,
             connection: listing.connection,
             supplier: source.supplier,

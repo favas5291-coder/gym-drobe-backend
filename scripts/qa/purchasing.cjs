@@ -185,6 +185,7 @@ async function order(brands) {
         connection,
         partnerListing: listing,
         manualRetail: true,
+        meeshoProductLink: "https://fixture.example.org/trousers",
         variantId: "M1",
         sourceUnitPaise: 79900,
       },
@@ -365,7 +366,7 @@ async function run() {
     );
     process.env.JWT_SECRET = randomUUID() + randomUUID();
     await User.collection.insertOne({
-      _id: token,
+      _id: token, name: "Operator A", email: "a@example.test",
       role: "admin",
       isActive: true,
     });
@@ -375,6 +376,7 @@ async function run() {
     const app = express();
     app.use(express.json());
     app.use("/orders", require("../../routes/purchasing"));
+    app.use("/customer-orders", require("../../routes/orderRoutes"));
     app.use("/manual", require("../../routes/manualFulfilment"));
     server = await new Promise((resolve) => {
       const s = app.listen(0, "127.0.0.1", () => resolve(s));
@@ -384,10 +386,23 @@ async function run() {
         method,
         headers: {
           "Content-Type": "application/json",
-          ...(admin ? { Authorization: "Bearer " + claim } : {}),
+          ...(admin ? { Authorization: "Bearer " + (admin === true ? claim : admin) } : {}),
         },
         body: body && JSON.stringify(body),
       });
+    const manualView = async (line, actor = true) => {
+      const result = await call("/manual/" + line, "GET", null, actor);
+      assert.equal(result.status, 200);
+      return (await result.json()).item;
+    };
+    const adminSource = async (entry, actor = true) => {
+      const res = await call("/customer-orders/admin/orders/" + entry.id, "GET", null, actor);
+      const data = await res.json();
+      assert.equal(res.status, 200, data.message);
+      return data.order.items[0].sourcing;
+    };
+    const take = (line, version, actor = true) =>
+      call("/manual/" + line + "/claim", "POST", { version }, actor);
     const a = await fixture("Brand A"),
       b = await fixture("Brand B");
     assert.equal((await call("/orders", "GET", null, false)).status, 401);
@@ -504,6 +519,14 @@ async function run() {
     await worker.tick();
     mode = "success";
     assert.deepEqual(await states(interrupted), ["uncertain"]);
+    const blocked = await manualView(interrupted.line);
+    assert.equal(blocked.purchaseState, "Purchase reconciliation");
+    assert.equal(blocked.canClaim, false);
+    assert.equal(blocked.sourceUrl, null);
+    const adminBlocked = await adminSource(interrupted);
+    assert.equal(adminBlocked.meeshoProductLink, "");
+    assert.deepEqual(adminBlocked.purchase, blocked);
+    assert.equal((await take(interrupted.line, blocked.version)).status, 409);
     const afterTimeout = await order([a]);
     const priorQuotes = quotes.length;
     await worker.tick();
@@ -571,8 +594,10 @@ async function run() {
     assert.deepEqual(await states(revoked), ["review"]);
     assert.equal(submissions.length, 4);
     const fallback = await order([b]);
+    const takeover = await call("/manual/" + fallback.line + "/claim", "POST", { version: 0 });
+    assert.equal(takeover.status, 200, await takeover.text());
     const manual = await call("/manual/" + fallback.line, "PATCH", {
-      version: 0,
+      version: 1,
       status: "Purchased",
       purchaseAmount: 799,
       supplierOrderNumber: "TEST-MANUAL",
@@ -632,6 +657,204 @@ async function run() {
     await worker.tick();
     assert.equal(quotes.length, quoteCount);
     console.log("PASS disabled server hands off to manual review without later automatic spending");
+    const other = id();
+    await User.collection.insertOne({ _id: other, role: "admin", name: "Operator B",
+      isActive: true, email: "b@example.test" });
+    const second = jwt.sign({ userId: String(other) }, process.env.JWT_SECRET, { expiresIn: "10m" });
+    const brand = await fixture("Takeover");
+    await approve(brand);
+    const pref = async (preference, waitMinutes = 0, generation) => {
+      const current = await Policy.findById(brand.connection);
+      return call("/orders/" + brand.connection + "/preference", "PUT",
+        { preference, waitMinutes, generation: generation ?? current.generation });
+    };
+    assert.equal((await pref("wait", 0)).status, 409);
+    assert.equal((await pref("wait", 5)).status, 200);
+    assert.equal((await pref("automatic", 0, 0)).status, 409);
+    const stopped = await order([brand, b]);
+    const initial = await manualView(stopped.line);
+    assert.equal(initial.purchaseState, "Waiting for takeover");
+    assert.equal(initial.canClaim, true);
+    assert(new Date(initial.waitUntil) > new Date());
+    assert.equal((await take(stopped.line, 0, false)).status, 401);
+    const responses = await Promise.all([
+      take(stopped.line, 0), take(stopped.line, 0, second), worker.tick(),
+    ]);
+    const statuses = responses.slice(0, 2).map(res => res.status);
+    assert.deepEqual([...statuses].sort(), [200, 409]);
+    const owner = statuses[0] === 200 ? true : second;
+    const otherAdmin = owner === true ? second : true;
+    const mine = await manualView(stopped.line, owner);
+    const theirs = await manualView(stopped.line, otherAdmin);
+    assert.equal(mine.assignedToMe, true);
+    assert.equal(mine.purchaseState, "Assigned to you");
+    assert.equal(mine.version, 1);
+    assert(mine.sourceUrl && mine.deliveryText && mine.canRelease);
+    assert.equal(theirs.sourceUrl, null);
+    assert.equal(theirs.deliveryText, "");
+    assert.deepEqual(theirs.allowedStatuses, []);
+    assert.equal((await adminSource(stopped, otherAdmin)).meeshoProductLink, "");
+    const admin = await adminSource(stopped, owner);
+    assert.deepEqual(admin.purchase, mine);
+    assert.equal(admin.meeshoProductLink, mine.sourceUrl);
+    assert.equal((await take(stopped.line, 0, owner)).status, 409);
+    const manualReceipt = {
+      version: mine.version, status: "Purchased", purchaseAmount: 799,
+      supplierOrderNumber: "FIXTURE-MANUAL", shippingCost: 30, expenses: 10,
+    };
+    const save = actor => call("/manual/" + stopped.line, "PATCH", manualReceipt, actor);
+    assert.equal((await save(otherAdmin)).status, 409);
+    assert.equal((await save(owner)).status, 200);
+    assert.equal((await save(owner)).status, 409);
+    const done = await manualView(stopped.line, owner);
+    assert(done.purchasedAt && !done.sourceUrl && !done.canRelease && !done.canClaim);
+    assert.equal(done.actualContribution, 60);
+    assert.equal((await take(stopped.line, done.version, owner)).status, 409);
+    assert.equal((await adminSource(stopped, owner)).meeshoProductLink, "");
+    console.log("PASS wait countdown, stale preference, competing admins, private delivery, both screens and receipt replay");
+
+    const deferred = await order([brand]);
+    await worker.tick();
+    assert.deepEqual(await states(deferred), [undefined]);
+    await Line.collection.updateOne({ _id: deferred.line },
+      { $set: { createdAt: new Date(Date.now() - 301000) } });
+    // Simulate the elapsed window while preserving the real order's authority.
+    await Policy.updateOne({ _id: brand.connection }, { $set: { approvedAt: new Date(Date.now() - 302000) } });
+    await Control.updateOne({ _id: "global" }, { $set: { resumedAt: new Date(Date.now() - 302000) } });
+    const before = submissions.length;
+    await worker.tick();
+    assert.deepEqual(await states(deferred), ["purchased"]);
+    assert.equal(submissions.length, before + 1);
+    assert.equal((await pref("manual")).status, 200);
+    const held = await order([brand]);
+    await worker.tick();
+    assert.deepEqual(await states(held), [undefined]);
+    assert.equal((await pref("automatic")).status, 200);
+    await new Promise(r => setTimeout(r, 5));
+    await worker.tick();
+    assert.deepEqual(await states(held), [undefined]);
+    console.log("PASS opt-in delay before dispatch and manual preference with no retroactive spending");
+
+    const transfer = await order([brand]);
+    let during;
+    beforeQuote = async () => {
+      beforeQuote = async () => {};
+      const checking = await manualView(transfer.line);
+      assert.equal(checking.purchaseState, "Automatic check in progress");
+      assert.equal((await take(transfer.line, checking.version)).status, 200);
+      during = await manualView(transfer.line);
+    };
+    await worker.tick();
+    assert.equal(during.purchaseState, "Waiting for automation to stop");
+    assert(!during.sourceUrl && !during.canClaim && !during.assignedToMe);
+    const handed = await manualView(transfer.line);
+    assert(handed.assignedToMe && handed.canRelease && handed.sourceUrl);
+    const intent = await Attempt.findById(transfer.line);
+    await worker.tick();
+    assert.equal(submissions.length, before + 1);
+    const release = confirmed => call("/manual/" + transfer.line + "/release",
+      "POST", { version: handed.version, confirmed });
+    assert.equal((await release(false)).status, 409);
+    assert.equal((await release(true)).status, 200);
+    assert.equal((await release(true)).status, 409);
+    assert.equal((await manualView(transfer.line)).sourceUrl, null);
+    await Promise.all([worker.tick(), worker.tick()]);
+    assert.equal(submissions.length, before + 2);
+    assert.equal(submissions.at(-1).reference, intent.reference);
+    assert.equal((await manualView(transfer.line)).canClaim, false);
+    console.log("PASS takeover during quote waits for worker acknowledgement, releases explicitly, preserves reference");
+
+    const closed = await order([brand]);
+    assert.equal((await take(closed.line, 0)).status, 200);
+    const placed = await manualView(closed.line);
+    await Order.updateOne({ _id: closed.id }, { $set: { status: "cancelled" } });
+    const cancelledView = await manualView(closed.line);
+    assert(!cancelledView.sourceUrl && !cancelledView.canRelease);
+    assert.equal((await call("/manual/" + closed.line, "PATCH",
+      { ...manualReceipt, version: placed.version })).status, 409);
+    const disputed = await order([brand]);
+    const info = await Order.findById(disputed.id);
+    await require("../../models/SupportTicket").collection.insertOne({
+      user: info.user, orderId: disputed.ref, status: "open", priority: "review",
+    });
+    assert.equal((await take(disputed.line, 0)).status, 409);
+    await worker.tick();
+    assert.deepEqual(await states(disputed), ["review"]);
+    assert.equal(submissions.length, before + 2);
+    console.log("PASS cancellation after claim and unresolved customer issue block manual and automatic purchase");
+
+    const racingBrand = await fixture("Competing operator and worker");
+    await approve(racingBrand);
+    const contested = await order([racingBrand]);
+    const priorCount = submissions.length;
+    const [claimResponse] = await Promise.all([take(contested.line, 0), worker.tick()]);
+    assert([200, 409].includes(claimResponse.status));
+    await worker.tick();
+    const manualWon = claimResponse.status === 200;
+    assert.deepEqual(await states(contested), [manualWon ? "manual" : "purchased"]);
+    assert.equal(submissions.length, priorCount + (manualWon ? 0 : 1));
+    assert.equal(!!(await manualView(contested.line)).sourceUrl, manualWon);
+    const delayed = await order([racingBrand]);
+    const countBeforeRestart = submissions.length;
+    let afterRestart;
+    beforeQuote = async () => {
+      beforeQuote = async () => {};
+      const active = await manualView(delayed.line);
+      assert.equal((await take(delayed.line, active.version)).status, 200);
+      await Attempt.updateOne({ _id: delayed.line }, { $set: { due: new Date(0) } });
+      await worker.tick();
+      afterRestart = await manualView(delayed.line);
+    };
+    await worker.tick();
+    assert.equal(afterRestart.purchaseState, "Assigned to you");
+    assert.deepEqual(await manualView(delayed.line), afterRestart);
+    assert.equal(submissions.length, countBeforeRestart);
+    console.log("PASS operator vs worker version race and delayed quote after stopped worker recovery");
+
+    // These raw writes create isolated historical fixtures only. No production
+    // order snapshot is ever rewritten by administration or the worker.
+    const shop = await fixture("Shopify test");
+    const woo = await fixture("WooCommerce test");
+    const mixed = await order([shop, woo]);
+    const expected = [
+      "https://fixture.example.org/trousers?variant=604",
+      "https://fixture.example.org/trousers?variation_id=M1",
+    ];
+    await Connection.updateOne({ _id: shop.connection }, { $set: { platform: "shopify" } });
+    await Connection.updateOne({ _id: woo.connection }, { $set: { platform: "woocommerce" } });
+    await Listing.updateOne({ _id: shop.listing }, { $set: { "source.variants.0.id": "604" } });
+    await Listing.updateOne({ _id: woo.listing }, { $set: { "source.variants.0.variantUrl": expected[1] } });
+    await Order.collection.updateOne({ _id: mixed.id }, { $set: { "items.0.sourcing.variantId": "604" },
+      $unset: { "items.1.sourcing.meeshoProductLink": 1 } });
+    const shopper = id();
+    await User.collection.insertOne({ _id: shopper, name: "Buyer", email: "buyer@example.test", role: "customer" });
+    const shopperToken = jwt.sign({ userId: String(shopper) }, process.env.JWT_SECRET, { expiresIn: "10m" });
+    assert.equal((await take(mixed.line, 0, shopperToken)).status, 403);
+    assert.equal((await call("/customer-orders/admin/orders/" + mixed.id, "GET", null, shopperToken)).status, 403);
+    for (const line of mixed.lines) assert.equal((await take(line, 0)).status, 200);
+    const detail = await (await call("/customer-orders/admin/orders/" + mixed.id)).json();
+    for (const [i, line] of mixed.lines.entries()) {
+      const view = await manualView(line);
+      assert.equal(view.sourceUrl, expected[i]);
+      assert.equal(view.linkSource, i ? "current-product" : "snapshot");
+      assert.deepEqual(detail.order.items[i].sourcing.purchase, view);
+    }
+    assert.equal((await call("/manual/" + mixed.line, "PATCH",
+      { version: 1, status: "Supplier stock issue" })).status, 200);
+    const reported = await manualView(mixed.line);
+    assert.equal(reported.version, 2);
+    assert.equal(reported.sourceUrl, expected[0]);
+    await Listing.updateOne({ _id: shop.listing }, { $set: { "source.variants.0.id": "605" } });
+    await Listing.updateOne({ _id: woo.listing }, { $set: { canonical: "https://other.example.org/trousers" } });
+    const changed = await (await call("/customer-orders/admin/orders/" + mixed.id)).json();
+    for (const [i, line] of mixed.lines.entries()) {
+      const view = await manualView(line);
+      assert.equal(view.sourceUrl, null);
+      assert(!view.allowedStatuses.includes("Purchased"));
+      assert.equal(changed.order.items[i].sourcing.meeshoProductLink, "");
+      assert.deepEqual(changed.order.items[i].sourcing.purchase, view);
+    }
+    console.log("PASS mixed Shopify and legacy WooCommerce, reporting, wrong domain, changed variant and customer denial");
   } finally {
     if (server) server.close();
     await m.connection.dropDatabase();
