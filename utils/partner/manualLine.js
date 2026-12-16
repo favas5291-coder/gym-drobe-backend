@@ -1,5 +1,6 @@
 "use strict";
-const { secureUrl } = require("./access");
+const { orderLink } = require("./orderLink");
+const { shopifyId } = require("./mrp");
 const { contributionPaise, hundredths, restrictedPrice } = require("./pricing");
 const { active } = require("./offers");
 const { normalizeCourierUrl } = require("../trackingUpdates");
@@ -203,6 +204,11 @@ function checkSource(item, listing, connection, now) {
     alerts: [],
     currentPaise: null,
     sourceUrl: null,
+    selectedOptionConfirmed: false,
+    sourceDomain: null,
+    linkSource: "unavailable",
+    stock: null,
+    sourceEligible: false,
     availability: "unknown",
     lastVerified: listing?.lastVerified || null,
   };
@@ -236,23 +242,18 @@ function checkSource(item, listing, connection, now) {
   if (matches.length !== 1)
     return issue("The original option changed. Check the size and colour.");
   const variant = matches[0];
+  if (variant.discontinued || variant.publicationRestricted || raw.publicationRestricted ||
+      (!source.sourceSku && item.sku && variant.sku && !/^GD-P-/i.test(item.sku) &&
+        String(item.sku).toUpperCase() !== String(variant.sku).toUpperCase()))
+    return issue("The selected option is unavailable or its SKU changed.");
+  const identity = id => shopifyId(id, "ProductVariant", connection.platform);
+  if (source.variantId && (raw.variants || [raw]).filter(
+    (v) => v && identity(v.id) === identity(source.variantId),
+  ).length !== 1) return issue("More than one listing option uses this identifier.");
   try {
-    if (!listing.canonical || !connection.origin) throw Error();
-    const url = new URL(secureUrl(listing.canonical, connection.origin));
-    if (
-      source.meeshoProductLink &&
-      new URL(secureUrl(source.meeshoProductLink, connection.origin))
-        .pathname !== url.pathname
-    )
-      return issue("The source link has changed. Verify this product.");
-    if (
-      ["shopify", "shopify-admin"].includes(connection.platform) &&
-      /^\d+$/.test(source.variantId)
-    )
-      url.searchParams.set("variant", source.variantId);
-    info.sourceUrl = url.href;
+    Object.assign(info, orderLink(source, listing, connection, variant, now));
   } catch {
-    return issue("Check the original product link.");
+    return issue("Check the original product link and supplier option.");
   }
   if (source.saleEnd && new Date(source.saleEnd).getTime() <= now)
     issue("The original promotion has ended.");
@@ -267,12 +268,15 @@ function checkSource(item, listing, connection, now) {
     connection.paused ||
     connection.lastError ||
     listing.verificationError ||
-    !listing.lastVerified ||
+    !Number.isFinite(+listing.lastVerified) ||
+    +listing.lastVerified > now ||
     now - new Date(listing.lastVerified).getTime() > 15 * 60000
   )
     return issue("Stock or price needs a fresh check.");
   const restriction = require("./deferredStock").restriction(variant, raw);
   const stock = variant.stock;
+  if (stock != null && Number.isSafeInteger(Number(stock)) && Number(stock) >= 0)
+    info.stock = Number(stock);
   if (
     restriction ||
     variant.availability === false ||
@@ -311,7 +315,8 @@ function checkSource(item, listing, connection, now) {
     /* unknown prices stay blank */
   }
   if (info.currentPaise == null) issue("Confirm the source price.");
-  else if (info.currentPaise > source.sourceUnitPaise)
+  info.sourceEligible = info.alerts.length === 0;
+  if (info.currentPaise > source.sourceUnitPaise)
     issue("The source price increased.");
   return info;
 }
@@ -381,6 +386,12 @@ function review(order, line, listing, connection, now = Date.now()) {
     urgent: alerts.length > 0,
     alerts,
     sourceUrl: source.sourceUrl,
+    sourceEligible: source.sourceEligible,
+    selectedOptionConfirmed: source.selectedOptionConfirmed,
+    sourceDomain: source.sourceDomain,
+    linkSource: source.linkSource,
+    stock: source.stock,
+    customerShipping: inr(amount?.customerShipping),
     currentPrice: inr(source.currentPaise),
     lastVerified: source.lastVerified,
     availability: source.availability,
@@ -421,6 +432,11 @@ function serialize(order, line, result) {
     orderNumber: order.orderNumber,
     createdAt: order.createdAt,
     orderStatus: order.status,
+    purchasedAt: line.purchasedAt || null,
+    sku: item.sourcing.sourceSku || item.sku || "",
+    sizeLabel: item.sourcing.sizeLabel || "Size",
+    colorLabel: item.sourcing.colorLabel || "Colour",
+    variantId: item.sourcing.variantId || "",
     name: item.name,
     brand: item.brand,
     image: item.image,

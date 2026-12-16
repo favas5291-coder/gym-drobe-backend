@@ -157,7 +157,9 @@ async function plan(req, bad, session = null) {
     .lean()
     .cursor({ batchSize: 100 });
   for await (const row of cursor) {
-    const raw = row.prepared?.raw || row.source || {},
+    const prepared = row.prepared?.revision == null ||
+      row.prepared.revision === source.configurationRevision ? row.prepared : null;
+    const raw = prepared?.raw || row.source || {},
       issues = [];
     const key = "p_" + row.externalId;
     supplied.delete(key);
@@ -193,7 +195,7 @@ async function plan(req, bad, session = null) {
       publicationState: row.publicationState,
       protected: publication.protectedListing(row, row.product, source),
       verifiedAt: row.lastVerified,
-      pendingSource: !!row.prepared,
+      pendingSource: !!prepared,
       variants,
       name: plain(raw.name || row.externalId),
       url: row.canonical || raw.url,
@@ -461,81 +463,10 @@ module.exports = (r, handle, bad) => {
       }
     }),
   );
-  r.post(
-    "/repair/verify",
-    handle(async (req) => {
-      const { source: id, revision, automation } = req.body;
-      let job;
-      await mongoose.connection.transaction(async (session) => {
-        const c = await Connection.findById(id).session(session);
-        if (!c || c.paused || c.configurationRevision !== revision)
-          throw bad("Refresh this connection and retry.");
-        if (await Job.exists({ connection: id, active: true }).session(session))
-          throw bad("A check is running. Wait until it finishes.");
-        let next;
-        try {
-          next = automation
-            ? feed.policy(automation, c, req.user._id)
-            : c.mrpDraft ||
-              c.mrpPolicy ||
-              feed.policy({ mode: "auto" }, c, req.user._id);
-        } catch (e) {
-          throw bad(e.message);
-        }
-        if (next.mode !== "auto" && !mrp.current(next))
-          throw bad("Renew approval for this MRP source.");
-        // Verify a private copy. Refreshing a feed cannot replace the checkout snapshot.
-        if (!automation && !c.mrpDraft)
-          next = { ...next, id: require("node:crypto").randomUUID() };
-        c.mrpDraft = { ...next, check: "pending" };
-        await c.save({ session });
-        [job] = await Job.create(
-          [
-            {
-              connection: id,
-              mode: "prepare",
-              status: "queued",
-              active: true,
-              due: new Date(),
-              createdBy: req.user._id,
-            },
-          ],
-          { session },
-        );
-        await Audit.create(
-          [
-            {
-              connection: id,
-              actor: req.user._id,
-              job: job._id,
-              type: "mrp-verification",
-              message: "Check MRP source · " + next.mode,
-              after: feed.summary(next),
-            },
-          ],
-          { session },
-        );
-      });
-      require("../utils/partner/queueWake").wake("inventory");
-      return { job: job._id };
-    }),
-  );
-  r.post(
-    "/repair/prepare",
-    handle(async (req) => {
-      const source = await Connection.findById(req.body.source);
-      if (!source || source.paused)
-        throw bad("Choose a connected, running brand.");
-      const job = await require("../utils/partner/worker").enqueue(
-        source._id,
-        "prepare",
-        req.user._id,
-      );
-      if (job.mode !== "prepare")
-        throw bad("A scan is running. Wait for it to finish.");
-      return { job: job._id };
-    }),
-  );
+  for (const action of ["verify", "prepare", "retry"]) {
+    r.post("/repair/" + action, handle(async req =>
+      require("../utils/partner/verificationQueue").request(req.body, req.user._id, bad, action)));
+  }
   r.post(
     "/repair/preview",
     handle(async (req) => (await plan(req, bad)).preview),

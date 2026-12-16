@@ -70,9 +70,13 @@ const connection = new Schema(
     lastError: String,
     failures: { type: Number, default: 0 },
     configurationRevision: { type: Number, default: 0 },
+    // At most one private verification may wait behind an import per source.
+    verificationRequest: { after: id, revision: Number, actor: id },
+    lastGoodVerification: { at: Date, products: Number, variants: Number, verified: Number, missing: Number },
   },
   options,
 );
+connection.index({ "verificationRequest.after": 1 }, { sparse: true });
 connection.index({ origin: 1, supplier: 1 }, { unique: true });
 connection.index({ paused: 1, nextRun: 1 });
 // A job resumed across a deployment must not report an incomplete set of
@@ -92,6 +96,14 @@ const job = new Schema(
     staged: mixed,
     observedAt: Date,
     observedRevision: Number,
+    recoveredBy: id,
+    verifyScope: { type: String, enum: ["catalogue", "failed"] },
+    issue: String,
+    stage: String,
+    methodA: { type: Number, default: newCounter },
+    methodB: { type: Number, default: newCounter },
+    duplicates: { type: Number, default: newCounter },
+    recovered: { type: Number, default: newCounter },
     previews: { type:Number, default:0 },
     remaining:Boolean,
     activeOnly:Boolean,
@@ -252,6 +264,8 @@ module.exports = {
   ),
   Receipt: mongoose.model("PartnerWebhookReceipt", receipt),
   Failure: mongoose.model("PartnerImportFailure", failure),
+  // Preview failures must never stop live purchases or clear an import failure.
+  PreviewFailure: mongoose.model("PartnerPreviewFailure", failure.clone().add({ revision: Number })),
   Reservation: mongoose.model("PartnerReservation", reservation),
   Connection: mongoose.model("PartnerSource", connection),
   Job: mongoose.model("PartnerImportJob", job),

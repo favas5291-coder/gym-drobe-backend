@@ -6,7 +6,7 @@ const Order = require("../../models/Order");
 const { manualItem, review, waiting } = require("./manualLine");
 const key = "manual-purchase";
 const orderFields =
-  "orderNumber createdAt items.product items.name items.brand items.image items.selectedSize items.selectedColor items.quantity items.price items.priceAllocation +items.sourcing +items.marketplace pricing payment.method payment.status payment.amountPaid payment.amountDue cancellation.status returnRequest.status refund.status status";
+  "orderNumber user createdAt items.sku items.product items.name items.brand items.image items.selectedSize items.selectedColor items.quantity items.price items.priceAllocation +items.sourcing +items.marketplace pricing payment metadata.demo metadata.inventoryReserved marketplaceResolutions cancellation.status returnRequest.status refund.status refund.submissionState status";
 
 async function register() {
   const stream = Order.find({
@@ -57,12 +57,13 @@ async function register() {
 
 // Read only the worker's authenticated, synchronized records, never the
 // customer's address when running in background. Never make supplier requests.
-async function hydrate(lines, withDelivery = false) {
+async function hydrate(lines, withDelivery = false, session = null) {
   if (!lines.length) return [];
   const orders = await Order.find({
     _id: { $in: lines.map((line) => line.order) },
   })
     .select(orderFields + (withDelivery ? " shippingAddress" : ""))
+    .session(session)
     .lean();
   const byId = (rows) => new Map(rows.map((row) => [String(row._id), row]));
   const orderMap = byId(orders);
@@ -71,23 +72,23 @@ async function hydrate(lines, withDelivery = false) {
     const item = order?.items?.[line.index];
     return manualItem(item) ? [{ line, order, source: item.sourcing }] : [];
   });
-  const [listings, connections] = await Promise.all([
-    Listing.find({ _id: { $in: targets.map((t) => t.source.partnerListing) } })
+  const listings = await Listing.find({ _id: { $in: targets.map((t) => t.source.partnerListing) } })
       .select(
-        "connection product canonical source lastVerified problem discontinued verificationError",
+        "connection product canonical source externalId lastVerified problem discontinued verificationError publicationState publicationHold overrides.unpublish",
       )
-      .lean(),
-    Connection.find({
+      .session(session).lean();
+  const connections = await Connection.find({
       _id: { $in: targets.map((t) => t.source.connection).filter(Boolean) },
     })
-      .select("origin supplier platform statusSales currency paused lastError")
-      .lean(),
-  ]);
+      .select("origin supplier platform statusSales currency paused lastError dispatchConfirmed awaitingPublication pricingBasis")
+      .session(session).lean();
   const listingMap = byId(listings),
     connectionMap = byId(connections);
   return targets.map(({ line, order, source }) => ({
     line,
     order,
+    listing: listingMap.get(String(source.partnerListing)),
+    connection: connectionMap.get(String(source.connection)),
     result: review(
       order,
       line,

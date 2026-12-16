@@ -2102,7 +2102,7 @@ const getAdminOrderById = handler(
     const order = await Order.findOne(
       lookup(orderId(req)),
     )
-      .select("+items.sourcing")
+      .select("+items.sourcing +items.marketplace")
       .populate(
         "user",
         "name email phone role",

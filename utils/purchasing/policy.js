@@ -232,6 +232,9 @@ async function dashboard() {
         awaitingReceipt: onHold.has(id),
         directShipping: eligible(c, sMap.get(String(c.supplier))),
         enabled: policy?.enabled === true,
+        preference: mode(policy),
+        generation: policy?.generation ?? 0,
+        waitMinutes: mode(policy) === "wait" ? policy.waitMinutes : 0,
         testedAt:
           adapter && adapter.key === policy?.adapterKey
             ? policy.testedAt || null
@@ -242,48 +245,68 @@ async function dashboard() {
     }),
   };
 }
-// Manual staff cannot open or mark this line until an eligible automation
-// attempt either relinquishes it or records the confirmed supplier purchase.
+// Preference never grants authority to spend. The existing tested, approved
+// supplier policy and global switch still govern every automatic attempt.
+function mode(policy) {
+  return policy?.enabled ? policy.preference ?? "automatic" : "manual";
+}
+async function preference(id, body, actor) {
+  idCheck(id);
+  const { preference, generation, waitMinutes } = body || {};
+  check(["manual", "automatic", "wait"].includes(preference),
+    "Choose a valid purchasing preference.");
+  check(preference !== "wait" || (Number.isSafeInteger(waitMinutes) &&
+    waitMinutes >= 1 && waitMinutes <= 1440), "Wait between 1 and 1440 minutes.");
+  await transaction(async (session) => {
+    const { policy } = await settings(id, session);
+    check((policy?.generation ?? 0) === generation, "Settings changed. Refresh first.");
+    check(preference === "manual" || policy?.enabled,
+      "Automatic purchasing must already be authorized.");
+    if (!policy?.enabled) return; // Manual is already the only permitted mode.
+    const resumed = mode(policy) === "manual" && preference !== "manual";
+    const at = new Date();
+    const changed = await Policy.updateOne(
+      { _id: id, enabled: true, generation: policy.generation },
+      {
+        $set: {
+          preference,
+          waitMinutes: preference === "wait" ? waitMinutes : 0,
+          ...(resumed ? { resumedAt: at } : {}),
+        },
+        $inc: { generation: 1 },
+      },
+      { session },
+    );
+    check(changed.modifiedCount, "Settings changed. Refresh first.");
+    await Audit.create([{ event: "preference-" + preference, at, actor, connection: id }], { session });
+  });
+}
 function inScope(policy, control, order) {
   return Boolean(
-    policy?.enabled &&
+    policy?.enabled && ["automatic", "wait"].includes(mode(policy)) &&
     !control?.paused &&
     order.createdAt > policy.approvedAt &&
+    (!policy.resumedAt || order.createdAt > policy.resumedAt) &&
     (!control?.resumedAt || order.createdAt > control.resumedAt),
   );
 }
-async function pendingLines(rows) {
-  const result = new Set();
-  if (!rows.length) return result;
-  const [policies, control] = await Promise.all([
-    Policy.find({ enabled: true }).lean(),
-    Control.findById("global").lean(),
-  ]);
-  if (!policies.length || control?.paused) return result;
-  const enabled = new Map(policies.map((p) => [String(p._id), p]));
-  const ids = rows
-    .filter(
-      ({ order, line }) =>
-        line.status === "Awaiting purchase" &&
-        !line.purchasedAt &&
-        line.version === 0 &&
-        inScope(
-          enabled.get(String(order.items[line.index]?.sourcing?.connection)),
-          control,
-          order,
-        ),
-    )
-    .map(({ line }) => String(line._id));
-  for (const id of ids) result.add(id);
-  return result;
+function waitUntil(policy, line) {
+  if (mode(policy) !== "wait") return null;
+  return new Date(Number(line.createdAt) + policy.waitMinutes * 60000);
+}
+function ready(policy, control, order, line) {
+  const until = waitUntil(policy, line);
+  return inScope(policy, control, order) && (!until || until <= Date.now());
 }
 module.exports = {
   settings,
   test,
   configure,
+  preference,
   pause,
   dashboard,
-  pendingLines,
   inScope,
+  ready,
+  waitUntil,
   transaction,
 };

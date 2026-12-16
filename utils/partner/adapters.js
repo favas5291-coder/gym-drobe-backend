@@ -3,6 +3,8 @@ const { selections, optionNames } = require("./selection");
 const { SaxesParser } = require("saxes");
 const { parse } = require("papaparse");
 const { secureUrl, read } = require("./access");
+const gaps = require("./catalogueGaps");
+const { facts, axes:variantAxes } = require("./productFacts");
 const { metadata, applyAjaxComparison } = require("./mrp");
 const { restrictedPrice } = require("./pricing");
 const priceFlags = (row) => restrictedPrice(row) ? { conditionalPrice: true } : {};
@@ -181,6 +183,7 @@ function shopify(p, source) {
   })))) : null;
   return {
     id: p.id,
+    ...facts(p),
     ...priceFlags(p),
     name: p.title,
     ...(gender ? {gender} : {}),
@@ -214,6 +217,11 @@ function shopify(p, source) {
     variants: p.variants?.map((v,i) => ({
       id: v.id,
       sku: v.sku,
+      ...variantAxes(names.map((name,j) => ({name,value:v["option"+(j+1)]}))),
+      ...(source.privateDraft && Number.isSafeInteger(v.id) && v.id > 0 &&
+        typeof p.handle === "string" && /^[a-z0-9_-]+$/i.test(p.handle)
+        ? {url: new URL("/products/" + p.handle + "?variant=" + v.id, source.origin).href} : {}),
+      ...(v.price_currency ? {currency:v.price_currency} : {}),
       size: choices ? choices[i].size : option(v, /^size$/),
       color: choices ? choices[i].color : String(option(v, /^colou?r$/)).trim().replace(/\s+/g, " "),
       mrp: v.mrp,
@@ -339,6 +347,7 @@ async function wooDetails(p, source, reader) {
       variants.push({
         id: v.id,
         sku: v.sku,
+        ...variantAxes(optionNames(v.attributes)),
         ...(v.description ? { description: v.description } : {}),
         ...metadata(v),...(v.global_unique_id?{barcode:v.global_unique_id}:{}),
         size: source.repairEnabled ? selected.size : pick(/^size$/i),
@@ -395,6 +404,8 @@ async function liveProduct(source, listing, reader = read, discovery = false) {
     if (discovery && (!Array.isArray(data?.product?.variants) || !data.product.variants.length ||
         !Array.isArray(data.product.options) || !Array.isArray(data.product.images)))
       throw Error("Cannot verify this product.");
+    if (source.privateDraft && !source.currency && discovery &&
+        data.product?.variants.every(v => v?.price_currency === "INR")) source = {...source,currency:"INR"};
     const product = shopify(data.product || data, source);
     // Shopify's product JSON carries currency, while Ajax carries availability in the storefront market.
     if (
@@ -513,6 +524,10 @@ function structured(html, url) {
       const offer = Array.isArray(p.offers) ? p.offers[0] : p.offers;
       return {
         id: p.productID || p.sku || url,
+        ...facts(p),
+        ...variantAxes(["pack","weight","flavour","flavor"].map(name=>({name,value:p[name]}))),
+        ...(p.gtin || p.gtin13 || p.gtin14 || p.gtin12 || p.gtin8 ?
+          {barcode:p.gtin || p.gtin13 || p.gtin14 || p.gtin12 || p.gtin8} : {}),
         sku: p.sku,
         url,
         name: p.name,
@@ -521,7 +536,7 @@ function structured(html, url) {
         description: p.description,
         images: []
           .concat(p.image || [])
-          .map((i) => (typeof i === "string" ? i : i.url)),
+          .map((i) => (typeof i === "string" ? i : i?.url || i?.contentUrl)).filter(Boolean),
         mrpEvidence:[...(metadata(p).mrpEvidence||[]),...(metadata(offer).mrpEvidence||[])],
         ...priceFlags(offer),
         sourcePrice: offer?.price,
@@ -540,31 +555,37 @@ function structured(html, url) {
       };
     });
 }
-async function page(source, cursor, reader = read, etag, job) {
+async function bulkPage(source, cursor, reader, etag, job, coverage) {
   if (source.platform === "shopify-admin")
     return require("./shopifyAdmin").page(source, cursor, reader);
-  if (source.platform === "sitemap" || source.platform === "bigcommerce" || cursor?.[0] === "{")
-    return require("./discovery").sitemap(source,cursor,reader,job);
   if (source.platform === "feed") {
     const url = secureUrl(cursor || source.feed, source.origin);
-    const result = await reader(
-      source,
-      url,
-      [...JSON_TYPES, ...XML_TYPES, "text/csv", "application/csv"],
-      { etag },
-    );
+    const types = [...JSON_TYPES, ...XML_TYPES, "text/csv", "application/csv"];
+    const result = source.privateDraft
+      ? await require("./crawl").fetchPage(source, url, types, reader, etag)
+      : await reader(source, url, types, { etag });
     if (result.notModified) {
       if (!etag || cursor || result.etag !== etag)
         throw Error("Unexpected conditional catalogue response.");
       return { rows: [], next: null, etag, notModified: true };
     }
-    const data = decodeRows(result.buffer, result.type, source, url);
+    let data;
+    try {
+      data = decodeRows(result.buffer, result.type, source, url);
+    } catch (error) {
+      // An unusable publicly advertised representation can fall back to
+      // permitted site metadata. Do not fall back on authentication errors.
+      if (!source.privateDraft || source.credential || !coverage ||
+          !(error instanceof SyntaxError || /Unrecognized XML|Feed needs a products|Invalid CSV/.test(error.message))) throw error;
+      gaps.issue(coverage,"invalidResponse");
+      return require("./discovery").sitemap(source,JSON.stringify(gaps.transition(coverage,source,true)),reader,job);
+    }
     if (data.rows.length > 2000)
       throw Error("Split large feeds into pages of 2,000 products or fewer.");
     return {
       total: data.total,
       rows: data.rows,
-      next: data.next ? secureUrl(data.next, source.origin) : null,
+      next: data.next ? gaps.continuation(data.next, source.origin) : null,
       // An empty HTTP 200 response with an ETag cannot refresh prior stock.
       etag: data.next || !data.rows.length ? null : result.etag,
     };
@@ -584,16 +605,17 @@ async function page(source, cursor, reader = read, etag, job) {
   } catch(error) {
     const {sitemap,unavailable}=require("./discovery");
     if (!publicApi || !(unavailable(error) || error instanceof SyntaxError)) throw error;
-    return sitemap(source,null,reader,job);
+    return sitemap(source, coverage?.passes ? JSON.stringify(gaps.transition(coverage,source,true)) : null,reader,job);
   }
   const items =
     source.platform === "shopify"
-      ? body.products
+      ? body?.products
       : source.platform === "magento"
-        ? body.items
+        ? body?.items
         : body;
-  if (publicApi && !cursor && (!Array.isArray(items) || !items.length))
-    return require("./discovery").sitemap(source,null,reader,job);
+  if (publicApi && (!Array.isArray(items) || (!cursor && !items.length)))
+    return require("./discovery").sitemap(source,
+      coverage?.passes ? JSON.stringify(gaps.transition(coverage,source,true)) : null, reader, job);
   if (!Array.isArray(items))
     throw Error(
       "Unexpected partner response. Check catalogue read access or configure an authorized feed.",
@@ -601,15 +623,42 @@ async function page(source, cursor, reader = read, etag, job) {
   const convert = { shopify, woocommerce: woo, magento }[source.platform];
   if (!convert) throw Error("Unsupported partner platform.");
   const rows = [];
-  for (const item of items)
-    rows.push(
-      source.platform === "woocommerce"
+  for (const item of items) {
+    try {
+      const row = source.platform === "woocommerce"
         ? await wooDetails(item, source, reader)
-        : convert(item, source),
-    );
+        : convert(item, source);
+      if (coverage && source.platform === "shopify") {
+        const count = item.variants_count ?? item.variant_count;
+        if (Number.isSafeInteger(count) && count !== row.variants?.length) {
+          row.missingVariants = true;
+          row.expectedVariantCount = count;
+        }
+        for (const [i,o] of (item.options || []).entries()) {
+          if (!Array.isArray(o?.values)) continue;
+          const available = new Set(item.variants?.map(v => v["option"+(i+1)]));
+          for (const value of o.values) {
+            if (available.has(value)) continue;
+            row.missingVariants = true;
+            const key = /^colou?r$/i.test(o.name) ? "color" : /^size$/i.test(o.name) ? "size" : null;
+            if (key) (row.expectedChoices ??= []).push([key,value]);
+          }
+        }
+      }
+      rows.push(row);
+    } catch (error) {
+      if (error.retryAfterMs != null || [401,403,429].includes(error.httpStatus)) throw error;
+      if (!coverage && !(error instanceof TypeError || error instanceof SyntaxError)) throw error;
+      // Preserve the source key for diagnostics / a permitted item-level read.
+      // The rest of the catalogue must not disappear behind one malformed option.
+      const link = source.platform === "shopify" && /^[a-z0-9_-]+$/i.test(item?.handle || "")
+        ? "/products/" + item.handle : item?.permalink;
+      rows.push({id:item?.id,url:link,unsupported:true});
+    }
+  }
   const nextLink = result.link?.match(/<([^>]+)>\s*;\s*rel="next"/i)?.[1];
   const total =
-    body.total_count ??
+    body?.total_count ?? body?.total ??
     (result.total && /^\d+$/.test(result.total)
       ? Number(result.total)
       : undefined);
@@ -617,11 +666,31 @@ async function page(source, cursor, reader = read, etag, job) {
     rows,
     ...(Number.isSafeInteger(total) ? { total } : {}),
     next: nextLink
-      ? secureUrl(nextLink, source.origin)
+      ? gaps.continuation(nextLink, source.origin)
       : !linkedCursor && items.length >= 50
         ? String(n + 1)
         : null,
   };
+}
+async function page(source, cursor, reader = read, etag, job) {
+  const discovery = require("./discovery");
+  const state = cursor?.[0] === "{" ? JSON.parse(cursor) : null;
+  if (source.privateDraft && source.entryUrl && !cursor && !source.feed &&
+      new URL(source.entryUrl,source.origin).href !== source.origin + "/") {
+    const entry = gaps.usableAddress(source.entryUrl,source.origin);
+    if (!entry) throw Error("Use a public product or collection URL.");
+    return require("./collectionPages").collectionPage(source,
+      { pending:[entry], seen:[], direct:true }, reader, structured);
+  }
+  if (source.platform === "sitemap" || source.platform === "bigcommerce" ||
+      (state && !state.coverage?.bulk))
+    return discovery.sitemap(source,cursor,reader,job);
+
+  const coverage = gaps.eligible(source,job) ? state?.coverage || gaps.start() : null;
+  const result = await bulkPage(source,state?.coverage?.bulk || cursor,reader,etag,job,coverage);
+  if (!coverage || result.method === "page" || result.discoveryMethod || result.notModified)
+    return {method:"bulk", ...result};
+  return gaps.bulk(source,coverage,result);
 }
 module.exports = {
   liveProduct,

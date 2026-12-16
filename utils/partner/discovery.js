@@ -1,6 +1,7 @@
 "use strict";
 const { gunzipSync } = require("node:zlib");
 const { secureUrl } = require("./access");
+const gaps = require("./catalogueGaps");
 const { fetchPage, rules } = require("./crawl");
 
 const excluded =
@@ -76,7 +77,15 @@ function locations(root, source, state) {
         continue;
       url.pathname = url.pathname.replace(/\/$/, "");
     }
-    if (known.has(url.href)) continue;
+    if (!index) {
+      const address = gaps.usableAddress(url.href,source.origin);
+      if (!address) continue;
+      url = new URL(address);
+    }
+    if (known.has(url.href) || (!index && state.addresses?.has(gaps.hash(url.href)))) {
+      if (!index) state.duplicates = (state.duplicates || 0) + 1;
+      continue;
+    }
     known.add(url.href);
     const date = Date.parse(
       item.children.find((c) => c.name === "lastmod")?.text,
@@ -133,16 +142,8 @@ async function product(source, url, reader, state) {
       row.offerProof = { key: fingerprint(row), checkedAt: Date.now() };
     return [row];
   }
-  const response = await fetchPage(
-    source,
-    url,
-    ["text/html", "application/xhtml+xml"],
-    reader,
-  );
-  const html = response.buffer.toString();
-  const rows = structured(html, url);
-  if (rows.length || (response.url && response.url !== url)) return rows;
-  return require("./renderedPage").inspect(html, url, source, structured);
+  const {readHtml,extractProduct} = require("./collectionPages");
+  return extractProduct(await readHtml(source,url,reader), url, source, structured);
 }
 
 // A v2 private scan stored counts instead of rejected URLs. When all
@@ -220,6 +221,8 @@ async function sitemap(source, cursor, reader, job) {
     state.reasons[reason] = (state.reasons[reason] || 0) + 1;
     state.skipped++;
   }
+  gaps.prepare(state);
+  state.duplicates = 0;
   if (state.pending)
     return require("./collectionPages").collectionPage(
       source,
@@ -233,20 +236,24 @@ async function sitemap(source, cursor, reader, job) {
     try {
       locations(await readMap(source, url, reader), source, state);
     } catch (e) {
-      if (!unavailable(e)) throw e;
+      if (e.retryAfterMs != null || [401,403,429].includes(e.httpStatus)) throw e;
+      if (!unavailable(e) && !/No supported catalogue|[Ii]nvalid xml|[Uu]nclosed tag/.test(e.message)) throw e;
       if (!cursor && source.platform === "bigcommerce")
         return sitemap({ ...source, platform: "sitemap" }, null, reader);
-      if (!cursor && source.platform !== "shopify")
-        return require("./collectionPages").collectionPage(
-          source,
-          { pending: [source.origin + "/"], seen: [] },
-          reader,
-          structured,
-        );
+      if (state.seen.length === 1 && !state.maps.length && !source.credential &&
+          (!cursor || state.coverage)) {
+        // A missing optional index is not an empty catalogue. Continue with
+        // the brand's permitted links, including known incomplete items.
+        state.pending = [...state.pages, source.origin + "/"];
+        state.pages = [];
+        state.seen = [];
+        return require("./collectionPages").collectionPage(source,state,reader,structured);
+      }
       skip(e);
     }
   }
   const rows = [];
+  let recovered = 0;
   const start = Date.now();
   const policy = (await rules(source, reader)).policy;
   // Amortize the inventory/pricing lease handoff. Hydrogen needs one
@@ -276,18 +283,23 @@ async function sitemap(source, cursor, reader, job) {
     const url = pending.shift();
     state.done.push(url);
     try {
-      const products = rechecking
+      const items = rechecking
         ? [await require("./linkedPages").recheck(source, job, url, reader)]
         : await product(source, url, reader, state);
+      const products = gaps.recovered(source,state,url,items);
+      if (!products.length && /\/(?:products?|p)\/[^/]+$/i.test(new URL(url).pathname))
+        throw Error("Cannot verify this product.");
       bytes += Buffer.byteLength(JSON.stringify(products));
       rows.push(...products);
+      if (state.coverage) recovered += products.filter(p=>!p.unsupported && !p.renderInspection?.incomplete).length;
       state.found += products.length;
     } catch (e) {
       // Respect throttling and access errors. Resume this checkpoint on transient failures.
-      if (e.retryAfterMs != null || [401, 403, 429].includes(e.httpStatus))
+      if (e.retryAfterMs != null || e.httpStatus === 429 ||
+          ([401,403].includes(e.httpStatus) && !state.coverage))
         throw e;
       if (
-        !unavailable(e) &&
+        !unavailable(e) && ![401,403].includes(e.httpStatus) &&
         !(e instanceof SyntaxError) &&
         !/^(Cannot verify|Conflicting variant|Moved product|Unmatched product)/.test(
           e.message,
@@ -295,6 +307,7 @@ async function sitemap(source, cursor, reader, job) {
       )
         throw e;
       skip(e);
+      rows.push(...gaps.fallback(source,state,url));
     }
   }
   const more = state.maps.length || state.pages.length || state.rechecks?.length;
@@ -307,15 +320,17 @@ async function sitemap(source, cursor, reader, job) {
     state.done = [];
   }
   return {
-    rows,
+    rows, method:"page", duplicates:state.duplicates || 0,
+    recovered,
     ...(rechecking ? { rechecking: true } : {}),
     discoveryMethod: "sitemap",
     skipped: state.skipped,
     reasons: state.reasons,
-    ...(source.platform === "shopify" && !state.maps.length
-      ? { total: state.checked + state.pages.length + (state.rechecks?.length || 0) }
-      : {}),
+    ...(state.coverage?.total != null ? {total:state.coverage.total} :
+      source.platform === "shopify" && !state.maps.length
+        ? { total: (state.coverage?.initial || 0) + state.checked + state.pages.length + (state.rechecks?.length || 0) }
+        : {}),
     next: more ? JSON.stringify(state) : null,
   };
 }
-module.exports = { upgradeCursor, sitemap, unavailable, locations, xml };
+module.exports = { product, upgradeCursor, sitemap, unavailable, locations, xml };

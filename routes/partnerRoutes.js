@@ -13,6 +13,7 @@ const {
 const Product = require("../models/Product");
 const Supplier = require("../models/Supplier");
 const { enqueue } = require("../utils/partner/worker");
+const verification = require("../utils/partner/verificationQueue");
 const { snapshot } = require("../utils/partner/scanProgress");
 const { secureUrl, encrypt, decrypt } = require("../utils/partner/access");
 const { quote, estimateProfit } = require("../utils/partner/pricing");
@@ -202,7 +203,7 @@ const progressFields = "active status mode scanStartedAt scanFinishedAt inspecte
   "inspectionErrors notModified activatedProducts activatedVariants leaseUntil createdAt updatedAt due " +
   "attempts scanError discoveryMethod discoverySkipped discoveryReasons expected discovered published " +
   "review imported skipped failed outOfScope existingOnly remaining activeOnly repaired previews updated " +
-  "mrpVerified mrpMissing";
+  "mrpVerified mrpMissing methodA methodB recovered duplicates stage issue verifyScope";
 function router() {
   const r = express.Router();
   r.use(protect, adminOnly, limit);
@@ -216,12 +217,12 @@ function router() {
     if (typeof id !== "string" || !/^[a-f\d]{24}$/i.test(id))
       throw bad("Select a saved brand connection.");
     const [source, latest] = await Promise.all([
-      Connection.findById(id).select("configurationRevision paused lastStockSync nextRun").lean(),
+      Connection.findById(id).select("configurationRevision paused lastStockSync nextRun platform verificationRequest lastGoodVerification").lean(),
       Job.findOne({ connection: id }).select(progressFields).sort({ _id: -1 }).lean(),
     ]);
     if (!source) throw Object.assign(Error("Connection not found."), { status: 404 });
     return {
-      scan: snapshot(source, latest),
+      scan: snapshot(source, latest), verification: await verification.describe(source, latest),
       job: latest, revision: source.configurationRevision,
     };
   }));
@@ -232,6 +233,7 @@ function router() {
     ]);
     return { ...catalogue, orders };
   }));
+  require("./catalogueDrafts")(r, handle, bad);
   require("./inventoryRoutes")(r, handle, bad);
   require("./pricingRoutes")(r, handle, bad);
   require("./repairRoutes")(r,handle,bad);
@@ -368,7 +370,7 @@ function router() {
       ]);
       return {
         source: { ...publicConfig(s), logoCandidate: s.logoCandidate },
-        scan: snapshot(s, jobs[0]),
+        scan: snapshot(s, jobs[0]), verification: await verification.describe(s, jobs[0]),
         jobs,
         events,
         total, review,
@@ -382,6 +384,8 @@ function router() {
     handle(async (req) => {
       const s = await sourceFor(req.params.id),
         values = settings(req.body);
+      if (!Number.isSafeInteger(req.body.revision) || req.body.revision !== s.configurationRevision)
+        throw Object.assign(Error("Reload the changed connection before saving."), { status: 409 });
       if(s.mrpRequired && values.mrpRequired===false)throw bad("Use a documented product rule in MRP automation.");
       for (const [k, v] of Object.entries(
         require("./pricingRoutes").rules(s),
@@ -397,8 +401,11 @@ function router() {
           ? secureUrl(req.body.reservationUrl, s.origin)
           : "";
       if (req.body.feed !== undefined) {
-        values.feed = req.body.feed ? secureUrl(req.body.feed, s.origin) : "";
-        values.platform = values.feed ? "feed" : "";
+        const feed = req.body.feed ? secureUrl(req.body.feed, s.origin) : "";
+        if (feed !== (s.feed || "")) {
+          values.feed = feed;
+          values.platform = feed ? "feed" : "";
+        }
       }
       if (req.body.credential !== undefined)
         values.credential = req.body.credential
@@ -411,26 +418,36 @@ function router() {
           ? encrypt(String(req.body.webhookKey), s.origin)
           : "";
       }
-      const saved = await Connection.updateOne(
-        { _id: s._id, configurationRevision: req.body.revision },
-        {
-          $set: { ...values, feedEtag: null, pendingSync: true },
-          $inc: { configurationRevision: 1 },
-        },
-        { runValidators: true },
-      );
-      if (!saved.modifiedCount)
-        throw Object.assign(
-          Error("Reload the changed connection before saving."),
-          { status: 409 },
+      // Retire old pages and schedule the replacement in the same commit.
+      // A stale worker can neither publish its page nor undo this edit.
+      await mongoose.connection.transaction(async session => {
+        const saved = await Connection.updateOne(
+          { _id: s._id, configurationRevision: req.body.revision },
+          {
+            $set: { ...values, feedEtag: null, pendingSync: !!s.paused,
+              ...(s.mrpDraft ? { "mrpDraft.check": "partial" } : {}) },
+            $unset: { verificationRequest: 1 },
+            $inc: { configurationRevision: 1 },
+          },
+          { runValidators: true, session },
         );
-      await Audit.create({
-        connection: s._id,
-        actor: req.user._id,
-        type: "configuration",
-        message: "Partner configuration updated.",
+        if (!saved.modifiedCount)
+          throw Object.assign(Error("Reload the changed connection before saving."), { status: 409 });
+        await Job.updateOne({ connection: s._id, active: true }, { $set: {
+          active: false, status: "cancelled", scanFinishedAt: new Date(), issue: "changed",
+          staged: null, lease: null, leaseUntil: null, scanError: "Connection settings changed.",
+        } }, { session });
+        await Audit.create([{
+          connection: s._id, actor: req.user._id, type: "configuration",
+          message: "Partner configuration updated.",
+        }], { session });
+        const current = await Connection.findById(s._id).select("paused configurationRevision").session(session);
+        if (!current.paused) await Job.create([{
+          connection: s._id, mode: "import", active: true, status: "queued", due: new Date(),
+          observedRevision: current.configurationRevision, createdBy: req.user._id,
+        }], { session });
       });
-      if (!s.paused) await enqueue(s._id, "import", req.user._id);
+      require("../utils/partner/queueWake").wake("inventory");
       return {};
     }),
   );
@@ -471,6 +488,7 @@ function router() {
             await Connection.updateOne(
               { _id: s._id },
               {
+                $unset: { verificationRequest: 1 },
                 $set: {
                   nextRun:
                     s.interval && !s.paused
@@ -489,6 +507,8 @@ function router() {
         });
       } else if (["import", "sync", "retry"].includes(action)) {
         if (s.paused) throw bad("Resume the connection first.");
+        if (action === "retry") return verification.request(
+          { source: String(s._id), revision: s.configurationRevision }, req.user._id, bad, "retry");
         await enqueue(s._id, action, req.user._id);
       } else throw bad("Unknown action.");
       return {};
