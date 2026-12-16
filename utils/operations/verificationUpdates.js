@@ -168,7 +168,7 @@ async function marketSnapshot(now) {
 }
 
 function dailyNote(slot, now, { jobs, checks, resolved, monitored, waiting, pulses, activations,
-  market, discovered, orders, paid, finance }) {
+  market, discovered, orders, paid, finance, manual }) {
   const lines = [slot.key + " through 9 pm IST"];
   if (count(orders) && count(paid)) {
     const rupees = n => Number.isSafeInteger(n)
@@ -206,6 +206,10 @@ function dailyNote(slot, now, { jobs, checks, resolved, monitored, waiting, puls
     lines.push("Products awaiting MRP · " + measured(market.mrp) +
       " · Unconfirmed stock · " + measured(market.unknown) + ". These counts can overlap.");
   } else lines.push("Current sales availability unavailable.");
+  if (count(manual?.active) && count(manual.activeWithStock) && count(manual.archived))
+    lines.push("Separate manual listings · Active " + manual.active + " · Active with reported stock " +
+      manual.activeWithStock + " · Marked archived " + manual.archived + ".");
+  else lines.push("Manual listing counts unavailable.");
   if (count(monitored)) lines.push("Source listings excluding discontinued products · " + monitored + ".");
   if (count(waiting)) lines.push("Brand cases awaiting evidence · " + waiting +
     (waiting ? ". Review the missing MRPs for each affected brand." : "."));
@@ -222,7 +226,7 @@ function dailyNote(slot, now, { jobs, checks, resolved, monitored, waiting, puls
 
 async function daily(slot, now, counts, finance) {
   const range = { $gte: slot.since, $lt: slot.at };
-  const [jobs, checks, resolved, monitored, waiting, pulses, activations, market, discovered] = await Promise.all([
+  const [jobs, checks, resolved, monitored, waiting, pulses, activations, market, discovered, manual] = await Promise.all([
     scans(range).catch(() => null),
     quotes(range).catch(() => null),
     count(counts.caseVerified) ? counts.caseVerified :
@@ -235,9 +239,10 @@ async function daily(slot, now, counts, finance) {
     marketSnapshot(now).catch(() => null),
     count(counts.imported) ? counts.imported :
       Listing.countDocuments({ createdAt: range }).maxTimeMS(maxTimeMS).catch(() => null),
+    require("./manualVisibility").snapshot(now).catch(() => null),
   ]);
   return dailyNote(slot, now, { jobs, checks, resolved, monitored, waiting, pulses, activations,
-    market, discovered, orders: counts.orders, paid: counts.paid, finance });
+    market, discovered, manual, orders: counts.orders, paid: counts.paid, finance });
 }
 
 module.exports = { changes, warnings, changesNote, watch, checkLeases, daily, dailyNote, scans };
