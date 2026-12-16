@@ -9,6 +9,8 @@ const Order = require("../../models/Order");
 const { slots, digest, orderNote, caseNote, eligible } = require("./founderNotes");
 const { authorized, deliver, hash } = require("./founderDelivery");
 const verification = require("./verificationUpdates");
+const visibility = require("./manualVisibility");
+let observedManual = false;
 
 const minute = 60000;
 function insert(note, prefs, now) {
@@ -154,7 +156,21 @@ async function tick() {
     const prefs = await authorized();
     const context = { prefs, now, renew };
     await capture(context, state.watermark);
-    await checkpoint({ watermark: now, until: lock() });
+    // Persist the observation only after the private alert is durable.
+    // A failed sample or inbox write must not erase the previous baseline.
+    let manual;
+    try {
+      const sample = await visibility.snapshot(now);
+      const note = visibility.note(state.manual, sample);
+      if (note) await save([note], context);
+      if (!observedManual || note)
+        console.info("Manual product visibility", JSON.stringify(sample));
+      observedManual = true;
+      manual = sample;
+    } catch {
+      console.warn("Manual visibility check deferred.");
+    }
+    await checkpoint({ watermark: now, until: lock(), ...(manual && { manual }) });
     let reportError;
     try {
       const lastDay = await prepareReport(context, state);

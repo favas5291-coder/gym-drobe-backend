@@ -43,6 +43,10 @@ const lease = new Schema(
     lastWork: Date,
     errorAt: Date,
     watermark: Date,
+    manual: { type: new Schema({
+      at: Date, records: Number, active: Number, activeWithStock: Number,
+      archived: Number, recentlyEditedArchives: Number,
+    }, { _id: false, strict: "throw" }), default: undefined },
     lastDay: String,
   },
   { versionKey: false, strict: "throw" },
