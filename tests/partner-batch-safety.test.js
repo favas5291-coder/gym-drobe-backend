@@ -128,6 +128,10 @@ test("transactional guard and batch undo on an isolated replica preserve later e
   const reservation = await Reservation.create({ order: order._id, connection: connection._id,
     state: "held", items: [{ product: listing.product, qty: 1 }] });
   await Product.updateOne({ _id: listing.product }, { $set: { name: "Later manual edit", stock: 4, "variants.Black.S": 4 } });
+  const edit = await Audit.findOne({ type: "updated", listing: listing._id }).sort({ _id: -1 });
+  await assert.rejects(routes.undoEvent({ ...req, params: { ...req.params, event: edit.id } },
+    message => Error(message)), /changed subsequently/i);
+  assert.equal((await Product.findById(listing.product)).description, "New");
   await assert.rejects(undo, /batch changed/i);
   const refreshed = await preview();
   assert.ok(refreshed.canUndo);

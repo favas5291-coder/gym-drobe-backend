@@ -86,6 +86,15 @@ async function reverse(req, bad, single = false) {
       await Batch.findOne({ connection: id, _id: batch }).session(session);
     if (!record) throw bad("Choose a saved batch.");
     const result = await preview(source, record, session);
+    // The older single-change action has no diff preview. Refuse a stale
+    // event in full, including edits to fields untouched by that import.
+    if (single) {
+      const item = result.work[0];
+      if (!item?.product || !item.event.after) throw bad("Choose a product change.");
+      if (Object.entries(item.event.after).some(([key, value]) =>
+        key === "specifications" ? !same(item.product[key] || {}, value || {}) : !same(item.product[key], value)))
+        throw bad("Product changed subsequently. Review the later revision.");
+    }
     if (!result.preview.canUndo) throw conflict(result.preview.reason);
     if (!single && req.body?.token !== result.preview.token)
       throw conflict("The batch changed. Review the latest preview.");
