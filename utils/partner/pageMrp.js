@@ -1,7 +1,7 @@
 "use strict";
 const { createHash } = require("node:crypto");
 const { fetchPage } = require("./crawl");
-const { amount, amounts, label, stats, exempt, shopifyId, shopifyVariantLink } = require("./mrp");
+const { amount, amounts, label, sharedProductPrice, stats, exempt, shopifyId, shopifyVariantLink } = require("./mrp");
 const { hundredths, restrictedPrice } = require("./pricing");
 const { gtins, conflictingGtin } = require("./mrpIdentity");
 const day = 86400000;
@@ -101,6 +101,7 @@ function corroborated(row, source, now) {
 
 function extract(html, row, now = Date.now(), recordConflicts = false) {
   const values = new Map(), matches = new Set(), conflicts = new Set();
+  let sharedPrice, groupConflict = false;
   const variants = new Map(row.variants.map((v) => [v.sku, v]));
   let expires = now + day;
   // JSON-LD can use a type array, an absolute schema.org type, or a
@@ -116,6 +117,32 @@ function extract(html, row, now = Date.now(), recordConflicts = false) {
       return Boolean(scoped && scoped.product + "?variant=" + scoped.variant === url);
     } catch {
       return false;
+    }
+  }
+  function groupCeiling(group, ids) {
+    if (group.hasVariant.length !== row.variants.length ||
+        !row.variants.every(v => ids.has(String(v.id))) ||
+        group.sku || group.size || group.color || group.colour ||
+        group.validFrom || group.validThrough || group.priceValidUntil ||
+        group.eligibleCustomerType || group.eligibleQuantity ||
+        [group.currency, group.currencyCode, group.currency_code, group.priceCurrency, group.price_currency]
+          .some(code => code != null && code !== "INR")) return;
+    try {
+      const ceiling = sharedProductPrice(row, group.description);
+      if (!ceiling) return;
+      if (group.hasVariant.some(v => v.eligibleCustomerType || v.eligibleQuantity ||
+          v.validThrough || v.validFrom || v.priceValidUntil)) return;
+      if ([group, ...group.hasVariant, ...group.hasVariant.flatMap(v => v.offers)].some(item =>
+        item.ineligibleRegion != null || (item.eligibleRegion != null && item.eligibleRegion !== "IN")
+      )) return;
+      // A bare value on a group could just be the default selection. Never
+      // use it to grant a sale, but do flag a conflicting explicit ceiling.
+      if ((sharedPrice && sharedPrice !== ceiling) ||
+          amounts(group).some(other => amount(other) !== ceiling)) groupConflict = true;
+      sharedPrice = ceiling;
+    } catch (error) {
+      if (!recordConflicts) throw error;
+      groupConflict = true;
     }
   }
   function inspect(p) {
@@ -135,7 +162,7 @@ function extract(html, row, now = Date.now(), recordConflicts = false) {
       [p, offer].some(item =>
         [item.color, item.colour].some(color => color != null && color !== v.color) ||
         (item.size != null && item.size !== v.size) ||
-        [item.currency, item.currencyCode, item.priceCurrency, item.price_currency]
+        [item.currency, item.currencyCode, item.currency_code, item.priceCurrency, item.price_currency]
           .some(code => code != null && code !== "INR")) ||
       offer.priceCurrency !== "INR" ||
       !offer.price || restrictedPrice(p, offer) || offer.eligibleCustomerType || offer.eligibleQuantity ||
@@ -166,7 +193,7 @@ function extract(html, row, now = Date.now(), recordConflicts = false) {
           values.set(id, price);
         }
         matches.add(id);
-        return;
+        return id;
       }
     } catch (error) {
       if (!recordConflicts) throw error;
@@ -215,7 +242,10 @@ function extract(html, row, now = Date.now(), recordConflicts = false) {
             restrictedPrice(node) || !Array.isArray(node.hasVariant)
           )
             continue;
-          for (const p of node.hasVariant) inspect(p);
+          // A ProductGroup can declare an explicit MRP for all variants.
+          // Require every exact INR offer in this group. A matching child
+          // from a second script cannot complete an unrelated partial group.
+          groupCeiling(node, new Set(node.hasVariant.map(inspect)));
         } else if (type(node, "Product") && matchesUrl(node.url, row.url) && node.offers) {
           // A parent SKU, description or MRP may belong to the default option only.
           // Both a single Offer and an array are valid JSON-LD. Require the
@@ -230,12 +260,14 @@ function extract(html, row, now = Date.now(), recordConflicts = false) {
       }
     }
   }
-  const declared = require("./manufacturerPrice").manufacturerPrice(html, row, matches);
-  if (declared) {
+  const panel = require("./manufacturerPrice").manufacturerPrice(html, row, matches);
+  if (panel && sharedPrice && panel !== sharedPrice) groupConflict = true;
+  const declared = panel || sharedPrice;
+  if (declared || groupConflict) {
     for (const variant of row.variants) {
       const id = String(variant.id);
       if (conflicts.has(id)) continue;
-      if (values.has(id) && values.get(id) !== declared) {
+      if (groupConflict || (values.has(id) && values.get(id) !== declared)) {
         values.delete(id);
         matches.delete(id);
         conflicts.add(id);

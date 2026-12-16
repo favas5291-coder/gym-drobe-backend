@@ -77,6 +77,7 @@ function reconcileStock(fields, previous, actual, options = {}) {
 // Payment still validates the exact live variant and stock independently.
 function orderable(p) {
   return p?.isActive === true && !p.catalogueOnly && p.price > 0 &&
+    p.delivery?.available !== false && p.stockStatus !== "out-of-stock" &&
     (p.stock > 0 || !!p.availabilityOptions?.some(v => v.available && v.remaining === 1));
 }
 function transition(wasOrderable, current, mayRecover) {

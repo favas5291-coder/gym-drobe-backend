@@ -2733,6 +2733,7 @@ async function getProductDetail(req, res, next) {
     // default false isNewArrival. Prefer the actual stored value, as cards do.
     const isNewArrival = fields.isNewArrival ?? fields.isNew ?? false;
     const product = serializeProduct({ ...data, isNewArrival, ...publicReviewSummary(summary) });
+    require("../../utils/partner/viewPriority").note(product);
     res.set("Server-Timing", `detail;dur=${(performance.now() - started).toFixed(1)}`);
     return res.json({success: true, view: "detail", product});
   } catch (error) {

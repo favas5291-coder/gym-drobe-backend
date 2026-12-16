@@ -3,7 +3,7 @@ const { Types } = require("mongoose");
 const Product = require("../models/Product");
 const { reviewSummaryLookup, publicReviewSummary } = require("./publicReviewSummary");
 
-const { caps, homePlacementPipeline, placedRows } = require("./homeCardPlacements");
+const { available, caps, homePlacementPipeline, placedRows } = require("./homeCardPlacements");
 
 const genders = new Set(["men", "women", "unisex"]);
 const accepted = new Set(["view", "limit", "after", "page", "category", "gender", "brand", "placement"]);
@@ -63,9 +63,6 @@ const projection = {
 };
 
 function catalogueCardPipeline({ match, cursor, limit, offset = 0 }) {
-  // Product validation and all stock mutations maintain stock as the sum of
-  // variant quantities. Match the grid's in-stock first, then featured sort.
-  const available = { $and: [{ $ne:["$catalogueOnly",true] }, { $or: [{ $gt: ["$stock", 0] }, { $in: [1, { $ifNull: ["$availabilityOptions.remaining", []] }] }] }, { $ne: ["$stockStatus", "out-of-stock"] }] };
   const stages = [
     { $set: { cardRank: { $add: [{ $cond: [available, 2, 0] }, { $cond: ["$isFeatured", 1, 0] }] } } },
   ];

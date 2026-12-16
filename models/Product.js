@@ -1428,6 +1428,9 @@ productSchema.index(
   }
 );
 
+// The live marketplace reads changes to products, including reservations.
+productSchema.index({ updatedAt: 1 });
+
 productSchema.index({
   isActive: 1,
   category: 1,

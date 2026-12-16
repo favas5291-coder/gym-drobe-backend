@@ -16,10 +16,11 @@ const name = source => [source?.brand, source?.name].find(v =>
   typeof v === "string" && /^[\p{L}\p{M}0-9_.&' ()+-]{1,100}$/u.test(v)) || "Catalogue";
 
 function changesNote(row, source) {
-  const { _id: { connection, start }, gained, lost, enabled, disabled, restored, paused } = row;
+  const { _id: { connection, start }, gained, lost, enabled, disabled, restored, paused, started } = row;
   const parts = [];
   if (gained || lost) parts.push("Official MRP evidence gained for " + gained + " options and lost for " + lost + ".");
   if (enabled || disabled) parts.push("Purchase options enabled " + enabled + ", disabled " + disabled + ".");
+  if (started) parts.push("New listings opened for sale · " + started + ".");
   if (restored || paused) parts.push("Listings returned to sale " + restored + ", paused " + paused + ".");
   if (!parts.length) return null;
   return {
@@ -35,15 +36,15 @@ async function changes(since, now) {
   const tally = type => ({ $sum: { $cond: [{ $eq: ["$type", type] }, 1, 0] } });
   const delta = key => ({ $sum: { $cond: [{ $eq: ["$type", "option-coverage"] }, "$after." + key, 0] } });
   // The founder watermark overlaps two minutes to catch late commits.
-  // Do not notify on an initial baseline, a draft or an unchanged pass.
+  // Notify on a committed activation, never on a draft or unchanged pass.
   const rows = await Audit.aggregate([
-    { $match: { type: { $in: ["purchase-paused", "purchase-recovered", "option-coverage"] },
+    { $match: { type: { $in: ["first-activation", "purchase-paused", "purchase-recovered", "option-coverage"] },
       createdAt: { $gte: boundary(since), $lte: now },
       listing: { $type: "objectId" }, connection: { $type: "objectId" } } },
     { $group: { _id: { connection: "$connection", start: { $dateTrunc: { date: "$createdAt", unit: "minute" } } },
       latest: { $max: "$createdAt" }, gained: delta("evidenceGained"), lost: delta("evidenceLost"),
       enabled: delta("optionsEnabled"), disabled: delta("optionsDisabled"),
-      restored: tally("purchase-recovered"), paused: tally("purchase-paused") } },
+      started: tally("first-activation"), restored: tally("purchase-recovered"), paused: tally("purchase-paused") } },
     { $sort: { "_id.start": 1 } },
   ]).option({ maxTimeMS });
   if (!rows.length) return [];
@@ -149,8 +150,35 @@ async function quotes(range) {
   return row;
 }
 
-function dailyNote(slot, now, { jobs, checks, resolved, monitored, waiting, pulses, activations }) {
-  const lines = ["Today through 9 pm IST"];
+// Use the briefing window for changes. A late report may be prepared on
+// another day, so do not reuse today's activity counters from the dashboard.
+async function activatedListings(range) {
+  const [row] = await Audit.aggregate([
+    { $match: { type: { $in: ["first-activation", "purchase-recovered"] },
+      createdAt: range, connection: { $type: "objectId" }, listing: { $type: "objectId" } } },
+    { $group: { _id: "$listing" } },
+    { $count: "count" },
+  ]).option({ maxTimeMS });
+  return row?.count || 0;
+}
+
+async function marketSnapshot(now) {
+  const { counts, since, asOf } = await require("./marketplace").report({ period: "today" }, now);
+  return { ...counts, since, asOf };
+}
+
+function dailyNote(slot, now, { jobs, checks, resolved, monitored, waiting, pulses, activations,
+  market, discovered, orders, paid, finance }) {
+  const lines = [slot.key + " through 9 pm IST"];
+  if (count(orders) && count(paid)) {
+    const rupees = n => Number.isSafeInteger(n)
+      ? "₹" + (n / 100).toLocaleString("en-IN", { maximumFractionDigits: 2 }) : "pending";
+    lines.push("Orders placed · " + orders + " · Paid in full · " + paid + ".");
+    lines.push("Sales excluding cancellations · " + rupees(finance?.sales) +
+      " · Receipts before refunds · " + rupees(finance?.received) +
+      " · Estimated contribution · " + rupees(finance?.estimatedContribution) + ".");
+  }
+  if (count(discovered)) lines.push("New source listings discovered · " + discovered + ".");
   if (jobs && count(jobs.passes) && jobs.passes && count(jobs.inspected) && count(jobs.variants) && count(jobs.ms) && jobs.ms > 0)
     lines.push(jobs.passes + (jobs.passes === 1 ? " timed scan · " : " timed scans · ") + jobs.inspected + " product checks and " +
       jobs.variants + " variant checks including repeats. " +
@@ -160,15 +188,30 @@ function dailyNote(slot, now, { jobs, checks, resolved, monitored, waiting, puls
     lines.push("Automated checkout quotes for PIN 673001 · " + checks.passed + "/" + checks.probes +
       " passed (" + (checks.passed * 100 / checks.probes).toFixed(1) + "%). No orders placed by these tests.");
   else lines.push("Checkout probe results unavailable.");
-  if (count(activations)) lines.push("Distinct listings restored for sale · " + activations + ".");
+  if (count(activations)) lines.push("Distinct listings activated or restored · " + activations + ".");
   if (count(resolved)) lines.push("Independently verified case closures · " + resolved + ".");
   lines.push("At report preparation");
-  if (count(monitored)) lines.push("Current imported listings excluding discontinued products · " + monitored + ".");
+  if (market) {
+    const measured = n => count(n) ? n : "unavailable";
+    lines.push("Connected brands · " + measured(market.brands) + " · Imported products · " +
+      measured(market.imported) + ".");
+    const window = market.since && market.asOf ?
+      "Added since midnight IST on " + require("./ledger").dateKey(market.since) + " · " +
+        measured(market.added) + " · " : "";
+    lines.push(window + "Being added · " +
+      measured(market.adding) + " · Queued additions · " + measured(market.queued) + ".");
+    lines.push("Shoppable products · " + measured(market.shoppable) + " · Shoppable variants · " +
+      measured(market.variants) + " · On hold · " + measured(market.held) + " · Sold out · " +
+      measured(market.sold) + ".");
+    lines.push("Products awaiting MRP · " + measured(market.mrp) +
+      " · Unconfirmed stock · " + measured(market.unknown) + ". These counts can overlap.");
+  } else lines.push("Current sales availability unavailable.");
+  if (count(monitored)) lines.push("Source listings excluding discontinued products · " + monitored + ".");
   if (count(waiting)) lines.push("Brand cases awaiting evidence · " + waiting +
     (waiting ? ". Review the missing MRPs for each affected brand." : "."));
   for (const id of ["inventory", "pricing"]) {
     const op = pulses?.find(row => row._id === id);
-    const current = op?.heartbeat <= now && now - op.heartbeat <= 90000;
+    const current = op?.heartbeat <= now && now - op.heartbeat < 90000;
     const failed = op?.errorAt && (!op.recoveredAt || op.errorAt > op.recoveredAt);
     lines.push((id === "pricing" ? "Pricing" : "Inventory") + " worker · " +
       (!current ? "No recent signal" : failed ? "Retrying" : "Recent heartbeat"));
@@ -177,9 +220,9 @@ function dailyNote(slot, now, { jobs, checks, resolved, monitored, waiting, puls
     body: lines.join("\n"), path: "/admin/operations", severity: "info", existingAlert: true };
 }
 
-async function daily(slot, now, counts) {
+async function daily(slot, now, counts, finance) {
   const range = { $gte: slot.since, $lt: slot.at };
-  const [jobs, checks, resolved, monitored, waiting, pulses] = await Promise.all([
+  const [jobs, checks, resolved, monitored, waiting, pulses, activations, market, discovered] = await Promise.all([
     scans(range).catch(() => null),
     quotes(range).catch(() => null),
     count(counts.caseVerified) ? counts.caseVerified :
@@ -188,8 +231,13 @@ async function daily(slot, now, counts) {
     Task.countDocuments({ state: "evidence", code: "mrp" }).maxTimeMS(maxTimeMS).catch(() => null),
     Operator.find({ _id: { $in: ["inventory", "pricing"] } }).select("heartbeat errorAt recoveredAt")
       .maxTimeMS(maxTimeMS).lean().catch(() => null),
+    activatedListings(range).catch(() => null),
+    marketSnapshot(now).catch(() => null),
+    count(counts.imported) ? counts.imported :
+      Listing.countDocuments({ createdAt: range }).maxTimeMS(maxTimeMS).catch(() => null),
   ]);
-  return dailyNote(slot, now, { jobs, checks, resolved, monitored, waiting, pulses, activations: counts.purchaseRecovered });
+  return dailyNote(slot, now, { jobs, checks, resolved, monitored, waiting, pulses, activations,
+    market, discovered, orders: counts.orders, paid: counts.paid, finance });
 }
 
-module.exports = { changes, warnings, changesNote, watch, checkLeases, daily, dailyNote };
+module.exports = { changes, warnings, changesNote, watch, checkLeases, daily, dailyNote, scans };

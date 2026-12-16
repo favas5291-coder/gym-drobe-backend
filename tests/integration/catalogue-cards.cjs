@@ -158,6 +158,20 @@ async function run() {
     await checkPlacement("home", [0,10,11,12,1,2,3,4]);
     await Product.updateMany({ _id: { $in: [gear[15]._id, gear[17]._id] } }, { $set: { isBestSeller: true } });
     await checkPlacement("home", [15,17,0,1,2,3,4,5]);
+    // A released allowance must work even on a product without counted units.
+    await Product.collection.updateOne({ _id: gear[0]._id }, { $set: {
+      stock: 0, availabilityOptions: [{ available: true, remaining: 1 }],
+    } });
+    await checkPlacement("home", [15,17,0,1,2,3,4,5]);
+    await Product.collection.updateOne({ _id: gear[1]._id }, { $set: {
+      stock: 0, availabilityOptions: [{ available: false, remaining: 1 }, { available: true, remaining: 0 }],
+    } });
+    const home = await read("?view=cards&placement=home");
+    assert.equal(home.total, 16);
+    assert.deepEqual(home.products.map(row => row.id), [15,17,0,2,3,4,5,6].map(i => String(gear[i]._id)));
+    const page = await read("?view=cards&limit=24");
+    const rank = i => page.products.findIndex(row => row.id === String(gear[i]._id));
+    assert.ok(rank(0) >= 0 && rank(0) < rank(1) && rank(2) < rank(1) && rank(17) < rank(13));
     for (const q of ["placement=invalid","placement=home&limit=9","placement=categories&limit=13",
       "placement=home&category=BAG","placement=categories&gender=men","placement=home&after=0." + gear[0]._id]) {
       assert.equal((await fetch(base + "?view=cards&" + q)).status, 400, q);

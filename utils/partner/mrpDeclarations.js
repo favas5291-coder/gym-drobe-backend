@@ -49,7 +49,7 @@ function concealed(tag, attrs) {
     /^true$/i.test(attrs["aria-hidden"] || "") ||
     /line-through|display\s*:\s*none|visibility\s*:\s*hidden/i.test(attrs.style || "");
 }
-function visible(html) {
+function visible(html, strict = false) {
   if (!/[<&]/.test(html)) return html;
   const text = [];
   let depth = 0, skip = 0, tableRow = 0;
@@ -59,7 +59,8 @@ function visible(html) {
       if (skip) return;
       if (tag === "script" || concealed(tag, attrs)) {
         skip = depth;
-        text.push(" ");
+        // Do not collapse a hidden exclusion into a valid all-options label.
+        text.push(strict ? "\uFFFD" : " ");
       } else {
         if (tag === "tr") tableRow = depth;
         text.push(block.has(tag) ? "\n" : " ");
@@ -98,4 +99,35 @@ function declaration(html) {
   return match?.[1] || null;
 }
 
-module.exports = { isField, decimalDigits, declaration, hasMarker, concealed, maximum };
+// The supplier must explicitly name all variants or the complete set of
+// option axes. Equal selling prices and a product-level list price cannot
+// substitute for this declaration. Manufacturer panels and official
+// catalogue descriptions use exactly the same vocabulary.
+const allOptions = new RegExp("^" + maximum.source +
+  " (?:for all ([a-z &]+)|\\(all ([a-z &]+)\\)) *[:–-] *(?=₹|INR|Rs\\.?)", "i");
+function sharedDeclaration(line, axes) {
+  if (!Array.isArray(axes) || !axes.length || line.length > 200 || /[<>]/.test(line) ||
+      !axes.every(axis => typeof axis === "string" && axis.trim())) return;
+  const match = allOptions.exec(line);
+  if (!match) return;
+  const scope = (match[1] || match[2]).trim().toLowerCase();
+  if (scope !== "variants") {
+    const covered = scope.split(/ (?:and|&) /).map(s => s.replace("colour", "color")).sort();
+    const expected = axes.map(a => a.toLowerCase().replace("colour", "color") + "s").sort();
+    if (!covered.every(s => s === "colors" || s === "sizes") ||
+        new Set(covered).size !== covered.length ||
+        covered.join(",") !== expected.join(",")) return;
+  }
+  return declaration("MRP: " + line.slice(match[0].length));
+}
+
+function sharedDescription(html, axes) {
+  if (typeof html !== "string" || !html || html.length > 200000 || !/\ball\b/i.test(html) ||
+      (!hasMarker(html) && !html.includes("&"))) return;
+  // A rich description can include promotions, accessories or exclusions.
+  // Accept only a self-contained statement with no other qualifying text.
+  const line = visible(html, true).normalize("NFC").trim().replace(/\s+/gu, " ");
+  return sharedDeclaration(line, axes);
+}
+
+module.exports = { isField, decimalDigits, declaration, hasMarker, concealed, sharedDeclaration, sharedDescription };

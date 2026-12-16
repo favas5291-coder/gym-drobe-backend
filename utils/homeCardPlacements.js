@@ -26,6 +26,20 @@ const leadDepartments = ["workout", "shoes", "accessories", "hydration", "supple
 const caps = { home: 8, categories: 12 };
 const ids = { $project: { _id: 1 } };
 
+// Rank eligible stock the same way on the home page and paginated cards.
+// A supplier's one-unit allowance is independent of a counted stock level.
+const available = { $and: [
+  { $ne: ["$catalogueOnly", true] }, { $ne: ["$delivery.available", false] },
+  { $isNumber: "$price" }, { $gt: ["$price", 0] }, { $ne: ["$stockStatus", "out-of-stock"] },
+  { $or: [
+    { $gt: ["$stock", 0] },
+    { $anyElementTrue: [{ $map: {
+      input: { $ifNull: ["$availabilityOptions", []] }, as: "slot",
+      in: { $and: [{ $eq: ["$$slot.available", true] }, { $eq: ["$$slot.remaining", 1] }] },
+    } }] },
+  ] },
+] };
+
 function firstCategories(match) {
   return [
     { $match: { ...match, category: { $type: "string", $ne: "" } } },
@@ -49,8 +63,7 @@ function homePlacementPipeline(placement, projection) {
   const candidateIds = home ? ["$first._id", "$best._id", "$fresh._id", "$representatives.id"]
     : ["$women.id", "$men.id", "$essentials.id"];
   return [
-    { $match: { isActive: true, name: { $type: "string", $ne: "" }, price: { $type: "number" },
-      "delivery.available": { $ne: false }, stock: { $gt: 0 }, stockStatus: { $ne: "out-of-stock" } } },
+    { $match: { isActive: true, name: { $type: "string", $ne: "" }, $expr: available } },
     { $sort: { _id: 1 } },
     { $project: {
       category: 1, department: departmentExpression, gender: { $toLower: "$gender" },
@@ -85,4 +98,4 @@ function placedRows(result, placement, limit) {
   return ordered.slice(0, limit).map(id => cards.get(id));
 }
 
-module.exports = { caps, homePlacementPipeline, placedRows };
+module.exports = { available, caps, homePlacementPipeline, placedRows };

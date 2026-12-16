@@ -1,6 +1,6 @@
 "use strict";
 const { hundredths, restrictedPrice } = require("./pricing");
-const { isField, decimalDigits, declaration } = require("./mrpDeclarations");
+const { isField, decimalDigits, declaration, sharedDescription } = require("./mrpDeclarations");
 const key = (s) =>
   String(s)
     .toLowerCase()
@@ -118,6 +118,26 @@ function label(html) {
   const value = declaration(html);
   return value ? amount(value) : null;
 }
+const hasIdentity = id => (Number.isSafeInteger(id) && id > 0) ||
+  (typeof id === "string" && id.trim().length > 0 && id.trim() !== "0");
+function sharedProductPrice(raw, description) {
+  if (!Array.isArray(raw.variants) || !raw.variants.length ||
+      !raw.optionNames?.length || !hasIdentity(raw.id) ||
+      raw.unsupported || raw.currency !== "INR" || foreignCurrency(raw)) return;
+  const value = sharedDescription(description, raw.optionNames);
+  if (!value || restrictedPrice(raw)) return;
+  const ids = new Set(), skus = new Set();
+  for (const v of raw.variants) {
+    if (!hasIdentity(v?.id)) return;
+    const id = String(v.id).trim();
+    const sku = typeof v.sku === "string" && v.sku.trim().toUpperCase();
+    if (!sku || ids.has(id) || skus.has(sku) ||
+        foreignCurrency(v) || restrictedPrice(v)) return;
+    ids.add(id);
+    skus.add(sku);
+  }
+  return amount(value);
+}
 function current(rule, now = Date.now()) {
   return (
     rule && Number(rule.until) > now && rule.confirmedAt <= now && rule.evidence
@@ -227,6 +247,11 @@ function resolve(raw, c, now = Date.now()) {
   const policy = c.mrpPolicy;
   const options = raw.variants || [raw];
   const common = amounts(raw).concat(raw.mrpEvidence || []);
+  // An official declaration specifically covering the whole product is
+  // binding even if individual options have different current sale prices.
+  // Keep it in the ceiling comparison alongside variant-specific evidence.
+  const shared = sharedProductPrice(raw, raw.description);
+  if (shared) common.push(shared);
   const explicitProduct = common.length > 0;
   if (raw.currency && raw.currency !== "INR")
     throw Error("Confirm INR pricing");
@@ -313,6 +338,7 @@ module.exports = {
   amount,
   amounts,
   label,
+  sharedProductPrice,
   resolve,
   stats,
   current,

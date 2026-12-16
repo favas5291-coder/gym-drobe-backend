@@ -540,11 +540,11 @@ function structured(html, url) {
       };
     });
 }
-async function page(source, cursor, reader = read, etag) {
+async function page(source, cursor, reader = read, etag, job) {
   if (source.platform === "shopify-admin")
     return require("./shopifyAdmin").page(source, cursor, reader);
   if (source.platform === "sitemap" || source.platform === "bigcommerce" || cursor?.[0] === "{")
-    return require("./discovery").sitemap(source,cursor,reader);
+    return require("./discovery").sitemap(source,cursor,reader,job);
   if (source.platform === "feed") {
     const url = secureUrl(cursor || source.feed, source.origin);
     const result = await reader(
@@ -584,7 +584,7 @@ async function page(source, cursor, reader = read, etag) {
   } catch(error) {
     const {sitemap,unavailable}=require("./discovery");
     if (!publicApi || !(unavailable(error) || error instanceof SyntaxError)) throw error;
-    return sitemap(source,null,reader);
+    return sitemap(source,null,reader,job);
   }
   const items =
     source.platform === "shopify"
@@ -593,7 +593,7 @@ async function page(source, cursor, reader = read, etag) {
         ? body.items
         : body;
   if (publicApi && !cursor && (!Array.isArray(items) || !items.length))
-    return require("./discovery").sitemap(source,null,reader);
+    return require("./discovery").sitemap(source,null,reader,job);
   if (!Array.isArray(items))
     throw Error(
       "Unexpected partner response. Check catalogue read access or configure an authorized feed.",
