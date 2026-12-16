@@ -28,6 +28,8 @@ test("calendar periods use IST and bound valid custom dates, filters and paginat
   for (const invalid of [
     { period: "custom" }, { ...range, from: "2024-02-30" }, { ...range, from: "2023-12-31" },
     { ...range, from: "2025-01-01" }, { ...range, from: "2026-12-16", to: "2026-12-17" },
+    { restriction: "constructor" }, { method: "bogus" }, { search: "s".repeat(101) },
+    { search: ["cap"] }, { search: "cap\n" }, { job: "123" }, { job: { $ne: "x" } },
     { metric: "constructor" }, { period: "future" }, { active: "true" }, { brand: "bad" },
     { brand: { $ne: "x" } }, { metric: ["added"] }, { page: "0" }, { page: "9999999" },
   ]) assert.throws(() => filters(invalid, now), { filter: true });
@@ -87,7 +89,7 @@ test("drilldowns match current orderability, partial holds, stale previews, rese
   const { counts } = view();
   assert.deepEqual(counts, {
     brands: 2, discovered: 7, imported: 5, visible: 5, added: 1, queued: 0, adding: 0,
-    shoppable: 1, variants: 1, sold: 1, held: 5, errors: 3, unknown: 2, mrp: 2,
+    shoppable: 1, variants: 1, sold: 1, held: 5, attention: 6, errors: 3, unknown: 2, mrp: 2,
     inspected: 7, activated: 0, updated: 0,
   });
   assert.equal(view({ brand }).counts.errors, 1);
@@ -106,6 +108,34 @@ test("drilldowns match current orderability, partial holds, stale previews, rese
   assert.equal(view({ metric: "shoppable" }).detail.rows[0].variants, 1);
   add("legacy", { variantPrices: undefined });
   assert.equal(view().counts.variants, null); // unknown cannot silently become zero
+});
+
+test("product and SKU filters use literal matches and never serialize supplier keys", () => {
+  const { add, data, view } = fixtures();
+  const job = "d".repeat(24);
+  add("cap", {}, { mrpMissing: true, identityKeys: ["sku:000-PRIVATE"], importMethod: "page", lastSeen: job });
+  add("t-shirt", {}, { importMethod: "bulk", lastSeen: job });
+  data.brands[0].status.id = job;
+  data.brands[0].candidates.push({ id: "pending", name: "Incoming", identityKeys: ["sku:000-PRIVATE2"],
+    state: "adding", method: "page" });
+  const match = view({ job, search: "000-private", method: "page", metric: "adding" });
+  assert.equal(match.counts.adding, 1);
+  assert.equal(match.counts.shoppable, 1);
+  assert.equal(match.detail.total, 1);
+  assert.doesNotMatch(JSON.stringify(match), /private|identityKeys/i);
+  const held = view({ search: "CAP", restriction: "mrp", metric: "attention" });
+  assert.equal(held.counts.attention, 1);
+  assert.equal(held.counts.shoppable, 1);
+  assert.equal(held.detail.rows[0].method, "page");
+  assert.equal(held.detail.rows[0].owner, "Sales activation lead");
+  assert.match(held.jobs[0].nextAction, /verified brand price list.*1 item/);
+  data.brands[0].source.job = { issue: "needs-access", scanError: "secret" };
+  const next = view().jobs[0].nextAction;
+  assert.match(next, /official catalogue/);
+  assert.doesNotMatch(next, /secret/);
+  assert.equal(view({ job: other }).counts.discovered, 0);
+  assert.equal(view({ search: ".*" }).counts.discovered, 0);
+  assert.equal(view({ method: "bulk" }).counts.discovered, 1);
 });
 
 test("drilldown pages have a stable tie breaker, a bounded response and no overlap", () => {

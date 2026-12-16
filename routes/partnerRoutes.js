@@ -61,6 +61,8 @@ const publicConfig = (s) => ({
   feed: s.feed,
   supplier: s.supplier,
   platform: s.platform,
+  connectionCheck: s.catalogueCheck?.revision === s.configurationRevision ? s.catalogueCheck : undefined,
+  lastReadableAt: s.lastReadable?.checkedAt,
   stale:
     Boolean(s.lastError) ||
     !s.lastSuccess ||
@@ -234,6 +236,7 @@ function router() {
     return { ...catalogue, orders };
   }));
   require("./catalogueDrafts")(r, handle, bad);
+  require("./importBatches")(r, handle, bad);
   require("./inventoryRoutes")(r, handle, bad);
   require("./pricingRoutes")(r, handle, bad);
   require("./repairRoutes")(r,handle,bad);
@@ -255,7 +258,7 @@ function router() {
         const choices = await Connection.find({ origin }).limit(2);
         if (choices.length !== 1)
           return {
-            setupRequired: true,
+            setupRequired: true, canStage: choices.length === 0,
             message: choices.length
               ? "Several suppliers serve this website. Choose the authorized supplier."
               : "This website has no saved supplier. Choose one and confirm the pricing settings below.",
@@ -679,44 +682,7 @@ function router() {
   );
   r.post(
     "/:id/rollback/:event",
-    handle(async (req) => {
-      const s = await sourceFor(req.params.id);
-      if (!s.paused) throw bad("Pause the connection before rollback.");
-      await mongoose.connection.transaction(async (session) => {
-        const event = await Audit.findOne({
-          _id: req.params.event,
-          connection: s._id,
-          type: { $in: ["updated", "imported"] },
-        }).session(session);
-        if (!event) throw bad("Choose a product change.");
-        const row = await Listing.findById(event.listing).session(session);
-        const p = await Product.findById(row.product).session(session);
-        for (const key of Object.keys(event.after))
-          if (
-            JSON.stringify(p.get(key) ?? null) !==
-            JSON.stringify(event.after[key] ?? null)
-          )
-            throw bad(
-              "Product changed subsequently. Review the later revision.",
-            );
-        if (event.before) p.set(event.before);
-        else { p.isActive = false; p.catalogueOnly = false; }
-        await p.save({ session });
-        await Audit.create(
-          [
-            {
-              connection: s._id,
-              listing: row._id,
-              type: "rollback",
-              message: String(event._id),
-              actor: req.user._id,
-            },
-          ],
-          { session },
-        );
-      });
-      return {};
-    }),
+    handle(req => require("./importBatches").undoEvent(req, bad)),
   );
   return r;
 }

@@ -66,11 +66,11 @@ async function readPublic(input, image = false, policy = {}) {
     if (response.statusCode===429 || response.statusCode===503) {
       const value=String(response.headers["retry-after"]||"");
       const delay=/^\d+$/.test(value)?Number(value)*1000:Date.parse(value)-Date.now();
-      response.destroy();throw Object.assign(Error("Partner temporarily rate-limited or unavailable."),{retryAfterMs:Number.isFinite(delay)?Math.max(0,delay):0});
+      response.destroy();throw Object.assign(Error("Partner temporarily rate-limited or unavailable."),{httpStatus:response.statusCode,retryAfterMs:Number.isFinite(delay)?Math.max(0,delay):0});
     }
     const type = String(response.headers["content-type"]||"").split(";")[0].trim().toLowerCase();
     if(response.statusCode!==200 || !types.includes(type)){
-      response.destroy();throw Object.assign(Error("Unsupported source."),{httpStatus:response.statusCode});
+      response.destroy();throw Object.assign(Error("Unsupported source."),{httpStatus:response.statusCode,html:type==='text/html'||type==='application/xhtml+xml'});
     }
     if(policy.headOnly){response.destroy();return {type,url:url.href};}
     const chunks=[];let bytes=0;

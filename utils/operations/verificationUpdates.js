@@ -163,8 +163,9 @@ async function activatedListings(range) {
 }
 
 async function marketSnapshot(now) {
-  const { counts, since, asOf } = await require("./marketplace").report({ period: "today" }, now);
-  return { ...counts, since, asOf };
+  const { counts, since, asOf, jobs } = await require("./marketplace").report({ period: "today" }, now);
+  const actions = jobs.filter(j => j.nextAction).map(j => name({ name: j.name }) + " · " + j.nextAction);
+  return { ...counts, since, asOf, actions };
 }
 
 function dailyNote(slot, now, { jobs, checks, resolved, monitored, waiting, pulses, activations,
@@ -219,6 +220,11 @@ function dailyNote(slot, now, { jobs, checks, resolved, monitored, waiting, puls
     const failed = op?.errorAt && (!op.recoveredAt || op.errorAt > op.recoveredAt);
     lines.push((id === "pricing" ? "Pricing" : "Inventory") + " worker · " +
       (!current ? "No recent signal" : failed ? "Retrying" : "Recent heartbeat"));
+  }
+  if (market?.actions?.length) {
+    lines.push("Next steps by brand", ...market.actions.slice(0, 25));
+    if (market.actions.length > 25)
+      lines.push((market.actions.length - 25) + " more in Marketplace Operations → View activity.");
   }
   return { key: ["verification-daily", slot.key], at: slot.at, title: "Daily verification report",
     body: lines.join("\n"), path: "/admin/operations", severity: "info", existingAlert: true };

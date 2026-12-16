@@ -7,6 +7,7 @@ const { normalizeCourierUrl } = require("../trackingUpdates");
 
 const waiting = "Awaiting purchase";
 const purchased = "Purchased";
+const awaitingReceipt = "Awaiting supplier receipt";
 const before = [waiting, "Supplier stock issue", "Supplier price changed"];
 const dispatch = "Awaiting dispatch";
 const transit = "Out for delivery";
@@ -84,8 +85,9 @@ function allowed(order, line) {
     order.payment?.status !== "paid"
   )
     return [];
+  if (line.status === awaitingReceipt) return [purchased];
   return before.includes(line.status)
-    ? [...before, purchased, stop]
+    ? [...before, purchased, stop, awaitingReceipt]
     : [line.status, ...(options[line.status] || [])];
 }
 const invalid = (message, status = 400) =>
@@ -323,7 +325,7 @@ function checkSource(item, listing, connection, now) {
 function review(order, line, listing, connection, now = Date.now()) {
   const item = order.items[line.index];
   const status = currentStatus(order, line);
-  const pending = !line.purchasedAt && before.includes(status);
+  const pending = !line.purchasedAt && (before.includes(status) || status === awaitingReceipt);
   const source = checkSource(item, listing, connection, now);
   const amount = revenue(order, line.index);
   const contribution = (cost) =>
@@ -345,6 +347,8 @@ function review(order, line, listing, connection, now = Date.now()) {
       ? contribution(line.purchasePaise)
       : null;
   const alerts = pending ? source.alerts : [];
+  if (line.status === awaitingReceipt)
+    alerts.push("Check the supplier receipt before continuing. Do not order again.");
   if (line.status === "Purchase reconciliation")
     alerts.push("Supplier order unconfirmed. Do not purchase again.");
   if (
@@ -416,6 +420,7 @@ function serialize(order, line, result) {
   return {
     ...result,
     ...(automationLocked(line) ? { sourceUrl: null, pending: false } : {}),
+    ...(line.status === awaitingReceipt ? { sourceUrl: null } : {}),
     id: String(_id),
     version,
     courier,
@@ -446,7 +451,7 @@ function serialize(order, line, result) {
     unitPrice: item.price,
     sourcePrice: inr(price),
     markup: price > 0 ? inr((paise(item.price) - price) * item.quantity) : null,
-    deliveryText: automationLocked(line)
+    deliveryText: automationLocked(line) || line.status === awaitingReceipt
       ? ""
       : [
           a.fullName || a.name,
@@ -475,5 +480,6 @@ module.exports = {
   review,
   serialize,
   waiting,
+  awaitingReceipt,
   revenue,
 };

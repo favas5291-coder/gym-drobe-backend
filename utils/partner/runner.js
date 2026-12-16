@@ -37,7 +37,7 @@ async function auditSources(stopping) {
   const { Audit } = require("../../models/PartnerImport");
   const gates = await Connection.find()
     .select(
-      "configurationRevision lastError nextRun awaitingPublication interval supplier origin platform repairEnabled dispatchConfirmed statusSales mrpRequired currency priceMode autoPublish releaseWhenReady mrpPolicy.mode mrpDraft.mode mrpDraft.check paused",
+      "configurationRevision feed discoveredFeed lastSuccess lastReadable catalogueCheck lastError nextRun awaitingPublication interval supplier origin platform repairEnabled dispatchConfirmed statusSales mrpRequired currency priceMode autoPublish releaseWhenReady mrpPolicy.mode mrpDraft.mode mrpDraft.check paused",
     )
     .lean();
   const blockers = await Listing.aggregate([
@@ -77,17 +77,24 @@ async function auditSources(stopping) {
       // Aggregate diagnostic only. No customer, site, credential or price values.
       const { Job } = require("../../models/PartnerImport");
       const recent = await Job.findOne({connection:c._id}).sort({_id:-1})
-        .select("mode status discovered page failed inspectedProducts observedRevision issues scanError methodA methodB recovered duplicates stage issue").lean();
+        .select("mode status active leaseUntil discovered page failed inspectedProducts observedRevision issues scanError methodA methodB recovered duplicates stage issue").lean();
       const priorConnectionError = !![c.lastError,recent?.scanError,...(recent?.issues || [])]
         .some(message=>typeof message==="string" && message.includes("Connect the brand before verifying"));
       console.info("Catalogue prerequisites", JSON.stringify({
         key:require("./discoveryReport").key(c._id), platform:c.platform || "undetected",
+        entry:c.feed ? (c.feed===c.origin+"/" ? "root-feed" : c.discoveredFeed ? "advertised" : "feed") : "website",
+        policyReadFailed: [recent?.scanError,c.lastError].some(t=>/Cannot confirm website crawl permission/.test(t||"")),
+        policyExcluded: [recent?.scanError,c.lastError].some(t=>/robots policy excludes/.test(t||"")),
+        stageCheck:c.catalogueCheck?.issue, lastReadable:c.lastReadable?.checkedAt, page:recent?.page,
+        active:!!recent?.active, leased:recent?.leaseUntil>new Date(),
         configuredOrigin:!!c.origin, supplierMapped:!!c.supplier, paused:!!c.paused, revision:c.configurationRevision,
         preview:c.mrpDraft?.check, lastMode:recent?.mode, lastState:recent?.status,
         lastRevision:recent?.observedRevision, records:await Listing.countDocuments({connection:c._id}),
         priorConnectionError, stage:recent?.stage, issue:recent?.issue || require("./discoveryReport").problem(c.lastError),
         methodA:recent?.methodA, methodB:recent?.methodB, recovered:recent?.recovered, duplicates:recent?.duplicates
       }));
+      if (!stopping()) await require("./sourceHealth").recover(c,recent)
+        .catch(()=>console.warn("Catalogue access reassessment deferred."));
       continue;
     }
     await require("./discoveryReport").report(c).catch(()=>console.warn("Discovery audit deferred."));
@@ -99,7 +106,7 @@ async function auditSources(stopping) {
       mainHolds: {},
       variants: 0,
       verifiedVariants: 0,
-      compareCandidates: 0,
+      compareCandidates: 0, comparisonOnlyVariants: 0,
       incomplete: 0,
       held: 0,
       blocked: 0,
@@ -153,13 +160,15 @@ async function auditSources(stopping) {
         const result = require("./mrp").stats(raw, {
           platform: c.platform, origin: c.origin, currency: c.currency,
         });
+        const prices = require("./mrp").resolve(raw, {platform:c.platform,origin:c.origin,currency:c.currency});
+        count.comparisonOnlyVariants += prices.variants.filter(v=>!v.mrp && Number(v.regularPrice)>0).length;
         count.verifiedVariants += raw.variants.length - result.missing;
         if (result.verified) count.explicit++;
       } catch {
         count.incomplete++;
       }
     }
-    console.info("MRP evidence check", JSON.stringify(count));
+    console.info("MRP evidence check", JSON.stringify({...count,key:require("./discoveryReport").key(c._id)}));
   }
   const flags = await Promise.all(
     gates.map(async (c) => ({
@@ -234,6 +243,9 @@ function startPartnerWorker() {
   const { migrate, digest } = require("./inventory");
   const { pulse, overview } = require("./operators");
   const stopManual = require("./manualMonitor").start();
+  const load = require("../operations/checkoutLoad");
+  const client = require("mongoose").connection.getClient();
+  const stopPool = client && load.watchPool(client);
   let stopped = false;
   let started = false;
   let audit;
@@ -269,8 +281,11 @@ function startPartnerWorker() {
     // still be able to start its verification. This lane does no DB work
     // in the ordinary idle or single-reader case.
     const reserve = startLane(() => activeReaders() >= 2 && readPage(inventory, true), 1800, "Inventory check deferred.", 2500);
-    const drafts = startLane(() => readPage(() => require("./privateCatalogue").tick(), true),
+    const drafts = startLane(() => readPage(() => require("./privateCatalogue").tick(), "draft"),
       15000, "Private catalogue check deferred.", 1500);
+    if (client && process.env.PARTNER_IMPORT_EMBEDDED !== "true") {
+      lanes.push(startLane(load.sampleRemote, 30000, "Checkout priority sample unavailable."));
+    }
     unsubscribe = listen((role, delay) => {
       if (role === "draft") return drafts.wake(delay);
       if (role === "pricing") return pricing.wake(delay);
@@ -296,6 +311,7 @@ function startPartnerWorker() {
   return async () => {
     stopped = true;
     unsubscribe?.();
+    stopPool?.();
     await Promise.all([bootstrap(), stopReservations(), ...lanes.map(stop => stop()), audit, stopManual()]);
   };
 }

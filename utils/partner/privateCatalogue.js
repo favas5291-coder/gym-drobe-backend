@@ -27,15 +27,20 @@ function allowed(raw, keys) {
   }
   return out;
 }
+// Keep label details at the declared scope. Flavours can have different
+// nutrition, ingredients and allergen declarations within a single product.
+const labelFields = ["ingredients","servings","servingSize","allergens","warnings",
+  "nutritionPerServing","nutritionPer100g","usage","storage","manufacturer","importer",
+  "weight","weightUnit","shippingWeight","pack","warranty",
+  "material","fit","dimensions","care","sizeGuide","returnPolicy"];
 function facts(raw, origin) {
   const url = address(raw.url, origin);
   if (url === origin + "/" || !plain(raw.name)) throw Error("Identify the actual product.");
-  const info = allowed(raw, ["name","category","brand","gender","material","fit","dimensions",
-    "currency","care","ingredients","servings","allergens","warnings","sizeGuide","returnPolicy","unsupported"]);
+  const info = allowed(raw, ["name","category","brand","gender","currency","unsupported",...labelFields]);
   const variants = raw.variants?.length ? raw.variants : [{...raw,id:raw.variantId}];
   if (!Array.isArray(variants) || variants.length > 1000) throw Error("Invalid choices");
   const options = variants.map(v => {
-    const option = allowed(v, ["id","sku","barcode","size","color","pack","weight","flavour","flavor",
+    const option = allowed(v, ["id","sku","barcode","size","color","flavour","flavor",...labelFields,
       "sourcePrice","regularPrice","mrp","currency","stock","availability","conditionalPrice"]);
     if (!Object.keys(option).some(k=>!["currency","conditionalPrice"].includes(k))) throw Error("Empty choice");
     if (v?.url) option.url = address(v.url, origin);
@@ -64,13 +69,15 @@ function regressed(old, next) {
 }
 // A private upload can supply candidate facts only. It cannot create a verified
 // price, set a release flag, attach a seller, or forward credentials.
-async function enqueue(entry, actor, rows) {
+async function enqueue(entry, actor, rows, mapping, {lines,corrections=[]}={}) {
   const url = address(entry);
   const origin = new URL(url).origin;
   const kind = rows ? "file" : /\.(?:json|xml|csv)$/i.test(new URL(url).pathname) ? "feed" : "website";
   const fields = {entry:url, actor, kind, generation:randomUUID(), status:"queued",
     attempts:0, page:0, skipped:0, repeated:0, added:0, checked:0, due:new Date(),
-    rows:rows || [], visited:[], notice:"", platform:"", cursor:"", feed:"", observedAt:null};
+    ...(rows && mapping ? {mapping} : {}), fileRejected:corrections.length,corrections,
+    rows:lines ? rows.map((r,i)=>({...r,sourceRows:lines[i]})) : rows || [],
+    visited:[], notice:"", platform:"", cursor:"", feed:"", observedAt:null};
   try {
     const job = await Batch.findOneAndUpdate({origin,status:{$nin:active}},{$set:fields},
       {upsert:true,returnDocument:"after"});
@@ -78,7 +85,9 @@ async function enqueue(entry, actor, rows) {
     return {origin, id:job.id, queued:true};
   } catch(error) {
     if (error.code !== 11000) throw error;
-    return {origin, queued:false, message:"An import is already running for this website."};
+    const existing=await Batch.findOne({origin}).select("status").lean();
+    return {origin,id:existing?._id,status:existing?.status,queued:false,
+      message:"An import is already running for this website."};
   }
 }
 
@@ -106,9 +115,11 @@ async function retrieve(job, reader) {
   return {...result, platform:source.platform, feed:source.feed};
 }
 function failure(error, attempt) {
-  if ([401,403].includes(error.httpStatus) || /robots|permission|denied|access required/i.test(error.message))
+  if (error.code==="POLICY_UNKNOWN")
+    return {status:"blocked",notice:"Website policy could not be read. Supply an official catalogue or spreadsheet."};
+  if (error.code!=="POLICY_DELAY" && ([401,403].includes(error.httpStatus) || /robots|permission|denied|access required/i.test(error.message)))
     return {status:"blocked",notice:"Needs access. Supply a permitted feed or spreadsheet."};
-  if (error.httpStatus === 429 || error.retryAfterMs || error.httpStatus >= 500 ||
+  if (error.code==="POLICY_DELAY" || error.httpStatus === 429 || error.retryAfterMs || error.httpStatus >= 500 ||
       /timeout|timed out|temporar|network|ENOTFOUND|ECONN|EAI_AGAIN/i.test(error.message)) {
     if (attempt < 4) return {status:"retrying",notice:"Source temporarily unreachable. Retry scheduled.",
       due:new Date(Date.now()+Math.max(15000*2**attempt,Number(error.retryAfterMs)||0))};
@@ -133,7 +144,7 @@ async function tick(reader = read) {
     const seen=next && digest(next);
     const loop=next && (batch.visited.includes(seen) || batch.page>=2000 || next.length>2000000);
     const method=data.method || (data.discoveryMethod==="sitemap" ? "page" : "bulk");
-    const options=new Map();
+    const options=new Map(), tableRows=new Map(), parseIssues=[];
     let errors=0, repeated=0;
     for(const raw of data.rows) {
       try {
@@ -142,8 +153,14 @@ async function tick(reader = read) {
           const first=options.get(parsed.url);
           if(JSON.stringify(first)!==JSON.stringify(parsed)) throw Error("Ambiguous URL");
           repeated++;
-        } else options.set(parsed.url,parsed);
-      } catch { errors++; }
+        } else {
+          options.set(parsed.url,parsed);
+          if (batch.kind==="file") tableRows.set(parsed.url,raw.sourceRows);
+        }
+      } catch {
+        errors++;
+        if (batch.kind==="file") for(const line of raw?.sourceRows||[]) parseIssues.push([line,"invalid"]);
+      }
     }
     const observedAt=new Date();
     await mongoose.connection.transaction(async session=>{
@@ -153,15 +170,20 @@ async function tick(reader = read) {
         .select("externalId url generation options").session(session).lean();
       const byURL=new Map(old.map(item=>[item.url,item]));
       const byId=new Map(old.filter(o=>o.externalId).map(item=>[item.externalId,item]));
-      const writes=[];
+      // A transaction can replay after a conflicting write.
+      const writes=[], corrections=[...parseIssues];
       let conflict=0,duplicate=0,added=0;
       for (const record of options.values()) {
         const existing=byURL.get(record.url);
         const byExternal=record.externalId && byId.get(record.externalId);
         if ((byExternal && byExternal.url!==record.url) ||
-            (existing?.externalId && existing.externalId!==record.externalId)) {conflict++; continue;}
+            (existing?.externalId && existing.externalId!==record.externalId) ||
+            (existing && existing.generation!==batch.generation && regressed(existing, record))) {
+          conflict++;
+          for(const line of tableRows.get(record.url)||[]) corrections.push([line,"conflict"]);
+          continue;
+        }
         if (existing?.generation===batch.generation) {duplicate++;continue;}
-        if (existing && regressed(existing, record)) {conflict++;continue;}
         if (!existing) added++;
         const values={...record,generation:batch.generation,observedAt,method,source:batch.kind};
         writes.push({updateOne:{filter:{batch:batch._id,url:record.url},update:{$set:values},upsert:true}});
@@ -170,14 +192,17 @@ async function tick(reader = read) {
       if(writes.length) await Draft.bulkWrite(writes,{session});
       const checked=batch.checked+writes.length;
       const skipped=Math.max(batch.skipped,data.skipped||0)+errors+conflict;
-      const status=loop?"partial":next?"queued":skipped?"partial":checked?"complete":"empty";
+      const status=loop?"partial":next?"queued":(skipped||batch.fileRejected)?"partial":checked?"complete":"empty";
       const notice=loop?"Repeated or oversized page cursor. Check coverage.":status==="empty"?"No products found. Try an individual product URL.":
         status==="partial"?"Some options require review. Check the source or supply a file.":"";
       const update={$set:{status,notice,checked,skipped,observedAt,platform:data.platform || "file",
         feed:data.feed || "",cursor:loop?"":next,attempts:0,due:new Date(),until:null,lease:null,
         ...(!next||loop ? {rows:[]} : {})},
-        $inc:{page:1,added,repeated:repeated+duplicate+(data.duplicates||0)},
-        ...(seen && !loop ? {$push:{visited:seen}} : {})};
+        $inc:{page:1,added,repeated:repeated+duplicate+(data.duplicates||0),fileRejected:corrections.length},
+        ...((seen && !loop) || corrections.length ? {$push:{
+          ...(seen && !loop ? {visited:seen} : {}),
+          ...(corrections.length ? {corrections:{$each:corrections}} : {}),
+        }} : {})};
       if(!(await Batch.updateOne(fence,update,{session})).matchedCount) throw Error("Lease lost");
     });
   } catch(error) {

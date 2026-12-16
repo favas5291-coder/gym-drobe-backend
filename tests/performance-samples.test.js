@@ -106,6 +106,11 @@ test("sustained regression routes privately, stays open without samples, verifie
       return Task.findById("vitals:mobile:LCP").lean();
     }
     await windows(at,3000);
+    const recent = await readings(at,30);
+    assert.equal(recent.releases.length,1);
+    assert.equal(recent.releases[0].release,"a".repeat(12));
+    assert.equal(recent.releases[0].mobile[0].p75,3000);
+    assert.equal(recent.releases[0].apis[0].p95,300);
     const first = await pass(at);
     assert.equal(first.owner,"Performance and speed manager");
     const note = caseNote(await Event.findOne().lean(), first);

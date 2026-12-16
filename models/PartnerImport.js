@@ -12,6 +12,10 @@ const connection = new Schema(
     name: String,
     feed: String,
     discoveredFeed: Boolean,
+    catalogueCheck: mixed,
+    lastReadable: mixed,
+    connectionTestUntil: Date,
+    recoveryVersion: Number,
     platform: String,
     brand: String,
     currency: String,
@@ -91,6 +95,7 @@ const job = new Schema(
     mode: String,
     visited: { type: [String], select: false },
     cursor: String,
+    difference: mixed,
     discoveryMethod: String,
     discoverySkipped: Number,
     discoveryReasons: mixed,
@@ -101,6 +106,9 @@ const job = new Schema(
     verifyScope: { type: String, enum: ["catalogue", "failed"] },
     issue: String,
     stage: String,
+    previewConnection: mixed,
+    schemaSample: mixed,
+    pricingFailure: String,
     methodA: { type: Number, default: newCounter },
     methodB: { type: Number, default: newCounter },
     duplicates: { type: Number, default: newCounter },
@@ -164,7 +172,9 @@ const listing = new Schema(
     overrides: mixed,
     identityKeys: [String],
     lastSeen: id,
+    importMethod: { type: String, enum: ["bulk", "page"] },
     publicationHold: Boolean,
+    reversedAt: Date,
     mrpMissing: Boolean,
     publicationState: {type:String,enum:["approval","approved","protected","excluded","blocked","published"]},
     prepared: mixed,
@@ -212,6 +222,16 @@ const audit = new Schema(
 );
 audit.index({ type: 1, createdAt: -1 });
 audit.index({ connection: 1, createdAt: -1 });
+// Each batch references audit records from one committed worker transaction.
+// Avoid retaining another copy of private product or supplier data.
+const changeBatch = new Schema({
+  connection: { type: id, required: true },
+  job: { type: id, required: true },
+  mode: String, at: Date, revision: Number,
+  added: Number, changed: Number, unchanged: Number, held: Number,
+  events: [id], undone: Date, actor: id,
+}, options);
+changeBatch.index({ connection: 1, _id: -1 });
 const reservation = new Schema(
   {
     order: { type: id, required: true },
@@ -272,4 +292,5 @@ module.exports = {
   Job: mongoose.model("PartnerImportJob", job),
   Listing: mongoose.model("PartnerListing", listing),
   Audit: mongoose.model("PartnerImportEvent", audit),
+  Batch: mongoose.model("PartnerChangeBatch", changeBatch),
 };

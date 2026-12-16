@@ -67,8 +67,15 @@ function current(row, asOf, recentApis) {
   return result;
 }
 
+let nextWindow = 0;
 async function health(asOf = new Date()) {
-  const [row, {recentApis,fieldTrends}] = await Promise.all([latest(asOf),readings(asOf,30)]);
+  const [row, {recentApis,fieldTrends,releases}] = await Promise.all([latest(asOf),readings(asOf,30)]);
+  if (production(process.env) && +asOf >= nextWindow) {
+    nextWindow = +asOf + 5 * minute;
+    console.info("Performance monitor window", JSON.stringify({
+      minutes:15, asOf, releases, checkoutPriority:require("./checkoutLoad").snapshot(),
+    }));
+  }
   const {checks:details, ...result} = current(row,asOf,recentApis);
   return { ...result, fieldTrends };
 }
@@ -104,7 +111,7 @@ async function report(asOf = new Date()) {
     check.uptimePct = totals ?
       Math.round(10000 * (totals.attempts - totals.failed) / totals.attempts) / 100 : null;
   }
-  return {...result, ...durations};
+  return {...result, ...durations, checkoutPriority:require("./checkoutLoad").snapshot()};
 }
 
 async function tick(now = new Date()) {

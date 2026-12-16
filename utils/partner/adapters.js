@@ -491,6 +491,10 @@ async function detect(source, reader = read) {
     reader,
   );
   const html = buffer.toString();
+  return detectWebsite(source, html);
+}
+function detectWebsite(source, html) {
+  require("./sourceHealth").rejectChallenge(html);
   for (const [tag] of html.matchAll(/<link\b[^>]{1,2048}>/gi)) {
     if (!/rel=["'](?:product-feed|gymdrobe-catalogue)["']/i.test(tag)) continue;
     const href = tag.match(/\bhref=["']([^"']+)["']/i)?.[1];
@@ -575,6 +579,10 @@ async function bulkPage(source, cursor, reader, etag, job, coverage) {
       if (!etag || cursor || result.etag !== etag)
         throw Error("Unexpected conditional catalogue response.");
       return { rows: [], next: null, etag, notModified: true };
+    }
+    if (HTML_TYPES.includes(result.type) || /^\s*<(?:!doctype\s+html|html|form)\b/i.test(result.buffer.subarray(0,512).toString())) {
+      require("./sourceHealth").rejectChallenge(result.buffer.toString());
+      throw Object.assign(Error("A website was returned instead of a catalogue."),{code:"HOMEPAGE"});
     }
     let data;
     try {
@@ -702,7 +710,7 @@ async function page(source, cursor, reader = read, etag, job) {
 module.exports = {
   liveProduct,
   page,
-  detect,
+  detect, detectWebsite,
   xmlTree,decodeRows,
   structured,
   shopify,

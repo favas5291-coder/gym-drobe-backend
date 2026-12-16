@@ -76,7 +76,7 @@ async function visit(browser, width, path) {
 
 async function run() {
   await mkdir(output,{recursive:true});
-  for(const path of ["/messages","/admin/operations/founder","/admin/operations/performance","/admin/partner-imports/drafts","/admin/manual-fulfilment"])
+  for(const path of ["/messages","/admin/operations/founder","/admin/operations/performance","/admin/partner-imports/drafts","/admin/partner-imports/000000000000000000000000/import-batches","/admin/manual-fulfilment"])
     await readProtected(path);
   const browser = await chromium.launch({channel:"chrome"});
   try {

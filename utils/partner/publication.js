@@ -12,13 +12,16 @@ function protectedListing(row, product, source) {
     !row.publicationHold && source?.autoPublish === true &&
     source.releaseWhenReady === true && !source.awaitingPublication &&
     !source.paused && require("./storeVisibility").authorized(source);
+  // A reviewed reversal can be selected again after a fresh check. Do not
+  // mistake an inactive editor item or a different hold for a reversal.
+  const reversal = row.reversedAt && row.publicationHold && row.publicationState === "approval";
   return Boolean(
     row.discontinued ||
     row.publicationState === "protected" ||
     row.overrides?.unpublish ||
     product?.partnerArchived ||
     (row.applied?.everPublished &&
-      !product?.isActive && !managedPreview &&
+      !product?.isActive && !managedPreview && !reversal &&
       !["blocked", "approved"].includes(row.publicationState)),
   );
 }
@@ -60,7 +63,7 @@ function decide(row, product, source, job, reason) {
 function selection(rows, keys, release) {
   const groups = { approved: [], excluded: [], waiting: [], held: [] };
   for (const row of rows) {
-    if (row.published || row.protected) continue;
+    if (row.published || row.protected || (row.reversed && !keys.has(row.key))) continue;
     if (row.publicationState === "excluded")
       groups.excluded.push(row.listingId);
     else if (keys.has(row.key)) groups.approved.push(row.listingId);

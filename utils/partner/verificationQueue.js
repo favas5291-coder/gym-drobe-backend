@@ -10,6 +10,12 @@ const { wake } = require("./queueWake");
 function classify(error) {
   const text = String(error.message || "");
   if (error.code === "SOURCE_CHANGED") return "changed";
+  if (error.code === "MRP_SOURCE") return "mrp-source";
+  if (error.code === "POLICY_DELAY") return "unreachable";
+  if (error.code === "POLICY_UNKNOWN" || /Cannot confirm website crawl permission/i.test(text)) return "policy-unknown";
+  if (error.code === "SIGN_IN" || error.httpStatus === 401) return "credentials";
+  if (error.code === "BAD_CATALOGUE") return "no-catalogue";
+  if (error.code === "HOMEPAGE" || error.html && error.httpStatus === 200) return "homepage";
   if (error.code === "ROBOTS_DENIED" || [401, 403].includes(error.httpStatus) ||
       /robots|permission|denied|forbidden|credentials|authentication|unauthori[sz]ed/i.test(text))
     return "needs-access";
@@ -22,7 +28,7 @@ function classify(error) {
   return "partial";
 }
 
-const stopped = issue => ["empty", "no-catalogue", "needs-access"].includes(issue);
+const stopped = issue => ["empty", "no-catalogue", "needs-access", "credentials", "policy-unknown", "homepage"].includes(issue);
 const retryFilter = (source, preview) => ({
   connection: source._id, open: true,
   ...(preview ? { revision: source.configurationRevision } : {}),
@@ -39,7 +45,8 @@ async function describe(source, latest) {
   return {
     pending: !!(source.verificationRequest?.after || latest?.active && latest.mode === "prepare"),
     stage: latest?.stage || (!source.platform ? "detection" : latest?.mode === "prepare" ? "verification" : "import"),
-    issue: latest?.issue || (latest?.scanError ? classify({ message: latest.scanError }) : null),
+    issue: latest?.issue === "needs-access" && /Cannot confirm website crawl permission/.test(latest.scanError||"")
+      ? "policy-unknown" : latest?.issue || (latest?.scanError ? classify({ message: latest.scanError }) : null),
     lastGood: saved?.at ? saved : null,
     retryable: failures + privateFailures,
   };
@@ -94,7 +101,7 @@ async function request(body, actor, bad, action) {
       } catch (error) {
         throw bad(error.message);
       }
-      if (next.mode !== "auto" && !current(next)) throw bad("Renew approval for this MRP source.");
+      if (automation && next.mode !== "auto" && !current(next)) throw bad("Renew approval for this MRP source.");
       if (!automation && !c.mrpDraft) next = { ...next, id: randomUUID() };
       const update = { mrpDraft: { ...next, check: "pending" } };
       if (active) update.verificationRequest = { after: active._id, revision: c.configurationRevision, actor };

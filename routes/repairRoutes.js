@@ -192,6 +192,7 @@ async function plan(req, bad, session = null) {
       excluded: row.publicationState === "excluded",
       productId: row.product?._id,
       held: !!row.publicationHold,
+      reversed: !!(row.reversedAt && row.publicationHold),
       publicationState: row.publicationState,
       protected: publication.protectedListing(row, row.product, source),
       verifiedAt: row.lastVerified,
@@ -463,6 +464,8 @@ module.exports = (r, handle, bad) => {
       }
     }),
   );
+  r.post("/repair/test-connection", handle(async req =>
+    require("../utils/partner/sourceHealth").testSaved(req.body, bad)));
   for (const action of ["verify", "prepare", "retry"]) {
     r.post("/repair/" + action, handle(async req =>
       require("../utils/partner/verificationQueue").request(req.body, req.user._id, bad, action)));
@@ -501,7 +504,7 @@ module.exports = (r, handle, bad) => {
           const picked = req.body.selected;
           const eligible = preview.rows.filter(
             (row) =>
-              !row.published &&
+              !row.published && (!row.reversed || Array.isArray(picked)) &&
               (!row.issues.length || (remaining && !picked && row.retryable)),
           );
           if (
@@ -583,6 +586,7 @@ module.exports = (r, handle, bad) => {
               {
                 $set: {
                   publicationHold: group === "excluded" || group === "held",
+                  ...(group === "approved" ? { reversedAt: null } : {}),
                   publicationState: {
                     approved: "approved",
                     waiting: "blocked",
