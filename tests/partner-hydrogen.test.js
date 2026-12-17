@@ -527,3 +527,20 @@ test("a Hydrogen product group verifies only exact complete offers and is checke
     ({ buffer: Buffer.from(address === canonical ? html : "") }));
   assert.deepEqual(prices(refreshed), Array(5).fill(undefined));
 });
+
+test("Bottom Size preserves every source variant without admitting a bundle or inferring an MRP", () => {
+  const page = (name = "Bottom Size", selected = name) => render((p) => {
+    const axis = p.options[0];
+    axis.name = name;
+    for (const o of axis.optionValues) o.firstSelectableVariant.selectedOptions[0].name = selected;
+  });
+  const row = parse(page(), url, source);
+  assert.deepEqual(row.optionNames, ["bottom size", "color"]);
+  assert.equal(row.labels.size, "Size");
+  assert.deepEqual(row.variants.map(v => [v.size, v.sku, v.availability]),
+    ["S", "M", "L", "XL", "2XL"].map(s => [s, "SKU-" + s, s !== "2XL"]));
+  assert.ok(row.variants.every(v => v.mrp == null));
+  assert.throws(() => parse(page("Bottom Size", "Size"), url, source), /variant/);
+  assert.throws(() => parse(page("T-shirt (Size)"), url, source), /axis/);
+  assert.throws(() => parse(page(), url, { ...source, repairEnabled: false }), /axis/);
+});
