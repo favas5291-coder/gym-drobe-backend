@@ -119,6 +119,28 @@ function extract(html, row, now = Date.now(), recordConflicts = false) {
       return false;
     }
   }
+  // An official JSON-LD product group can carry a PropertyValue rather
+  // than prose. Accept only a standalone declaration with explicit scope,
+  // checked by the same grammar, SKU, price and identity rules as prose.
+  function propertyCeilings(group) {
+    const prices = [];
+    for (const prop of [group.additionalProperty].flat()) {
+      if (!type(prop, "PropertyValue") || typeof prop.name !== "string" ||
+          !["string", "number"].includes(typeof prop.value) ||
+          !/\ball\b/i.test(prop.name) ||
+          /[<>&]/.test(String(prop.value)) || /[<>]/.test(prop.name) ||
+          Object.keys(prop).some(k =>
+            !["@type","name","value","priceCurrency","currency","unitText"].includes(k))) continue;
+      const currencies = [prop.priceCurrency, prop.currency, prop.unitText].filter(code => code != null);
+      if (currencies.some(code => code !== "INR")) continue;
+      const value = String(prop.value).trim();
+      const unit = currencies.length && /^\d/.test(value) ? "INR " : "";
+      const line = prop.name.trim().replaceAll("&", "&amp;") + ": " + unit + value;
+      const ceiling = sharedProductPrice(row, line);
+      if (ceiling) prices.push(ceiling);
+    }
+    return prices;
+  }
   function groupCeiling(group, ids) {
     if (group.hasVariant.length !== row.variants.length ||
         !row.variants.every(v => ids.has(String(v.id))) ||
@@ -128,7 +150,8 @@ function extract(html, row, now = Date.now(), recordConflicts = false) {
         [group.currency, group.currencyCode, group.currency_code, group.priceCurrency, group.price_currency]
           .some(code => code != null && code !== "INR")) return;
     try {
-      const ceiling = sharedProductPrice(row, group.description);
+      const declarations = propertyCeilings(group);
+      const ceiling = sharedProductPrice(row, group.description) || declarations[0];
       if (!ceiling) return;
       if (group.hasVariant.some(v => v.eligibleCustomerType || v.eligibleQuantity ||
           v.validThrough || v.validFrom || v.priceValidUntil)) return;
@@ -138,6 +161,7 @@ function extract(html, row, now = Date.now(), recordConflicts = false) {
       // A bare value on a group could just be the default selection. Never
       // use it to grant a sale, but do flag a conflicting explicit ceiling.
       if ((sharedPrice && sharedPrice !== ceiling) ||
+          declarations.some(other => other !== ceiling) ||
           amounts(group).some(other => amount(other) !== ceiling)) groupConflict = true;
       sharedPrice = ceiling;
     } catch (error) {

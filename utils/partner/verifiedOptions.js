@@ -57,13 +57,18 @@ function coversSelection(product, live, source, items) {
   if (!canSplit(source) || product.marketplaceAccount || !product.variantPrices?.length ||
       !items?.length || product.stock !== 0 || live.stock !== 0 ||
       product.variantPrices.length !== product.availabilityOptions?.length ||
-      product.variantPrices.length > live.variantPrices.length ||
       live.availabilityOptions?.length !== live.variantPrices.length) return false;
   const published = new Map(product.variantPrices.map(v => [key(v), v]));
-  const slots = new Set(product.availabilityOptions.map(key));
+  const slots = new Map(product.availabilityOptions.map(v => [key(v), v]));
   const now = new Map(live.variantPrices.map(v => [key(v), v]));
   if (published.size !== product.variantPrices.length || now.size !== live.variantPrices.length ||
-      !product.variantPrices.every(v => verified(v) && slots.has(key(v)) && now.has(key(v)))) return false;
+      !product.variantPrices.every(v => verified(v) && slots.has(key(v)))) return false;
+  // Supplier catalogues can retire an unselected option between checks.
+  // Keep committed tuples protected for cancellations. Every ordered
+  // option still needs a live match, including its exact ID and SKU at checkout.
+  for (const [tuple, slot] of slots) {
+    if (slot.available && slot.remaining === 0 && !now.has(tuple)) return false;
+  }
   return items.every(item => {
     const tuple = key({ size: item.selectedSize, color: item.selectedColor });
     const before = published.get(tuple), current = now.get(tuple);

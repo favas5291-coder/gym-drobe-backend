@@ -103,8 +103,10 @@ function declaration(html) {
 // option axes. Equal selling prices and a product-level list price cannot
 // substitute for this declaration. Manufacturer panels and official
 // catalogue descriptions use exactly the same vocabulary.
-const allOptions = new RegExp("^" + maximum.source +
-  " (?:for all ([a-z &]+)|\\(all ([a-z &]+)\\)) *[:–-] *(?=₹|INR|Rs\\.?)", "i");
+const optionalTax = "(?: " + qualifier + ")?";
+const allOptions = new RegExp("^" + maximum.source + optionalTax +
+  " (?:for all ([a-z &]+?)|\\(all ([a-z &]+)\\))" + optionalTax +
+  " *[:–-] *(?=₹|INR|Rs\\.?)", "iu");
 function sharedDeclaration(line, axes) {
   if (!Array.isArray(axes) || !axes.length || line.length > 200 || /[<>]/.test(line) ||
       !axes.every(axis => typeof axis === "string" && axis.trim())) return;

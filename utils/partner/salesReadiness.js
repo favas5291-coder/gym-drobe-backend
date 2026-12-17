@@ -52,6 +52,7 @@ function start(source, asOf = new Date()) {
   const summary = {
     asOf: asOf.toISOString(), visible: 0, shoppable: 0, paused: 0,
     inStockRestricted: 0, soldOut: 0, missingProducts: 0, missingVariants: 0,
+    comparisonCandidates: 0, stockedMissing: 0,
     verifiedVariants: 0, totalVariants: 0, shoppableVariants: 0,
     pageOutcomes: { missing: 0, failed: 0, evidence: 0, conflict: 0, unrecorded: 0 },
     autoRelease: !source.paused && !source.awaitingPublication &&
@@ -73,9 +74,16 @@ function start(source, asOf = new Date()) {
     if (total) {
       if (applied) {
         verified = applied.verified;
+        if (summary.comparisonCandidates !== null) {
+          summary.comparisonCandidates = Number.isInteger(applied.comparisonCandidates)
+            ? summary.comparisonCandidates + applied.comparisonCandidates : null;
+          summary.stockedMissing = Number.isInteger(applied.stockedMissing)
+            ? summary.stockedMissing + applied.stockedMissing : null;
+        }
         if (applied.needsReview) issues.add("Check conflicting or invalid price evidence");
       } else {
         try {
+          summary.comparisonCandidates = summary.stockedMissing = null;
           const item = mrp.resolve(raw, source, +asOf);
           verified = (item.variants || [item]).filter(v => v.mrp > 0).length;
         } catch {

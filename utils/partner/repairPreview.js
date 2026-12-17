@@ -121,6 +121,7 @@ function liveStatus(row, raw, result, applied, ready, failed) {
   const open = orderable(product);
   const activeOptions = saved?.variants || (saved ? [saved] : []);
   const checked = new Set();
+  let comparisonCandidates = 0, stockedMissing = 0;
   for (const [i, option] of activeOptions.entries()) {
     const reasons = new Set(base);
     const proof = actual[i];
@@ -129,6 +130,11 @@ function liveStatus(row, raw, result, applied, ready, failed) {
     const field = store.get(id);
     const slot = slots.get(id);
     const stock = observation(option);
+    if (applied.mrpRequired && proof.verificationStatus === "missing") {
+      if (stock === "available") stockedMissing++;
+      const comparison = rupees(option.compareAtPrice ?? option.compare_at_price);
+      if (comparison && comparison > 0) comparisonCandidates++;
+    }
     if (stock === "sold") reasons.add("Sold out at brand");
     else if (stock !== "available") reasons.add(stock === "unknown" ? "Stock unknown" : "Deferred stock");
     if (option.deliveryAvailable === false || option.publicationRestricted || option.discontinued)
@@ -159,7 +165,7 @@ function liveStatus(row, raw, result, applied, ready, failed) {
   });
   result.shoppableVariants = checked.size;
   return {
-    shoppable: checked.size,
+    shoppable: checked.size, comparisonCandidates, stockedMissing,
     verified: actual.filter(proof => proof.verificationStatus === "verified").length,
     needsReview: actual.some(proof => ["review", "conflict"].includes(proof.verificationStatus)),
   };

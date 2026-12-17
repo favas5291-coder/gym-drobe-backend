@@ -197,14 +197,20 @@ function decode(buffer, type) {
 }
 const text = (v) => String(v ?? "").trim();
 const fields = ["variant", "sku", "barcode", "product", "url"];
+// An approved brand feed can expressly attest a single amount for the
+// whole product. Do not recognize this header in generic product metadata
+// or turn a supplier's variant row into a broader product declaration.
+const collective = key("MRP for all variants (INR)");
+const productColumns = new Set(["productid", "url", "currency", collective]);
 function normalize(record, origin, isolatePriceErrors = false, platform) {
   const row = Object.create(null);
   for (const [k, v] of Object.entries(record)) {
     if (Object.hasOwn(row, key(k))) throw Error("Duplicate price list column.");
     row[key(k)] = v;
   }
+  const shared = Object.hasOwn(row, collective);
   const values = Object.keys(row)
-    .filter((k) => k === "verifiedmrp" || isMrpField(k))
+    .filter((k) => k === collective || k === "verifiedmrp" || isMrpField(k))
     .map((k) => row[k])
     .filter((v) => text(v));
   if (!values.length) return null;
@@ -261,6 +267,12 @@ function normalize(record, origin, isolatePriceErrors = false, platform) {
     throw Error("Use stable supplier identifiers.");
   try {
     if (invalidLink) throw Error("Check supplier variant URL and market.");
+    if (shared && (
+      primary !== "product" || !text(row.productid) || !text(row[collective]) ||
+      row.currency !== "INR" || Object.keys(row).some(k => !productColumns.has(k)) ||
+      !["number", "string"].includes(typeof row[collective]) ||
+      (shopify && !/^[1-9][0-9]*$/.test(info.product))
+    )) throw Error("Use the complete product-wide INR template without option restrictions.");
     if (
       ["product", "url"].includes(primary) &&
       [
