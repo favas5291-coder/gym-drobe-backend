@@ -309,7 +309,7 @@ async function reserve(attempt, policy, input, quote) {
     const today = day();
     // Serialize spending across workers, risk policy changes and cancellations.
     const enabled = await Control.updateOne(
-      { _id: "global", paused: false },
+      { _id: "global", paused: false, automation: { $ne: false } },
       { $inc: { fence: 1 } },
       { session },
     );
@@ -447,7 +447,7 @@ async function tick() {
   // If the server switch is turned off before a policy is disabled, safely
   // hand the eligible backlog to manual review. The versioned claim prevents
   // these lines being silently purchased when the switch is turned back on.
-  if (!control.paused) {
+  if (control.automation !== false && !control.paused) {
     const policies = await Policy.find({ enabled: true }).lean();
     if (policies.length) {
       const enabled = new Map(policies.map((p) => [String(p._id), p]));

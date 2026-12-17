@@ -1,4 +1,5 @@
 "use strict";
+const automation = require("../operations/automation");
 const { tick } = require("./worker");
 const { reconcile } = require("./reservations");
 const { listen } = require("./queueWake");
@@ -93,7 +94,7 @@ async function auditSources(stopping) {
         priorConnectionError, stage:recent?.stage, issue:recent?.issue || require("./discoveryReport").problem(c.lastError),
         methodA:recent?.methodA, methodB:recent?.methodB, recovered:recent?.recovered, duplicates:recent?.duplicates
       }));
-      if (!stopping()) await require("./sourceHealth").recover(c,recent)
+      if (!stopping()) if (automation.enabled(await automation.read(), "catalogue")) await require("./sourceHealth").recover(c,recent)
         .catch(()=>console.warn("Catalogue access reassessment deferred."));
       continue;
     }
@@ -254,7 +255,9 @@ function startPartnerWorker() {
 
   async function consume(role) {
     try {
-      const worked = await tick(undefined, role);
+      const state = await automation.read();
+      if (!automation.enabled(state, "catalogue")) return false;
+      const worked = await tick(undefined, role, state);
       await pulse(role, worked);
       return worked;
     } catch (error) {
@@ -281,7 +284,10 @@ function startPartnerWorker() {
     // still be able to start its verification. This lane does no DB work
     // in the ordinary idle or single-reader case.
     const reserve = startLane(() => activeReaders() >= 2 && readPage(inventory, true), 1800, "Inventory check deferred.", 2500);
-    const drafts = startLane(() => readPage(() => require("./privateCatalogue").tick(), "draft"),
+    const drafts = startLane(() => readPage(async () => {
+      const state = await automation.read();
+      return automation.enabled(state, "drafts") && require("./privateCatalogue").tick(undefined, state);
+    }, "draft"),
       15000, "Private catalogue check deferred.", 1500);
     if (client && process.env.PARTNER_IMPORT_EMBEDDED !== "true") {
       lanes.push(startLane(load.sampleRemote, 30000, "Checkout priority sample unavailable."));
@@ -294,12 +300,12 @@ function startPartnerWorker() {
     });
     lanes.push(
       primary, secondary, reserve, pricing, drafts,
-      startLane(digest, 300000, "Inventory digest unavailable."),
+      startLane(async () => automation.enabled(await automation.read(), "outreach") && digest(), 300000, "Inventory digest unavailable."),
       startLane(async () => {
         console.info("Catalogue managers", JSON.stringify(await overview()));
       }, 300000, "Catalogue overview deferred.", 15000),
       startLane(async () => {
-        await require("./health").checkPhoto();
+        if (automation.enabled(await automation.read(), "catalogue")) await require("./health").checkPhoto();
       }, 30000, "Gallery check deferred.", 5000),
     );
     audit = auditSources(() => stopped).catch(() => console.warn("Catalogue audit deferred."));

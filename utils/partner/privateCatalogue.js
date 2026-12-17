@@ -32,11 +32,12 @@ function allowed(raw, keys) {
 const labelFields = ["ingredients","servings","servingSize","allergens","warnings",
   "nutritionPerServing","nutritionPer100g","usage","storage","manufacturer","importer",
   "weight","weightUnit","shippingWeight","pack","warranty",
+  "countryOfOrigin","packageContents","modelNumber","styleCode","shelfLife","batchNumber","expiryDate","bestBefore",
   "material","fit","dimensions","care","sizeGuide","returnPolicy"];
 function facts(raw, origin) {
   const url = address(raw.url, origin);
   if (url === origin + "/" || !plain(raw.name)) throw Error("Identify the actual product.");
-  const info = allowed(raw, ["name","category","brand","gender","currency","unsupported",...labelFields]);
+  const info = allowed(raw, ["name","category","brand","gender","currency","unsupported","flavour","flavor",...labelFields]);
   const variants = raw.variants?.length ? raw.variants : [{...raw,id:raw.variantId}];
   if (!Array.isArray(variants) || variants.length > 1000) throw Error("Invalid choices");
   const options = variants.map(v => {
@@ -127,7 +128,7 @@ function failure(error, attempt) {
   }
   return {status:"blocked",notice:"Scan incomplete. Check the page or supply a catalogue feed."};
 }
-async function tick(reader = read) {
+async function tick(reader = read, state) {
   const now = new Date(), lease = randomUUID();
   const batch = await Batch.findOneAndUpdate({status:{$in:active},due:{$lte:now},
     $or:[{until:null},{until:{$lte:now}}]},
@@ -164,6 +165,7 @@ async function tick(reader = read) {
     }
     const observedAt=new Date();
     await mongoose.connection.transaction(async session=>{
+      await require("../operations/automation").checkpoint("drafts",state,session);
       if(!await Batch.exists({...fence,until:{$gt:new Date()}}).session(session)) throw Error("Lease lost");
       const ids = [...options.values()].map(i=>i.externalId).filter(Boolean);
       const old = await Draft.find({batch:batch._id,$or:[{url:{$in:[...options.keys()]}},{externalId:{$in:ids}}]})
@@ -206,6 +208,10 @@ async function tick(reader = read) {
       if(!(await Batch.updateOne(fence,update,{session})).matchedCount) throw Error("Lease lost");
     });
   } catch(error) {
+    if (error.code === "OWNER_PAUSED") {
+      await Batch.updateOne(fence, { $set: { lease:null, until:null, due:new Date() } });
+      return false;
+    }
     const update=failure(error,batch.attempts+1);
     await Batch.updateOne(fence,{$set:{...update,lease:null,until:null,...(update.status==="blocked"?{rows:[]}: {})},$inc:{attempts:1}});
   } finally { clearInterval(heartbeat); }
