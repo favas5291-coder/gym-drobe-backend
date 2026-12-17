@@ -7,7 +7,7 @@ const { gtins, conflictingGtin } = require("./mrpIdentity");
 const day = 86400000;
 // Revisit negative observations once for explicit all-variant declarations
 // and T4S details. Existing check budgets and retry windows still apply.
-const manufacturerRevision = 2;
+const manufacturerRevision = 3;
 
 // Bind evidence to the same public item, variant, SKU, option and selling
 // price across syncs. Supplier stock changes and reordering the same options

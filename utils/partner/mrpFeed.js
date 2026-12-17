@@ -268,7 +268,7 @@ function normalize(record, origin, isolatePriceErrors = false, platform) {
   try {
     if (invalidLink) throw Error("Check supplier variant URL and market.");
     if (shared && (
-      primary !== "product" || !text(row.productid) || !text(row[collective]) ||
+      primary !== "product" || !text(row.productid) || !info.url || !text(row[collective]) ||
       row.currency !== "INR" || Object.keys(row).some(k => !productColumns.has(k)) ||
       !["number", "string"].includes(typeof row[collective]) ||
       (shopify && !/^[1-9][0-9]*$/.test(info.product))

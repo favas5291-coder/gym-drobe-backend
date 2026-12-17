@@ -151,7 +151,7 @@ test("child offers must match the exact option and expire at the first deadline"
 test("recheck older negative coverage once, keep live evidence and respect retry windows", async () => {
   const row = product();
   const old = extract("", row);
-  old.manufacturerRevision = 1;
+  old.manufacturerRevision = 2;
   let calls = 0;
   const read = async (_source, url) => {
     if (url.endsWith("robots.txt")) return { buffer: Buffer.from("User-agent: *\nAllow: /") };
@@ -166,7 +166,7 @@ test("recheck older negative coverage once, keep live evidence and respect retry
   await refresh(row, old);
   assert.equal(calls, 1);
   assert.equal(row.pageMrp.version, 2);
-  assert.equal(row.pageMrp.manufacturerRevision, 2);
+  assert.equal(row.pageMrp.manufacturerRevision, 3);
   assert.deepEqual(row.pageMrp.values, values);
   delete row.pageMrp.manufacturerRevision;
   await refresh(product(), row.pageMrp);

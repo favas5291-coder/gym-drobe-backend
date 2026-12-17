@@ -44,7 +44,7 @@ test("supplier-wide INR template accepts partial sheets and binds to product, po
 
 test("broad declaration cannot silently wrap a variant, conditions, another currency or a comparison price", () => {
   for (const patch of [
-    {SKU:"SHIRT-S"},{Colour:"Black"},{Size:"S"},{URL:product.url+"?variant=11"},
+    {URL:""},{URL:undefined},{SKU:"SHIRT-S"},{Colour:"Black"},{Size:"S"},{URL:product.url+"?variant=11"},
     {Except:"M"},{Expiry:"expired"},{Currency:"USD"},{Currency:undefined},
     {"Product ID":""},{"Product ID":"p_0"},{MRP:1099},{[heading]:{amount:1099}},
     {[heading]:"1099 for S"},{[heading]:"0"},
