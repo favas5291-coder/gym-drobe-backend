@@ -423,7 +423,8 @@ async function liveProduct(source, listing, reader = read, discovery = false) {
           ])
         ).buffer.toString(),
       );
-      if (!Array.isArray(ajax?.variants) || ajax.id !== product.id || ajax.requires_selling_plan)
+      if (!Array.isArray(ajax?.variants) || ajax.id !== product.id || ajax.requires_selling_plan ||
+          restrictedPrice(ajax) || ajax.quantity_rule?.max === 0)
         throw Error("Cannot verify this product.");
       const byId = new Map(ajax.variants.map((v) => [v.id, v]));
       if (byId.size !== ajax.variants.length)
@@ -450,13 +451,17 @@ async function liveProduct(source, listing, reader = read, discovery = false) {
           source.currency !== "INR" ||
           live.price !==
             require("./pricing").hundredths(v.sourcePrice, "price", 1e10) ||
-          live.requires_selling_plan ||
-          live.quantity_rule?.min > 1 ||
-          live.quantity_rule?.increment > 1 ||
           live.quantity_rule?.max === 0 ||
           typeof live.available !== "boolean"
         )
           throw Error("Cannot verify this offer.");
+        // Ajax can impose conditions absent from the catalogue. Preserve
+        // either source's restriction for the split publisher and checkout.
+        if (live.requires_selling_plan || restrictedPrice(live) || live.quantity_rule?.min > 1) {
+          if (!source.mrpRequired || !require("./verifiedOptions").canSplit(source))
+            throw Error("Cannot verify this offer.");
+          v.conditionalPrice = true;
+        }
         applyAjaxComparison(source, product, v, ajax, live);
         const restriction = require("./deferredStock").guard({ ...original, ...live }, ajax);
         Object.assign(v, restriction);

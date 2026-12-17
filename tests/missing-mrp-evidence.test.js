@@ -213,3 +213,17 @@ test("simple non-Shopify products keep their exact parent identifier and empty v
   const price = feed.normalize({ ...record, MRP: "999" }, brand.origin, false, brand.platform);
   assert.equal(feed.match(feed.index([price]), item, item, brand.origin, brand.platform), 999);
 });
+
+test("shared request is blank, round-trips and excludes partly priced and ambiguous listings", async () => {
+  const data = await create(source, [listing]);
+  assert.equal(data.groupRequest.count, 1);
+  const [record] = decode(data.groupRequest.csv);
+  assert.equal(record["MRP for all variants (INR)"], "");
+  assert.equal(feed.normalize(record, source.origin, false, source.platform), null);
+  const approved = feed.normalize({...record, "MRP for all variants (INR)": "1599"}, source.origin, false, source.platform);
+  for (const v of raw.variants)
+    assert.equal(feed.match(feed.index([approved]), raw, v, source.origin, source.platform), 1599);
+  assert.equal((await create({...source, verifiedMrps:{v_100:1399}},[listing])).groupRequest, undefined);
+  assert.equal((await create(source,[listing,listing])).groupRequest, undefined);
+  assert.equal((await create(source,[{...listing, source:{...raw, variants:raw.variants.slice(0,1)}}])).groupRequest, undefined);
+});

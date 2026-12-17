@@ -106,7 +106,7 @@ test("current orderability follows saved identities, failures, holds and ledger,
   proposed.variants.reverse();
   const result = { variants: preview(proposed, { ...saved, verifiedMrps: { p_191: 2299 } }), published: true };
   const read = failure => projection.liveStatus(row, proposed, result, applied, true, failure);
-  assert.deepEqual(read(), { verified: 2, shoppable: 2, needsReview: false });
+  assert.deepEqual(read(), { comparisonCandidates: 2, stockedMissing: 2, verified: 2, shoppable: 2, needsReview: false });
   assert.deepEqual(result.variants.map(v => v.shoppable), [false, false, true, true]);
   assert.ok(result.variants[0].blockers.includes("Verified MRP needed"));
   row.product.availabilityOptions[0].remaining = 0;

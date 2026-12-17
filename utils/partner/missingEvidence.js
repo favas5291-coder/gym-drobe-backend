@@ -23,6 +23,7 @@ function packet(source, rows, { excluded = 0, incomplete = 0, barcodes = false }
     "Colour", "Size", "URL", ...(includeBarcode ? ["Barcode"] : []), "Currency", "MRP",
   ];
   const lines = [];
+  const shared = [];
   const warnings = [];
   let products = 0, missingLinks = 0, omittedBarcodes = 0;
   for (const product of rows) {
@@ -46,7 +47,12 @@ function packet(source, rows, { excluded = 0, incomplete = 0, barcodes = false }
       ]);
       if (lines.length > 50000) throw tooLarge();
     }
-    if (lines.length > before) products++;
+    const added = lines.length - before;
+    if (added) products++;
+    if (added > 1 && added === product.expectedOptions && product.url &&
+        /^p_[A-Za-z0-9_:/-]{1,180}$/.test(product.key)) {
+      shared.push([product.key, product.url, "INR", ""]);
+    }
   }
 
   const csv = Papa.unparse([headings, ...lines], { newline: "\r\n" });
@@ -87,7 +93,18 @@ function packet(source, rows, { excluded = 0, incomplete = 0, barcodes = false }
     "Thank you,",
     "GymDrobe",
   ].join("\n") : "";
+  // This form requires an explicit all-option declaration. Never
+  // prefill it with a comparison price, or borrow one size's MRP.
+  let groupRequest;
+  if (shared.length && !incomplete) {
+    const text = Papa.unparse([["Product ID", "URL", "Currency", "MRP for all variants (INR)"], ...shared],
+      { newline: "\r\n" });
+    if (Buffer.byteLength(text) <= 5000000) {
+      groupRequest = { count: shared.length, csv: text };
+    }
+  }
   return {
+    ...(groupRequest ? { groupRequest } : {}),
     filename: "gymdrobe-" + String(source._id) + "-missing-mrp.csv",
     csv, draft, count: lines.length, products, excluded, warnings,
   };

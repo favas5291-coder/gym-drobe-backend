@@ -180,6 +180,10 @@ async function missing(source, listings, report) {
     if (variants.length)
       rows.push({
         key,
+        // Never offer a shared declaration for an incomplete or partly
+        // priced product. Recheck the count after removing duplicate IDs.
+        ...(report && Array.isArray(raw.variants) && raw.variants.length > 1 &&
+          raw.id != null && !conflicts.size ? { expectedOptions: raw.variants.length } : {}),
         name: clean(raw.name),
         url: report ? evidenceLink(listing, raw, source) : link(listing.canonical || raw.url, source),
         image: link(raw.images?.[0] || raw.image, source, true),

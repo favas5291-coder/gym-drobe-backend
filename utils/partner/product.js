@@ -1,5 +1,5 @@
 "use strict";
-const { offerQuote } = require("./pricing");
+const { offerQuote, restrictedPrice } = require("./pricing");
 const { secureUrl } = require("./access");
 const { listingCopy } = require("./listingCopy");
 function plain(value, max = 200) {
@@ -167,11 +167,17 @@ function normalized(raw, source, overrides = {}, { preview = false, isolateCeili
     } catch (error) {
       // Preserve the exact slot for inventory reconciliation but never give
       // it a price. Callers must prove a separately covered subset or abort.
-      if (!split || !status || !/exceeds (?:the supplied )?MRP/i.test(error.message)) throw error;
+      // A member-only price for one size cannot become a public quote,
+      // even when the supplier has declared a valid MRP for that size.
+      // A product-wide condition still blocks the whole product.
+      const optionOnly = error.code === "CONDITIONAL_PRICE" && !restrictedPrice(raw);
+      if (!split || !status || (!optionOnly && !/exceeds (?:the supplied )?MRP/i.test(error.message)))
+        throw error;
       withheld = error;
     }
     pricingDetails.push(amount ? { size, color, ...amount } :
-      { size, color, hold: "Selling price exceeds MRP" });
+      { size, color, hold: withheld.code === "CONDITIONAL_PRICE"
+        ? "Unconditional price needed" : "Selling price exceeds MRP" });
     const deal = amount && comparison(raw, v, source, amount.sellingPaise);
     variantPrices.push({
       ...(deal ? { comparison: deal } : {}),

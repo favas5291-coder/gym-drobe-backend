@@ -392,3 +392,59 @@ test("mixed source amounts with one below-ceiling sibling charge the exact appro
   product.availabilityOptions[2].size = "XL";
   await assert.rejects(check(l), recheck);
 });
+
+test("a restricted Shopify offer stays excluded without withdrawing verified siblings", async t => {
+  const { source, product, listing, physical, ajax, line, check } = fixture(t);
+  const { verifiedOptions } = require("../utils/partner/verifiedOptions");
+  Object.assign(source, {
+    syncStock: true, syncPrice: true, autoPublish: true, releaseWhenReady: true,
+    cataloguePermission: { origin: source.origin, supplier: source.supplier, showPending: true, approvedAt: new Date() },
+  });
+  const l = line("L"), xl = line("XL");
+  for (const term of [{membersOnly:true}, {requiresCoupon:true}, {requires_selling_plan:true},
+      {quantity_rule:{min:2}}, {quantity_rule:{increment:2}}]) {
+    const original = ajax.variants[3];
+    ajax.variants[3] = {...original, ...term};
+    assert.equal((await check(l)).get(l).variantId,"43");
+    await assert.rejects(check(xl), recheck);
+    await assert.rejects(check(l,xl), recheck);
+    ajax.variants[3] = original;
+  }
+  ajax.membersOnly = true;
+  await assert.rejects(check(l), recheck);
+  delete ajax.membersOnly;
+  physical.variants[3].membersOnly = true;
+  listing.source.variants[3].conditionalPrice = true;
+  const raw = listing.source;
+  const {fields, pricingDetails} = normalized(raw, source, {}, {isolateCeilings:true});
+  assert.equal(pricingDetails[3].hold, "Unconditional price needed");
+  assert.equal(fields.variantPrices[3].customerUnitAmount, null);
+  const subset = verifiedOptions(fields,source,raw);
+  assert.deepEqual(subset.sizes, ["S","M","L"]);
+  Object.assign(product, subset);
+  assert.equal((await check(l)).get(l).variantId,"43");
+  await assert.rejects(check(xl),recheck);
+  assert.throws(()=>normalized(raw,source),{code:"CONDITIONAL_PRICE"});
+  assert.throws(()=>normalized({...raw,membersOnly:true},source,{}, {isolateCeilings:true}),{code:"CONDITIONAL_PRICE"});
+  assert.throws(()=>normalized(raw,{...source,paused:true},{}, {isolateCeilings:true}),{code:"CONDITIONAL_PRICE"});
+});
+
+test("a missing uncommitted sibling does not block a still-verified exact variant during partial refresh", async t => {
+  const { source, product, physical, ajax, line, check } = fixture(t);
+  Object.assign(source, {
+    syncStock: true, syncPrice: true, autoPublish: true, releaseWhenReady: true,
+    cataloguePermission: { origin: source.origin, supplier: source.supplier, showPending: true, approvedAt: new Date() },
+    verifiedMrps: {v_43:999},
+  });
+  physical.variants.pop();
+  ajax.variants.pop();
+  const l=line("L");
+  assert.equal((await check(l)).get(l).variantId,"43");
+  await assert.rejects(check(line("XL")), recheck);
+  await assert.rejects(check(l,line("XL")), recheck);
+  product.availabilityOptions[3].remaining = 0;
+  await assert.rejects(check(l),recheck);
+  product.availabilityOptions[3].remaining = 1;
+  physical.variants[2].sku = ajax.variants[2].sku = "swapped";
+  await assert.rejects(check(l),recheck);
+});
