@@ -12,6 +12,9 @@ const names = {
   "nutrition per 100 g":"nutritionPer100g", "nutrition per 100g":"nutritionPer100g",
   "net weight unit":"weightUnit", "pack count":"pack", "shipping weight":"shippingWeight",
   "usage instructions":"usage", usage:"usage", storage:"storage", "storage instructions":"storage",
+  "country of origin":"countryOfOrigin", "package contents":"packageContents",
+  "model number":"modelNumber", "style code":"styleCode", "shelf life":"shelfLife",
+  "batch number":"batchNumber", "expiry date":"expiryDate", "best before":"bestBefore",
   manufacturer:"manufacturer", importer:"importer", warranty:"warranty",
 };
 function scalar(v) {
@@ -19,7 +22,7 @@ function scalar(v) {
   if (typeof v === "number" && Number.isFinite(v)) return String(v);
   return "";
 }
-function facts(record) {
+function facts(record, extra = []) {
   const result = {}, conflicts = new Set();
   function put(label, value) {
     const name = scalar(label).toLowerCase().replaceAll("_"," ");
@@ -32,12 +35,20 @@ function facts(record) {
       conflicts.add(key);
     } else result[key] = text;
   }
-  for (const field of ["material","fit","dimensions","ingredients","servings","allergens","warnings","care_instructions","return_policy",
+  for (const field of ["country_of_origin","package_contents","model_number","style_code",
+    "shelf_life","batch_number","expiry_date","best_before","fabric","size_guide","size_chart",
+    "flavour","flavor","pack_size","care","material","fit","dimensions","ingredients","servings","allergens","warnings","care_instructions","return_policy",
     "serving_size","servings_per_pack","nutrition_per_serving","nutrition_per_100g","net_weight","net_weight_unit",
     "pack_count","shipping_weight","usage","usage_instructions","storage","storage_instructions","manufacturer","importer","warranty"]) {
     put(field,record[field]);
     const camel=field.replace(/_([a-z0-9])/g, (_,letter)=>letter.toUpperCase());
     if (camel !== field) put(field,record[camel]);
+  }
+  // Only collect recognised scalar labels. Supplier attributes, including
+  // price comparisons, never become MRP declarations via this path.
+  for (const field of [record.metafields?.nodes ?? record.metafields, record.attributes, extra]) {
+    if (!Array.isArray(field)) continue;
+    for (const item of field.slice(0,50)) put(item?.key ?? item?.name, item?.value);
   }
   if (record.additionalProperty) for (const item of [].concat(record.additionalProperty).slice(0,50))
     put(item?.name,item?.value);

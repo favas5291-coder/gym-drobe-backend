@@ -732,7 +732,8 @@ async function failedOnly(source, job, data) {
   data.rows = data.rows.filter((_, i) => failures.has(ids[i]));
   delete data.total;
 }
-async function processJob(job, reader, role) {
+const automation = require("../operations/automation");
+async function processJob(job, reader, role, state) {
   const source = await Connection.findById(job.connection).select(
     "+credential",
   );
@@ -930,6 +931,7 @@ async function processJob(job, reader, role) {
     const raw = rows[0];
     try {
       await mongoose.connection.transaction(async (session) => {
+        await automation.checkpoint("catalogue", state, session);
         const locked = await Job.findOne({ ...fence(job), offset: i })
           .select("-staged -visited")
           .session(session);
@@ -995,7 +997,7 @@ async function processJob(job, reader, role) {
       if (
         error.errorLabels?.length ||
         error.name === "MongoServerSelectionError" ||
-        error.code === "SOURCE_CHANGED" || error.message === "Lease expired."
+        error.code === "OWNER_PAUSED" || error.code === "SOURCE_CHANGED" || error.message === "Lease expired."
       )
         throw error;
       if (end > i + 1) {
@@ -1004,6 +1006,7 @@ async function processJob(job, reader, role) {
         return processRange(middle, end);
       }
       await mongoose.connection.transaction(async (session) => {
+        await automation.checkpoint("catalogue", state, session);
         // Invalid nested metadata cannot be allowed to break the error handler
         // and restart the same malformed row forever.
         const scalar = (v) => typeof v === "string" || Number.isSafeInteger(v);
@@ -1059,7 +1062,8 @@ async function processJob(job, reader, role) {
           .digest("hex");
         const previous = await Failure.findOneAndUpdate(
           { connection: source._id, identity },
-          { $set: { message, digest, open: true, job: job._id } },
+          { $set: { message, digest, open: true, job: job._id,
+            identityReview: require("./identityReview").capture(error, raw, source) } },
           { session, upsert: true, returnDocument: "before" },
         );
         if (!previous?.open || previous.digest !== digest)
@@ -1128,6 +1132,7 @@ async function processJob(job, reader, role) {
     current.mrpMissing ? "missing-mrp" : null;
   let scanFinishedAt;
   const committed = await mongoose.connection.transaction(async (session) => {
+    await automation.checkpoint("catalogue", state, session);
     const catalogue = ["publish","import","activate"].includes(current.mode)
       ? await require("./publication").snapshot(source._id, session)
       : null;
@@ -1316,6 +1321,8 @@ async function processJob(job, reader, role) {
         "Inventory check finished",
         JSON.stringify({
           partial,
+          sourceKey: require("./discoveryReport").key(source._id),
+          failedIdentityRows: (current.issues || []).filter(m => /SKU reused|Conflicting source identity/i.test(m)).length,
           inspectedProducts: measured.inspectedProducts,
           inspectedVariants: measured.inspectedVariants,
           inspectionErrors: current.inspectionErrors,
@@ -1349,7 +1356,7 @@ async function processJob(job, reader, role) {
 // the second variant request even starts. Keep ownership while reading, with
 // a hard stop so a hung request is still recoverable. Never renew a retired,
 // replaced, paused, or expired lease. Staging uses the same fence.
-async function readWithLease(job, reader) {
+async function readWithLease(job, reader, state) {
   const deadline = Date.now() + 180000;
   let timer, renewal, stopped = false;
   function schedule() {
@@ -1369,7 +1376,7 @@ async function readWithLease(job, reader) {
   }
   schedule();
   try {
-    await processJob(job, reader, "inventory");
+    await processJob(job, reader, "inventory", state);
   } finally {
     stopped = true;
     clearTimeout(timer);
@@ -1378,7 +1385,7 @@ async function readWithLease(job, reader) {
 }
 // Production uses independent polling loops. The combined mode also supports
 // deterministic one-page CLI runs without changing lease/transaction rules.
-async function tick(reader, role = "combined") {
+async function tick(reader, role = "combined", state) {
   const now = new Date();
   if (role !== "pricing") {
     await verification.resume();
@@ -1425,10 +1432,14 @@ async function tick(reader, role = "combined") {
   );
   if (!job) return false;
   try {
-    if (role === "inventory") await readWithLease(job, reader);
-    else await processJob(job, reader, role);
+    if (role === "inventory") await readWithLease(job, reader, state);
+    else await processJob(job, reader, role, state);
   } catch (e) {
     await mongoose.connection.transaction(async (session) => {
+      if (e.code === "OWNER_PAUSED") {
+        await Job.updateOne(fence(job), { $set: { status: "queued", lease: null, leaseUntil: null, due: new Date() } }, { session });
+        return;
+      }
       const held = await Job.findOne(fence(job)).session(session);
       if (!held) return;
       const source = await Connection.findById(job.connection).session(session);

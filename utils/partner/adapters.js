@@ -48,7 +48,7 @@ function xmlTree(text) {
   return root.children[0];
 }
 function typedFeedFields(row) {
-  const value = { ...row };
+  const value = { ...row, ...facts(row) };
   if (
     row.regular_price ||
     row.compare_at_price ||
@@ -118,7 +118,7 @@ function decodeRows(buffer, type, source, address) {
     return {
       rows: rows.map((r) => ({
         ...typedFeedFields(r),
-        variants: r.variants ? JSON.parse(r.variants) : undefined,
+        variants: r.variants ? JSON.parse(r.variants).map(typedFeedFields) : undefined,
         images: r.images ? JSON.parse(r.images) : undefined,
         colorImages: r.colorImages ? JSON.parse(r.colorImages) : undefined,
       })),
@@ -153,7 +153,7 @@ function decodeRows(buffer, type, source, address) {
             ["image", "image_link", "additional_image_link"].includes(c.name),
           )
           .map((c) => c.text.trim()),
-        variants: obj.variants ? JSON.parse(obj.variants) : undefined,
+        variants: obj.variants ? JSON.parse(obj.variants).map(typedFeedFields) : undefined,
         colorImages: obj.colorImages ? JSON.parse(obj.colorImages) : undefined,
       };
     });
@@ -217,6 +217,7 @@ function shopify(p, source) {
     variants: p.variants?.map((v,i) => ({
       id: v.id,
       sku: v.sku,
+      ...facts(v),
       ...variantAxes(names.map((name,j) => ({name,value:v["option"+(j+1)]}))),
       ...(source.privateDraft && Number.isSafeInteger(v.id) && v.id > 0 &&
         typeof p.handle === "string" && /^[a-z0-9_-]+$/i.test(p.handle)

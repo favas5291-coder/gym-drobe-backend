@@ -243,6 +243,7 @@ function decode(html, url, source) {
     return {
       id: gid(v.id, "ProductVariant"),
       sku: v.sku,
+      ...require("./productFacts").facts(v),
       barcode: v.barcode,
       price: v.price.amount,
       available: v.availableForSale,
@@ -295,7 +296,10 @@ function decode(html, url, source) {
       v.id === selected.id ? evidence(v, selected, doc, offer) : evidence(v);
     if (values.length) row.variants[i].mrpEvidence = values;
   }
-  row.material = p.materialName?.value;
+  Object.assign(row, require("./productFacts").facts(p, [
+    {name:"material",value:p.materialName?.value},
+    ...[].concat(doc.additionalProperty || []).slice(0,50),
+  ]));
   const chart = p.sizeChart?.reference?.fields?.find(
     (f) => f.key === "image_cms",
   )?.reference?.image?.url;

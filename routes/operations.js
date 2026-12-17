@@ -19,6 +19,30 @@ router.use(
   adminOnly,
 );
 
+const automation = require("../utils/operations/automation");
+router.get("/automation", async (_req, res) => {
+  try { res.json({ success: true, ...await automation.overview() }); }
+  catch { res.status(503).json({ success:false, message:"Unable to read automation controls." }); }
+});
+router.get("/automation/:brand/identity-review", async (req, res) => {
+  if (!/^[a-f0-9]{24}$/i.test(req.params.brand)) return res.sendStatus(400);
+  try {
+    const rows = await require("../models/PartnerImport").Failure.find({
+      connection:req.params.brand, open:true, identityReview:{ $type:"object" },
+    }).select("+identityReview updatedAt").sort({ _id:1 }).limit(101).lean();
+    res.json({success:true, more:rows.length > 100, rows:rows.slice(0,100).map(r=>r.identityReview)});
+  } catch { res.status(503).json({success:false,message:"Identity review unavailable."}); }
+});
+router.put("/automation", async (req, res) => {
+  try {
+    await automation.change(req.body, req.user._id);
+    res.json({ success: true });
+  } catch (error) {
+    res.status(error.conflict ? 409 : 503).json({ success:false, message:error.conflict
+      ? error.message : "Save could not be confirmed. Refresh before trying again." });
+  }
+});
+
 router.use("/founder", require("./founder"));
 
 const periods = ["today", "week", "month", "year"];

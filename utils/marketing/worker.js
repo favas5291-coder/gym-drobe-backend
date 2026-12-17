@@ -1203,6 +1203,10 @@ function createMarketingWorker({
       return "suppressed";
     }
 
+    if (!await require("../operations/automation").maySend(row.eventTime * 1000)) {
+      await settle(row, "suppressed", "AUTOMATION_PAUSED", true);
+      return "suppressed";
+    }
     if (stopped) {
       await settle(
         row,

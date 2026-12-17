@@ -253,6 +253,7 @@ reservation.index({ order: 1, connection: 1 }, { unique: true });
 reservation.index({ nextCheck: 1 });
 const failure = new Schema(
   {
+    identityReview: { type: mixed, select: false },
     connection: id,
     identity: String,
     message: String,

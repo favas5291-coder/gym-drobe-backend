@@ -435,7 +435,7 @@ async function stop(filter, reason, now = new Date(), deliveryId) {
     }
   });
 }
-async function dispatch(now = new Date(), p = provider) {
+async function dispatch(now = new Date(), p = provider, maySend = require("../operations/automation").maySend) {
   const config = await cfg();
   if (config.paused) return false;
   const due = await M.Preference.findOne({
@@ -576,7 +576,7 @@ async function dispatch(now = new Date(), p = provider) {
         }),
         M.Config.findById("store").lean(),
       ]);
-      if (!current || settings?.paused || settings?.dryRun || !liveGate()) {
+      if (!current || settings?.paused || settings?.dryRun || !liveGate() || !await maySend(due.due)) {
         await M.Receipt.updateOne(
           { _id: outgoing.id, status: "sending" },
           {

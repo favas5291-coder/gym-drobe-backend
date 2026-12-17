@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const { setImmediate: flush } = require("node:timers/promises");
 
 test("saved work wakes the idle consumer once, never overlaps or restarts after shutdown", async t => {
+  t.mock.method(require("../utils/operations/automation"), "read", async () => ({}));
   t.mock.method(require("../utils/partner/privateCatalogue"), "tick", async () => false);
   const worker = require("../utils/partner/worker");
   const { wake } = require("../utils/partner/queueWake");
@@ -52,6 +53,7 @@ test("saved work wakes the idle consumer once, never overlaps or restarts after 
 });
 
 test("slow private scans and startup reporting cannot block another brand, pricing, or reservations", async t => {
+  t.mock.method(require("../utils/operations/automation"), "read", async () => ({}));
   t.mock.method(require("../utils/partner/privateCatalogue"), "tick", async () => false);
   const worker = require("../utils/partner/worker");
   const stock = require("../utils/partner/inventory");

@@ -32,7 +32,8 @@ function startReminderWorker() {
         });
       }
       for (let count = 0; count < 25 && !stopped; count++) {
-        if (!(await reminders.dispatch())) break;
+        if (!await require("../operations/automation").maySend()) break;
+        if (!(await reminders.dispatch(undefined, undefined, require("../operations/automation").maySend))) break;
       }
       if (!stopped) await reminders.reconcile();
     } catch {

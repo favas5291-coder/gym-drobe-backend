@@ -284,7 +284,7 @@ async function preference(id, body, actor) {
 function inScope(policy, control, order) {
   return Boolean(
     policy?.enabled && ["automatic", "wait"].includes(mode(policy)) &&
-    !control?.paused &&
+    control?.automation !== false && !control?.paused &&
     order.createdAt > policy.approvedAt &&
     (!policy.resumedAt || order.createdAt > policy.resumedAt) &&
     (!control?.resumedAt || order.createdAt > control.resumedAt),

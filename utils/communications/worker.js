@@ -75,7 +75,7 @@ async function scanOrders(lease,now,renew) {
   return through;
 }
 async function promotion(p,event,now) {
-  if (!allowed(p,event.topic,event.at) || +nextSend(p,now) !== +now) return;
+  if (!await require("../operations/automation").maySend(event.at) || !allowed(p,event.topic,event.at) || +nextSend(p,now) !== +now) return;
   const reserved = await Preference.findOneAndUpdate({_id:p._id,revision:p.revision,
     [event.topic]:true, $or:[{lastPromotion:{$exists:false}},{lastPromotion:{$lte:new Date(+now-DAY)}}]},
     {$set:{lastPromotion:now}},{new:true}).lean();
@@ -170,7 +170,8 @@ async function deliver(now,cfg) {
     Message.findOne({_id:d.message,owner:d.owner,deleted:false,read:false}).lean(),
     Device.findOne({_id:d.device,owner:d.owner,expires:{$gt:now}}).lean(),
   ]);
-  if (!m || !device || +device.createdAt > +m.createdAt || +now - +m.createdAt > DAY ||
+  if (!m || !device ||
+      (["stock","cart","price"].includes(d.topic) && !await require("../operations/automation").maySend(m.createdAt)) || +device.createdAt > +m.createdAt || +now - +m.createdAt > DAY ||
       !allowed(p,d.topic,m.createdAt) || !allowed(p,"push",m.createdAt) || !await canReach(d.owner,now,d.topic)) {
     await finish("suppressed");
     return true;
@@ -209,8 +210,10 @@ async function tick(now = new Date()) {
     const watermark = await scanOrders(lease,now,renew);
     await founderUpdates(now, lease.watermark);
     await Lease.updateOne(own,{$set:{watermark}});
-    await checkWatches(now);
-    await checkBags(now);
+    if (await require("../operations/automation").maySend()) {
+      await checkWatches(now);
+      await checkBags(now);
+    }
     await Dispatch.updateMany({status:"sending",due:{$lte:now}},{$set:{status:"unknown"}});
     const cfg = push.config();
     for (let i=0; cfg && i < 20; i++) {
