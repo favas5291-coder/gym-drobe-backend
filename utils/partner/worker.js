@@ -396,7 +396,7 @@ async function applyItem(raw, source, job, session, batch, entry, rechecking, gu
   // Local SKUs are globally unique. Preserve original SKUs on the source
   // for checkout, exact variant links, purchasing and evidence verification.
   if (entry.separateSkus)
-    fields.variantSkus = require("./shopifySiblings").localSkus(raw, fields);
+    fields.variantSkus = require("./shopifySiblings").localSkus(raw, fields, entry.separateSkus);
   const managed = {};
   for (const [key, value] of Object.entries(fields)) {
     if (

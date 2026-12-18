@@ -29,7 +29,7 @@ test("separate exact Shopify siblings without inheriting existing price or publi
   const e = attempt(second);
   assert.equal(e.listing, undefined);
   assert.deepEqual(e.identityKeys,["shopify-variant:200","shopify-variant:201"]);
-  assert.deepEqual(localSkus(second,{variantSkus:second.variants.slice(1)}).map(v=>v.sku),["GD-SH-2-201"]);
+  assert.deepEqual(localSkus(second,{variantSkus:second.variants.slice(1)},e.separateSkus).map(v=>v.sku),["GD-SH-2-201"]);
   assert.equal(second.variants[1].sku,"ABC2");
   const sibling = saved(second,e.identityKeys);
   assert.equal(attempt(second,source,[existing,sibling]).listing,sibling);
@@ -67,4 +67,24 @@ test("persist and reload both siblings with unique indexes and preserve source S
     assert.equal(b.entries[0].listing.source.variants[0].sku,"ABC1");
   }
   assert.equal(await Listing.countDocuments(),2);
+});
+
+test("a shared additional size leaves existing local SKUs and historical options intact", () => {
+  const old = item(3,"-active");
+  old.variants = old.variants.map(v => ({...v, color:"Black"}));
+  const other = item(4,"-classic");
+  other.variants = other.variants.map(v => ({...v, color:"Black",sku:v.sku+"XL",size:v.size+"XL"}));
+  const records = [saved(old),saved(other,other.variants.map(v => "sku:"+v.sku))];
+  const extra = {...other.variants[0],id:304};
+  const next = {...old,variants:[...old.variants,extra]};
+  const entry = attempt(next,source,records);
+  assert.equal(entry.listing,records[0]);
+  assert.deepEqual(entry.identityKeys,["sku:ABC1","sku:ABC2","shopify-variant:304"]);
+  assert.deepEqual(localSkus(next,{variantSkus:next.variants},entry.separateSkus).map(v=>v.sku),
+    ["ABC1","ABC2","GD-SH-3-304"]);
+  const again = attempt(next,source,[saved(next,entry.identityKeys),records[1]]);
+  assert.deepEqual(again.identityKeys,entry.identityKeys);
+  for (const change of [{id:400},{size:"S"},{color:"White"}]) {
+    assert.throws(()=>attempt({...old,variants:[...old.variants,{...extra,...change}]},source,records),/Review/);
+  }
 });
