@@ -672,6 +672,15 @@ async function run() {
     assert.equal((await pref("wait", 5)).status, 200);
     assert.equal((await pref("automatic", 0, 0)).status, 409);
     const stopped = await order([brand, b]);
+    live = false;
+    const manualFallback = await manualView(stopped.line);
+    assert.equal(manualFallback.purchaseState, "Manual purchase needed");
+    assert(manualFallback.canClaim && !manualFallback.waitUntil && !manualFallback.sourceUrl);
+    live = true;
+    const oldAccount = account;
+    account = "unapproved";
+    assert.equal((await manualView(stopped.line)).purchaseState, "Manual purchase needed");
+    account = oldAccount;
     const initial = await manualView(stopped.line);
     assert.equal(initial.purchaseState, "Waiting for takeover");
     assert.equal(initial.canClaim, true);
@@ -690,6 +699,9 @@ async function run() {
     assert.equal(mine.purchaseState, "Assigned to you");
     assert.equal(mine.version, 1);
     assert(mine.sourceUrl && mine.deliveryText && mine.canRelease);
+    live = false;
+    assert.equal((await manualView(stopped.line, owner)).canRelease, false);
+    live = true;
     assert.equal(theirs.sourceUrl, null);
     assert.equal(theirs.deliveryText, "");
     assert.deepEqual(theirs.allowedStatuses, []);

@@ -94,7 +94,11 @@ async function loadBatch(rows, source, mode, session) {
   const entries = indexRows(rows, source.origin);
   const urls = entries.map((v) => v.canonical).filter(Boolean);
   const skus = entries.flatMap((v) => v.identityKeys);
-  const listings = await Listing.find({
+  if (source.platform === "shopify") {
+    for (const row of rows) for (const v of row.variants || [])
+      if (Number.isSafeInteger(v?.id)) skus.push("shopify-variant:" + v.id);
+  }
+  let listings = await Listing.find({
     // Keep the compound indexes usable for each branch. A leading
     // connection filter alone can turn this into a scan of every listing.
     $or: [
@@ -105,8 +109,9 @@ async function loadBatch(rows, source, mode, session) {
         : []),
     ].map((key) => ({ connection: source._id, ...key })),
   })
-    .limit(entries.length + 1)
+    .limit(entries.length + 2)
     .session(session);
+  listings = require("./shopifySiblings").separate(rows, entries, source, listings);
   if (listings.length > entries.length)
     throw Error("Conflicting source identity and canonical URL.");
   matchListings(entries, listings);

@@ -6,6 +6,7 @@ const Ticket = require("../../models/SupportTicket");
 const { serialize, awaitingReceipt } = require("../partner/manualLine");
 const { hydrate } = require("../partner/manualMonitor");
 const { eligible, verifiedOrder } = require("./rules");
+const vendors = require("./adapter");
 const { inScope, waitUntil } = require("./policy");
 
 // Match the authenticated customer's cases, including older tickets where
@@ -59,7 +60,9 @@ function decision(row, actor, attempt, policy, control, operator, supplier, hold
   // No other operator, automatic submission or changed identity qualifies.
   const receiptOnly = Boolean(owner && authorized && result.sourceUrl &&
     (waitingReceipt || view.availability !== "available"));
-  const auto = inScope(policy, control, order);
+  const auto = Boolean(inScope(policy, control, order) && connection &&
+    vendors.liveEnabled() && policy.adapterKey &&
+    vendors.adapter(connection)?.key === policy.adapterKey);
   const queued = safe && available && auto && (line.version === 0 || line.released);
   const until = queued && waitUntil(policy, line);
   const canRelease = Boolean(owner && auto && line.status === "Awaiting purchase");
@@ -73,6 +76,8 @@ function decision(row, actor, attempt, policy, control, operator, supplier, hold
   else if (owner) purchaseState = "Assigned to you";
   else if (safe && assignedTo) purchaseState = "Assigned to " + assignedTo;
   else if (queued) purchaseState = until > Date.now() ? "Waiting for takeover" : "Automatic purchasing";
+  else if (canClaim && available && view.status === "Awaiting purchase")
+    purchaseState = "Manual purchase needed";
   else if (view.pending && !canClaim) purchaseState = "Review order before purchasing";
   if (owner && !canOpen && !view.alerts.length)
     view.alerts.push("Verify the original supplier, listing and delivery eligibility.");
@@ -104,7 +109,7 @@ async function decisions(lines, actor, session = null) {
   const attempts = await lookup(Attempt, lines.map(l => l._id),
     "status order index claimVersion submittedAt purchasedAt reference");
   const policies = await lookup(Policy, rows.map(r => r.connection?._id),
-    "enabled preference resumedAt approvedAt waitMinutes");
+    "enabled preference resumedAt approvedAt waitMinutes adapterKey");
   const operators = await lookup(User, lines.map(l => l.assignedTo), "name");
   const suppliers = await lookup(Supplier, rows.map(r => r.connection?.supplier),
     "status +verification +fulfillment +portalWorkspace +marketplaceAccount");
