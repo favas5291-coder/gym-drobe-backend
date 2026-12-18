@@ -88,3 +88,29 @@ test("a shared additional size leaves existing local SKUs and historical options
     assert.throws(()=>attempt({...old,variants:[...old.variants,{...extra,...change}]},source,records),/Review/);
   }
 });
+
+test("copied SKUs can be replaced only on the same blocked sibling with matching stable IDs",()=>{
+  const {identities,reconcileStock}=require("../utils/partner/variantLedger");
+  const sibling = structuredClone(first), old = structuredClone(second);
+  for (const row of [sibling,old]) for (const v of row.variants) v.color="Grey";
+  const fresh=structuredClone(old);
+  fresh.variants[0].sku="NEW1";
+  const row={...saved(old,["shopify-variant:200","shopify-variant:201"]),publicationState:"blocked",
+    mrpMissing:true,applied:{everPublished:false}};
+  const run=(input= fresh,patch={},config={})=>attempt(input,{...source,...config},[saved(sibling),{...row,...patch}]);
+  const result=run();
+  assert.deepEqual(result.identityKeys,row.identityKeys);
+  const previous={identities:identities(old)};
+  const stock={variantPrices:fresh.variants,variants:{Grey:{S:0,M:0}}};
+  const options={identities:identities(fresh)};
+  assert.throws(()=>reconcileStock(stock,previous,{},options),/identity/);
+  reconcileStock(stock,previous,{},{...options,correctedCopies:result.correctedCopies});
+  for(const patch of [{applied:{everPublished:true}},{publicationState:"excluded"},{mrpMissing:false},{overrides:{price:199}}])
+    assert.throws(()=>run(fresh,patch),/Review/);
+  for(const change of [{size:"L"},{barcode:"999999"},{id:203},{color:"White"}]) {
+    const wrong=structuredClone(fresh);
+    Object.assign(wrong.variants[0],change);
+    assert.throws(()=>run(wrong),/Review/);
+  }
+  assert.throws(()=>run(fresh,{},{repairEnabled:false}),/Review/);
+});

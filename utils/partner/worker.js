@@ -270,6 +270,10 @@ async function applyItem(raw, source, job, session, batch, entry, rechecking, gu
     }
   }
   const first = !product;
+  if (entry.correctedCopies && (!product?.catalogueOnly || product.isActive ||
+      product.partnerArchived || product.previewStatus?.pending !== "price" ||
+      !source.syncStock || !source.syncPrice || product.availabilityOptions?.some(v => v.available && v.remaining === 0)))
+    throw Error("Review changed Shopify sibling identity.");
   // Treat a manual change to any price component as one protected price group.
   const editedPrice =
     !first &&
@@ -299,6 +303,7 @@ async function applyItem(raw, source, job, session, batch, entry, rechecking, gu
     if (!first && source.syncStock)
       reconcileStock(fields, row.applied?.sourceStock, product, {
         prior, identities: upstreamStock.identities, statusSales: row.applied?.statusSales,
+        correctedCopies: entry.correctedCopies,
       });
     subset = canRelease && !stockPending &&
       require("./verifiedOptions").verifiedOptions(fields, source, raw, product);

@@ -22,6 +22,35 @@ function proof(raw, source) {
   return { ids, skus, path };
 }
 
+// A supplier may replace copied SKUs with distinct ones on a sibling page.
+// Reconcile only never-sold blocked imports with a complete, unchanged ID
+// and option history. Never transfer evidence or reservations between SKUs.
+function correctedCopies(raw, entry, row, others, source, pinned) {
+  const old = row.source, sibling = others[0]?.source;
+  if (!source.repairEnabled || source.feed || source.mrpPolicy?.mode && source.mrpPolicy.mode !== "auto" ||
+      source.verifiedMrps?.size || row.publicationState !== "blocked" || row.publicationHold ||
+      row.applied?.everPublished !== false || !row.mrpMissing || row.overrides?.price != null ||
+      row.overrides?.unpublish || row.discontinued || others.length !== 1 ||
+      !proof(old, source) || !proof(sibling, source) || old.id !== raw.id ||
+      old.url !== raw.url || raw.url !== sibling.url + "-women" ||
+      old.brand !== raw.brand || old.variants.length !== pinned.size ||
+      old.mrp != null || old.variants.some(v => v.mrp != null)) return false;
+  const replacements = new Map();
+  const used = new Set([...old.variants, ...sibling.variants].map(sku));
+  for (const o of old.variants) {
+    const v = raw.variants.find(x => x.id === o.id);
+    if (!v || !pinned.has(prefix + o.id) || !v.size || !v.color ||
+        v.size !== o.size || v.color !== o.color ||
+        ["barcode","gtin","ean"].some(k => (v[k] || "") !== (o[k] || ""))) return false;
+    if (sku(v) === sku(o)) continue;
+    if (used.has(sku(v)) || !sibling.variants.some(x => sameOption(x,o))) return false;
+    replacements.set("id:" + v.id, { from:sku(o), to:sku(v) });
+  }
+  if (!replacements.size) return false;
+  entry.correctedCopies = replacements;
+  return true;
+}
+
 function separate(rows, entries, source, listings) {
   if (source.platform !== "shopify") return listings;
   // Matching display names are common across gender-specific URLs. Never
@@ -45,7 +74,8 @@ function separate(rows, entries, source, listings) {
     const prior = exact?.source || exact?.prepared?.raw;
     const pinned = new Set(exact?.identityKeys?.filter(k => k.startsWith(prefix)));
     if (scoped && (!incoming || !prior || ![...pinned].every(k => incoming.ids.has(k)) ||
-        !prior.variants.every(o => raw.variants.some(v => v.id === o.id && sku(v) === sku(o)))))
+        !prior.variants.every(o => raw.variants.some(v => v.id === o.id && sku(v) === sku(o))) &&
+        !correctedCopies(raw, entry, exact, others, source, pinned)))
       throw Error("Review changed Shopify sibling identity.");
     if (!scoped && (!source.repairEnabled ||
         (source.mrpPolicy?.mode && source.mrpPolicy.mode !== "auto"))) continue;

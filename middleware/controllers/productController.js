@@ -2226,10 +2226,17 @@ async function getAdminProducts(
       );
     }
 
+    if (active === "preview") {
+      Object.assign(filter, require("../../utils/partner/storeVisibility").visible.$or[1]);
+    } else if (active === "hidden") {
+      filter.isActive = false;
+      filter.$nor = [require("../../utils/partner/storeVisibility").visible.$or[1]];
+    }
+
     const [products, total] =
       await Promise.all([
         Product.find(filter)
-          .select(ADMIN_FIELDS)
+          .select(ADMIN_FIELDS + " +partnerListing +partnerArchived")
           .sort({
             updatedAt: -1,
             _id: -1,
@@ -2243,6 +2250,11 @@ async function getAdminProducts(
           filter
         ),
       ]);
+
+    const ids = products.map(p => p.partnerListing).filter(Boolean);
+    const links = ids.length ? await require("../../models/PartnerImport").Listing
+      .find({ _id: { $in: ids } }).select("product connection").lean() : [];
+    const byListing = new Map(links.map(l => [String(l._id), l]));
 
     return res.json({
       success: true,
@@ -2262,13 +2274,18 @@ async function getAdminProducts(
 
       limit,
 
-      products: products.map(
-        (product) =>
-          serializeProduct(
-            product,
-            true
-          )
-      ),
+      products: products.map(product => {
+        const data = serializeProduct(product, true);
+        const link = byListing.get(String(product.partnerListing));
+        if (link && String(link.product) === String(product._id))
+          data.brandConnection = String(link.connection);
+        data.storePreview = product.isActive === false && product.catalogueOnly === true &&
+          !product.partnerArchived && mongoose.isObjectIdOrHexString(product.partnerListing);
+        data.manuallyArchived = product.partnerArchived === true;
+        delete data.partnerListing;
+        delete data.partnerArchived;
+        return data;
+      }),
     });
   } catch (error) {
     return sendError(
@@ -2493,8 +2510,9 @@ async function updateProduct(
 
     if (own(payload, "isActive")) {
       if (product.catalogueOnly && payload.isActive) throw httpError(409,"Complete verification in Brand Importer first.");
-      product.partnerArchived = !payload.isActive;
-      product.catalogueOnly = false;
+      // Editors send the full form. Echoing an inactive preview's sale
+      // flag must not archive it. Explicit archive has its own endpoint.
+      if (!product.catalogueOnly) product.partnerArchived = !payload.isActive;
     }
 
     // Video and private bookmark changes do not republish

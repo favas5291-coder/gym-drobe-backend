@@ -48,8 +48,11 @@ function reconcileStock(fields, previous, actual, options = {}) {
     const id = current[i];
     const matched = id && byId.get(id.key);
     const sameLabel = byLabel.get(tuple(variant));
+    const correction = matched && options.correctedCopies?.get(id.key);
+    const corrected = correction && correction.from === matched.sku && correction.to === id.sku &&
+      tuple(matched) === tuple(id) && tuple(id) === tuple(variant);
     if (id && ((sameLabel && sameLabel.key !== id.key) ||
-        (matched?.sku && matched.sku !== id.sku)))
+        (matched?.sku && matched.sku !== id.sku && !corrected)))
       throw Object.assign(Error("Variant identity changed. Verify the source ID, SKU and options."),
         { code: "VARIANT_IDENTITY" });
     const oldSlot = matched || variant;
