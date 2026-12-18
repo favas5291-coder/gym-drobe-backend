@@ -393,6 +393,10 @@ async function applyItem(raw, source, job, session, batch, entry, rechecking, gu
   const priorOptions = wasOrderable
     ? coverage.measure(raw, allFields.variantPrices, product) : undefined;
   if (subset) fields = subset;
+  // Local SKUs are globally unique. Preserve original SKUs on the source
+  // for checkout, exact variant links, purchasing and evidence verification.
+  if (entry.separateSkus)
+    fields.variantSkus = require("./shopifySiblings").localSkus(raw, fields);
   const managed = {};
   for (const [key, value] of Object.entries(fields)) {
     if (
@@ -1322,7 +1326,7 @@ async function processJob(job, reader, role, state) {
         JSON.stringify({
           partial,
           sourceKey: require("./discoveryReport").key(source._id),
-          failedIdentityRows: (current.issues || []).filter(m => /SKU reused|Conflicting source identity/i.test(m)).length,
+          failedIdentityRows: (current.issues || []).filter(m => /SKU reused|Conflicting source identity|conflicting Shopify|changed Shopify sibling/i.test(m)).length,
           inspectedProducts: measured.inspectedProducts,
           inspectedVariants: measured.inspectedVariants,
           inspectionErrors: current.inspectionErrors,
