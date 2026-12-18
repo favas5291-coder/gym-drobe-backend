@@ -22,6 +22,8 @@ function proof(raw, source) {
 
 function separate(rows, entries, source, listings) {
   if (source.platform !== "shopify") return listings;
+  // Matching display names are common across gender-specific URLs. Never
+  // use a title, price or option label to establish the product identity.
   const retained = new Set(listings);
   for (const listing of listings) {
     if (!listing.identityKeys?.some(k => k.startsWith(prefix))) continue;
@@ -55,7 +57,7 @@ function separate(rows, entries, source, listings) {
       const codes = v => [v.barcode, v.gtin, v.ean].filter(Boolean).map(x => String(x).trim());
       const shared = new Set(ref ? saved.variants.flatMap(codes) : []);
       if (!ref || sibling.externalId !== String(saved.id) || sibling.canonical !== saved.url ||
-          raw.id === saved.id || raw.brand !== saved.brand || raw.name === saved.name ||
+          raw.id === saved.id || raw.brand !== saved.brand ||
           !(incoming.path === ref.path + "-women" || ref.path === incoming.path + "-women") ||
           ref.skus.size !== incoming.skus.size || [...ref.skus].some(k => !incoming.skus.has(k)) ||
           [...ref.ids].some(k => incoming.ids.has(k)) ||

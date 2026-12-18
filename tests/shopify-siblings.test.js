@@ -10,7 +10,7 @@ const origin = "https://brand.example.com";
 const source = { origin, platform:"shopify", repairEnabled:true, _id:new mongoose.Types.ObjectId() };
 function item(id, suffix) {
   const path = "/products/zip-up" + suffix;
-  return {id, name:"Zip up" + suffix, brand:"Fixture", url:origin + path, inventoryUrl:path + ".json",
+  return {id, name:"Zip up", brand:"Fixture", url:origin + path, inventoryUrl:path + ".json",
     variants:[{id:id*100,sku:"ABC1",size:"S"},{id:id*100+1,sku:"ABC2",size:"M"}]};
 }
 function saved(raw, keys) {

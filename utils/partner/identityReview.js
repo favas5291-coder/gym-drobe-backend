@@ -4,7 +4,7 @@ const { facts } = require("./privateCatalogue");
 // Keep the two identities separate, including in the error path. A quarantined
 // record is never a publication, a supplier order, or pricing evidence.
 function capture(error, raw, source) {
-  if (!/^(SKU reused by a different source product|Conflicting source identity and canonical URL)/.test(error?.message || ""))
+  if (!/^(SKU reused by a different source product|Conflicting source identity and canonical URL|Review (?:conflicting|changed) Shopify)/.test(error?.message || ""))
     return null;
   try {
     const draft = facts(raw,source.origin);
