@@ -274,12 +274,15 @@ function router() {
       if(input.mrpRequired===false)throw bad("Use a documented product rule in MRP automation.");
       const values = settings(input),
         feed = input.feed ? secureUrl(input.feed, origin) : "";
+      const approval = require("../utils/partner/importApproval").importApproval(
+        input, values, origin, req.user._id,
+        input.publishOnImport === true && await require("../utils/partner/worker").readySupplier(input.supplier),
+      );
       const source = await Connection.findOneAndUpdate(
         { origin, supplier: input.supplier },
         {
           $setOnInsert: {
-            awaitingPublication: input.importOnly === true,
-            releaseWhenReady: input.importOnly !== true && values.autoPublish === true,
+            ...approval,
             repairEnabled:true,statusSales:input.statusSales===true && values.dispatchConfirmed===true,
             autoOffers: true, offerCollection:true, minBadge:1,
             priceMode: "smart99",
@@ -288,9 +291,6 @@ function router() {
             reservationUrl: input.reservationUrl
               ? secureUrl(input.reservationUrl, origin)
               : "",
-            ...(input.confirmContent === true ? {
-              cataloguePermission: { approvedBy:req.user._id, approvedAt:new Date(), supplier:input.supplier, origin }
-            } : {}),
             configuredBy: req.user._id,
             name: plain(input.brand || new URL(origin).hostname),
             brand: plain(input.brand, 100),
