@@ -43,6 +43,17 @@ router.put("/automation", async (req, res) => {
   }
 });
 
+const recovery = require("../utils/operations/scheduleRecovery");
+router.get("/schedule-recovery", async (_req,res) => {
+  try { res.json({success:true,...await recovery.plan()}); }
+  catch { res.status(503).json({success:false,message:"Unable to verify schedules."}); }
+});
+router.post("/schedule-recovery", async (req,res) => {
+  try { res.json({success:true,...await recovery.restore(req.body?.fingerprint,req.user._id)}); }
+  catch (e) { res.status(e.conflict ? 409 : 503).json({success:false,message:
+    "Schedule recovery could not be confirmed. Review current schedules before retrying."}); }
+});
+
 router.use("/founder", require("./founder"));
 
 const periods = ["today", "week", "month", "year"];
