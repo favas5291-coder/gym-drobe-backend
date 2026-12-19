@@ -96,11 +96,12 @@ function availability(rows) {
 }
 
 async function report(asOf = new Date()) {
-  const [latestSweep, rows, {recentApis,...durations}] = await Promise.all([
+  const [latestSweep, rows, {recentApis,...durations}, publicProductBytes24h] = await Promise.all([
     latest(asOf),
     Sweep.find({at:{$gte:new Date(+asOf - 1440 * minute)},completedAt:{$type:"date",$lte:asOf}})
       .sort({_id:-1}).limit(1440).select("at checks").maxTimeMS(4000).lean(),
     readings(asOf),
+    require("./traffic").volume(asOf).catch(() => null),
   ]);
   const counts = availability(rows);
   const result = current(latestSweep,asOf,recentApis);
@@ -111,7 +112,7 @@ async function report(asOf = new Date()) {
     check.uptimePct = totals ?
       Math.round(10000 * (totals.attempts - totals.failed) / totals.attempts) / 100 : null;
   }
-  return {...result, ...durations, checkoutPriority:require("./checkoutLoad").snapshot()};
+  return {...result, ...durations, publicProductBytes24h, checkoutPriority:require("./checkoutLoad").snapshot()};
 }
 
 async function tick(now = new Date()) {

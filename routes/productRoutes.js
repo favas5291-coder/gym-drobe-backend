@@ -1,4 +1,5 @@
 const express = require("express");
+const { publicProductJson } = require("../utils/publicProductJson");
 
 const {
   getProductDetail,
@@ -65,7 +66,7 @@ router.post("/search-suggestions", async (req, res) => {
     const result = await require("../utils/publicSearch").suggestions(term.trim(), timing);
     res.set("Server-Timing", Object.entries({search: performance.now() - start, ...timing})
       .map(([name,ms]) => name + ";dur=" + ms.toFixed(1)).join(", "));
-    return res.json({ success: true, result });
+    return await publicProductJson(req, res, { success: true, result });
   } catch {
     return res.status(503).json({ success: false, message: "Search is temporarily unavailable." });
   }
