@@ -76,7 +76,7 @@ test("offline browser inspects local hydration only, returning a private draft",
     assert.equal(options.chromiumSandbox, true);
     assert.deepEqual(Object.keys(options.env).sort(), ["LANG", "PATH"]);
     const browser = await launch({ ...options, executablePath: binary, chromiumSandbox: false,
-      env: { ...options.env, HOME: "/tmp" } });
+      env: { ...options.env, HOME: require("node:os").tmpdir(), TMPDIR: require("node:os").tmpdir() } });
     const create = browser.newContext.bind(browser);
     t.mock.method(browser, "newContext", async config => {
       launched.push(config);

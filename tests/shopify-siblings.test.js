@@ -114,3 +114,38 @@ test("copied SKUs can be replaced only on the same blocked sibling with matching
   }
   assert.throws(()=>run(fresh,{},{repairEnabled:false}),/Review/);
 });
+
+test("matching colour and size runs on two Shopify products retain separate identities", () => {
+  const india = {...source, currency:"INR"};
+  const run = (id,handle,sizes) => {
+    const row = item(id,handle);
+    const path = "/products/"+handle;
+    return {...row,url:origin+path,inventoryUrl:path+".json",currency:"INR",optionNames:["color","size"],
+      variants:sizes.map((size,i)=>({id:id*100+i,sku:"TS-"+size,color:"Blue",size}))};
+  };
+  const one = run(1,"track-pants",["S","M","L","XL"]);
+  const two = run(2,"trackpants-womens",["XS","S","M","L"]);
+  const keep = raw=>saved(raw,raw.variants.map(v=>"sku:"+v.sku));
+  for (const [a,b] of [[one,two],[two,one]]) {
+    const original=keep(a);
+    const next=attempt(b,india,[original]);
+    assert.equal(next.listing,undefined);
+    assert.deepEqual(next.identityKeys,b.variants.map(v=>"shopify-variant:"+v.id));
+    const other=saved(b,next.identityKeys);
+    assert.equal(attempt(b,india,[original,other]).listing,other);
+    assert.equal(attempt(a,india,[original]).listing,original);
+    assert.deepEqual(original,keep(a));
+  }
+  for (const patch of [{size:"XXS"},{color:"White"},{id:100},{sku:"TS-XXL"},{size:"XS"}]) {
+    const changed = structuredClone(two);
+    Object.assign(changed.variants[1],patch);
+    assert.throws(()=>attempt(changed,india,[keep(one)]),/Review/);
+  }
+  for (const patch of [{brand:"Other"},{currency:"USD"},{optionNames:["pack","size"]},{id:one.id}])
+    assert.throws(()=>attempt({...two,...patch},india,[keep(one)]),/Review/);
+  assert.throws(()=>attempt(two,{...india,feed:true},[keep(one)]),/Review/);
+  const conflicting=structuredClone(two);
+  conflicting.variants[0].barcode="1234";
+  one.variants[0].barcode="1234";
+  assert.throws(()=>attempt(conflicting,india,[keep(one)]),/Review/);
+});

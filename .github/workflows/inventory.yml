@@ -17,4 +17,34 @@ jobs:
     steps:
       - name: Wake the embedded scheduler and verify readiness
         run: |
-          curl --fail --silent --show-error --max-time 90 --retry 2 --retry-all-errors https://gym-drobe-backend.onrender.com/api/health | jq -e '.success and .inventoryWorker'
+          # This runs outside Render. Report the website and catalogue
+          # independently even if a cold API or the scheduler fails.
+          set -eu
+          failures=0
+          {
+            echo "### Public readiness · $(TZ=Asia/Kolkata date '+%F %T IST')"
+            echo "| Check | HTTP | Result |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          probe() {
+            local name="$1" url="$2" limit="$3" retries="$4" check="$5"
+            local file="$RUNNER_TEMP/public-check" status result
+            result=Failed
+            if status=$(curl --silent --show-error --max-time "$limit" --retry "$retries" --retry-all-errors \
+                --output "$file" --write-out '%{http_code}' "$url") && [[ "$status" == 200 ]]; then
+              if [[ "$check" == html ]]; then
+                if grep -qi '<title[^>]*>[^<]*GymDrobe' "$file" && grep -q 'type="module"' "$file"; then result=Passed; fi
+              elif jq -es "length == 1 and (.[0] | ($check))" "$file" >/dev/null 2>&1; then
+                result=Passed
+              fi
+            fi
+            rm -f "$file"
+            echo "| $name | ${status:-000} | $result |" >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$result" != Passed ]]; then failures=$((failures+1)); fi
+          }
+          api=https://gym-drobe-backend.onrender.com/api
+          probe 'API and scheduler flag' "$api/health" 90 2 '.success == true and .inventoryWorker == true'
+          probe 'Storefront HTML' https://www.gymdrobe.com/ 20 0 html
+          probe 'Product catalogue' "$api/products?view=cards&limit=1" 25 0 '.success == true and (.products | type == "array" and length > 0 and (.[0].id // .[0]._id | type == "string" and length > 0))'
+          echo 'A scheduler flag is not a completed stock sync. Verify job timestamps and checkout separately.' >> "$GITHUB_STEP_SUMMARY"
+          test "$failures" -eq 0
