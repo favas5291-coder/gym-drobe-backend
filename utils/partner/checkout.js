@@ -198,6 +198,10 @@ async function verifyPartnerItems(
             connection: listing.connection,
             supplier: source.supplier,
             sourceCheckedAt: new Date(),
+            ...(/^[0-9]{8,14}$/.test(String(variant.barcode || variant.gtin || variant.ean || "")) &&
+              {sourceBarcode:String(variant.barcode || variant.gtin || variant.ean)}),
+            ...(Number.isSafeInteger(offer.mrpUnitAmount) && offer.mrpUnitAmount > 0 &&
+              {checkedMrpPaise:offer.mrpUnitAmount, checkedMrpMethod:variant.mrpMethod || "Checkout MRP record"}),
             sourceUnitPaise: pricingDetails[index].sourcePaise,
             variantId,
             ...(saleEnd ? { saleEnd: new Date(Date.parse(saleEnd)) } : {}),

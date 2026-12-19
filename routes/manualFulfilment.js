@@ -90,6 +90,40 @@ async function read(req, session = null) {
 }
 router.get("/:id", handle(async req => ({ item: (await read(req)).view })));
 
+// Read only. Never send a customer, order or user-provided URL to the adapter.
+// Re-read ownership after network I/O so a late response cannot revive a claim.
+const inspecting = new Set();
+router.post("/:id/recheck", handle(async req => {
+  const row = await read(req);
+  const {view, listing, connection, line, order} = row;
+  if (!view.assignedToMe || !view.sourceUrl || !listing || !connection ||
+      view.version !== req.body?.version) throw conflict();
+  const key = String(connection._id);
+  if (inspecting.has(key) || inspecting.size >= 3)
+    throw invalid("Another stock check is running. Please retry shortly.", 429);
+  inspecting.add(key);
+  try {
+    const {Connection} = require("../models/PartnerImport");
+    const source = await Connection.findById(connection._id).select("+credential").lean();
+    if (!source || source.paused || source.awaitingPublication || source.origin !== connection.origin ||
+        String(source.supplier) !== String(connection.supplier)) throw conflict();
+    let raw;
+    try { raw = await require("../utils/partner/adapters").liveProduct(source, listing); }
+    catch { throw invalid("Live stock could not be confirmed. Check the brand before purchasing.", 503); }
+    const latest = await read(req);
+    if (!latest.view.assignedToMe || latest.view.version !== view.version ||
+        latest.view.sourceUrl !== view.sourceUrl || latest.listing?.canonical !== listing.canonical ||
+        latest.view.currentPrice !== view.currentPrice || latest.view.availability !== view.availability)
+      throw conflict();
+    const observation = require("../utils/partner/manualLine").liveObservation(
+      order, line, listing, connection, raw, view);
+    return {observation};
+  } finally {
+    // Give a brand at least a second between completed interactive reads.
+    setTimeout(() => inspecting.delete(key), 1000).unref();
+  }
+}));
+
 // Serialize with order cancellation and the worker's reservation. The line
 // version never resets, including after an explicit release back to automation.
 async function write(req, action) {

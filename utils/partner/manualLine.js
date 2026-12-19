@@ -438,6 +438,12 @@ function serialize(order, line, result) {
     createdAt: order.createdAt,
     orderStatus: order.status,
     purchasedAt: line.purchasedAt || null,
+    productId: item.product,
+    brandProductId: item.sourcing.sourceProductId || "",
+    barcode: item.sourcing.sourceBarcode || "",
+    mrpAtCheckout: inr(item.sourcing.checkedMrpPaise),
+    mrpBasis: item.sourcing.checkedMrpMethod || "",
+    sourceCheckedAt: item.sourcing.sourceCheckedAt || null,
     sku: item.sourcing.sourceSku || item.sku || "",
     sizeLabel: item.sourcing.sizeLabel || "Size",
     colorLabel: item.sourcing.colorLabel || "Colour",
@@ -473,7 +479,22 @@ function serialize(order, line, result) {
     orderTotal: order.pricing.finalTotal,
   };
 }
+// Do not write a live observation back into a customer's immutable order.
+function liveObservation(order, line, listing, connection, raw, view) {
+  const checkedAt = new Date();
+  if (!raw || raw.id == null || String(raw.id) !== String(listing.externalId) ||
+      raw.fulfillmentReady !== true || raw.publicationRestricted ||
+      (raw.url && raw.url !== listing.canonical))
+    throw invalid("Confirm supplier product identity before purchasing.", 409);
+  const now = review(order, line, {...listing, source:raw, lastVerified:checkedAt}, connection);
+  if (!now.sourceUrl || now.sourceUrl !== view.sourceUrl)
+    throw invalid("Supplier option changed. Check the exact product before purchasing.", 409);
+  return { checkedAt, currentPrice:now.currentPrice, stock:now.stock, availability:now.availability,
+    changed: !now.sourceEligible || now.currentPrice !== view.sourcePrice ||
+      now.currentPrice !== view.currentPrice || now.availability !== view.availability };
+}
 module.exports = {
+  liveObservation,
   manualItem,
   invalid,
   edits,
