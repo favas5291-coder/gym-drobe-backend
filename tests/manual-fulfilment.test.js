@@ -217,3 +217,23 @@ test("the full locality and district are retained in the administrator delivery 
   assert.equal(view.deliveryText, "Staff fixture\nStreet\nWest Gate\nSample District\n500");
   assert.ok(!view.sourceUrl.includes("West"));
 });
+
+test("owner checks a new observation without changing prices, order or supplier selection", () => {
+  const { liveObservation } = require("../utils/partner/manualLine");
+  const original = {...listing, externalId:"10"};
+  const raw = {...listing.source,id:10,url:listing.canonical,fulfillmentReady:true};
+  const stored = {...order, items:[{...item,sourcing:{...sourcing,sourceProductId:"10",
+    sourceBarcode:"00111222",checkedMrpPaise:219900,checkedMrpMethod:"Variant MRP"}}]};
+  const view=serialize(stored,line,review(stored,line,original,connection));
+  assert.equal(view.mrpAtCheckout,2199);
+  assert.equal(view.barcode,"00111222");
+  assert.equal(view.brandProductId,"10");
+  const check=patch=>liveObservation(stored,line,original,connection,{...raw,...patch},view);
+  assert.equal(check({}).changed,false);
+  assert.equal(check({variants:[{...variant,stock:0}]}).changed,true);
+  assert.equal(check({variants:[{...variant,sourcePrice:1499}]}).currentPrice,1499);
+  assert.throws(()=>check({id:11}),/identity/);
+  assert.throws(()=>check({variants:[{...variant,id:"106"}]}),/option/);
+  assert.equal(view.sourcePrice,1699);
+  assert.equal(stored.items[0].price,1799);
+});
