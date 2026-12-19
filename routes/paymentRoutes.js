@@ -67,6 +67,7 @@ router.post(
 // Keep payment-status polling separate from the
 // checkout and payment-creation quota.
 router.use(checkoutRateLimit);
+require("./assistedCheckout").mount(router);
 
 // POST /api/payments/guest-session
 // Create or reuse a private guest checkout session.
