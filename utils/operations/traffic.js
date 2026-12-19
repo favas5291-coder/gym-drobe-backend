@@ -1,5 +1,6 @@
 "use strict";
 const { performance } = require("node:perf_hooks");
+const { payload } = require("../publicProductJson");
 const { Traffic } = require("../../models/Operations");
 
 // Aggregate completed catalogue GETs locally. Never keep paths, identifiers,
@@ -38,6 +39,12 @@ function meter(save = (row) => Traffic.create(row), clock = () => performance.no
         }
         const duration = Math.max(0, Math.round(clock() - start));
         sample.requests++;
+        const size = res[payload];
+        if (res.statusCode === 200 && size) {
+          sample.publicBodies = (sample.publicBodies || 0) + 1;
+          sample.plainBytes = (sample.plainBytes || 0) + size.original;
+          sample.responseBytes = (sample.responseBytes || 0) + size.sent;
+        }
         sample.elapsedMs += duration;
         if (duration >= 1000) sample.slow++;
         if (res.statusCode >= 500) sample.serverErrors++;
@@ -73,4 +80,18 @@ function degradation(data) {
   return data.slowResponses / data.requests >= 0.2 || data.serverErrors / data.requests >= 0.05;
 }
 
-module.exports = { meter, summary, degradation };
+// Public product GET body sizes only. Provider usage includes other services,
+// database transfers and other endpoints. Missing samples stay unknown.
+async function volume(asOf = new Date()) {
+  const since = new Date(+asOf - 86400000);
+  const [totals] = await Traffic.aggregate([
+    { $match: { at: { $gte: since, $lte: asOf }, publicBodies: { $gt: 0 } } },
+    { $group: { _id: null, responses: { $sum: "$publicBodies" },
+      original: { $sum: "$plainBytes" }, sent: { $sum: "$responseBytes" },
+      first: { $min: "$at" }, last: { $max: "$at" } } },
+    { $project: { _id: 0 } },
+  ]).option({maxTimeMS:2500});
+  return totals || null;
+}
+
+module.exports = { meter, summary, degradation, volume };

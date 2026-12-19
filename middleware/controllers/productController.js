@@ -8,7 +8,7 @@ const {
 } = require("../../utils/meeshoUrl");
 
 const mongoose = require("mongoose");
-const gzip = require("node:util").promisify(require("node:zlib").gzip);
+const { publicProductJson } = require("../../utils/publicProductJson");
 
 const {
   normalizeProductVideo,
@@ -1806,20 +1806,6 @@ async function validateSupply(
   }
 }
 
-// Public lists repeat many image paths and variant labels. Compress the
-// response asynchronously when the client supports it. Keep personalised
-// data, checkout and other routes out of this optimisation.
-async function sendPublicList(req, res, body) {
-  res.vary?.("Accept-Encoding");
-  if (req.acceptsEncodings?.("gzip", "identity") !== "gzip") return res.json(body);
-  const json = JSON.stringify(body);
-  res.type("application/json; charset=utf-8");
-  if (json.length < 1024) return res.send(json);
-  const bytes = await gzip(json, { level: 1 });
-  res.set("Content-Encoding", "gzip");
-  return res.send(bytes);
-}
-
 // This full public index is identical for all visitors. Share only the
 // initial overlapping read, never a completed result. A slow network or a
 // hung DB call must not cause a later refresh to reuse stale prices.
@@ -1876,7 +1862,7 @@ async function getProducts(req, res) {
   try {
     const { timing, body } = await sharedIndex();
     res.set("Server-Timing", timing);
-    return await sendPublicList(req, res, body);
+    return await publicProductJson(req, res, body);
   } catch (error) {
     return sendError(
       res,
@@ -1914,7 +1900,7 @@ async function getProductById(
         product,
       ]);
 
-    return res.json({
+    return await publicProductJson(req, res, {
       success: true,
 
       product:
@@ -2784,7 +2770,7 @@ async function getProductDetail(req, res, next) {
     const product = serializeProduct({ ...data, isNewArrival, ...publicReviewSummary(summary) });
     require("../../utils/partner/viewPriority").note(product);
     res.set("Server-Timing", `detail;dur=${(performance.now() - started).toFixed(1)}`);
-    return res.json({success: true, view: "detail", product});
+    return await publicProductJson(req, res, {success: true, view: "detail", product});
   } catch (error) {
     return sendError(res, error, "Unable to load this product.");
   }
@@ -2799,7 +2785,7 @@ async function getCatalogueCards(req, res, next) {
     const body = await readCatalogueCards(req.query, timing);
     res.set("Server-Timing", Object.entries({ cards: performance.now() - started, ...timing })
       .map(([name, ms]) => name + ";dur=" + ms.toFixed(1)).join(", "));
-    return await sendPublicList(req, res, body);
+    return await publicProductJson(req, res, body);
   } catch (error) {
     return sendError(res, error, "Unable to load product cards.");
   }

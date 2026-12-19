@@ -230,6 +230,25 @@ async function run() {
     assert.deepEqual(await compressed.json(), await plain.json());
     assert.ok(Number(compressed.headers.get("content-length")) < Number(plain.headers.get("content-length")));
 
+    // Both detail formats exceed the small-response threshold on rich listings.
+    await Product.collection.updateOne({_id:scroll[0]._id}, {$set:{
+      description:"Soft stretch fabric with reinforced seams. ".repeat(30),
+    }});
+    for (const [label,endpoint] of [["catalogue",""], ["cards",path],
+        ["detail","/"+scroll[0]._id+"?view=detail"], ["legacy","/"+scroll[0]._id]]) {
+      const encoded = await fetch(base+endpoint,{headers:{"Accept-Encoding":"br"}});
+      assert.equal(encoded.headers.get("content-encoding"),"br");
+      assert.equal(encoded.headers.get("cache-control"),"no-store");
+      const reference = await fetch(base+endpoint,{headers:{"Accept-Encoding":"identity"}});
+      const text = await reference.text();
+      assert.equal(await encoded.text(),text);
+      const size = Number(encoded.headers.get("content-length"));
+      assert(size>0 && size<Buffer.byteLength(text));
+      const oldBytes = endpoint === "" || endpoint === path
+        ? require("node:zlib").gzipSync(text,{level:1}).length : Buffer.byteLength(text);
+      console.log(label, "previous bytes", oldBytes, "Brotli bytes", size);
+    }
+
     // An identical request must observe reservations and withdrawals immediately.
     await Product.collection.updateOne({ _id: scroll[0]._id }, { $set: {
       stock: 0, availabilityOptions: [{ available: true, remaining: 0 }],
