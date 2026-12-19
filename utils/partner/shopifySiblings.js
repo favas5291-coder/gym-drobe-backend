@@ -22,6 +22,35 @@ function proof(raw, source) {
   return { ids, skus, path };
 }
 
+// Separate two real colour/size runs on the same official Shopify store.
+// A shared SKU alone never identifies a variant. Require product, URL,
+// independent variant IDs and complete consistent option sets. The caller
+// also checks for conflicting product IDs, cross-page barcodes and variant IDs.
+function relatedRuns(a, b, source) {
+  if (source.feed || source.currency !== "INR" || a.currency !== "INR" || b.currency !== "INR") return false;
+  const family = row => {
+    const handle = new URL(row.url).pathname.slice("/products/".length);
+    const suffix = /-womens?$/;
+    return { key: handle.replace(suffix, "").replaceAll("-", ""), women: suffix.test(handle) };
+  };
+  const x = family(a), y = family(b);
+  if (!x.key || x.key !== y.key || x.women === y.women) return false;
+  for (const item of [a,b]) {
+    if (!Array.isArray(item.optionNames) || item.optionNames.length !== 2 ||
+        !item.optionNames.includes("color") || !item.optionNames.includes("size")) return false;
+    const options = new Set();
+    for (const v of item.variants) {
+      if (![v.size,v.color].every(s => typeof s === "string" && s.trim())) return false;
+      const label = JSON.stringify([v.color.trim().toLowerCase(),v.size.trim().toLowerCase()]);
+      if (options.has(label)) return false;
+      options.add(label);
+    }
+  }
+  const options = new Map(a.variants.map(v => [sku(v),v]));
+  const shared = b.variants.filter(v => options.has(sku(v)));
+  return shared.length >= 3 && shared.every(v => sameOption(options.get(sku(v)),v));
+}
+
 // A supplier may replace copied SKUs with distinct ones on a sibling page.
 // Reconcile only never-sold blocked imports with a complete, unchanged ID
 // and option history. Never transfer evidence or reservations between SKUs.
@@ -105,7 +134,7 @@ function separate(rows, entries, source, listings) {
         ref.skus.size === incoming.skus.size && [...ref.skus].every(k => incoming.skus.has(k));
       if (!ref || sibling.externalId !== String(saved.id) || sibling.canonical !== saved.url ||
           raw.id === saved.id || raw.brand !== saved.brand ||
-          !(exact ? extension || scoped : twin) ||
+          !(exact ? extension || scoped : twin || relatedRuns(raw, saved, source)) ||
           raw.variants.some(v => ref.skus.has("sku:" + sku(v)) && exact &&
             !pinned.has(prefix + v.id) && !fresh.includes(v)) ||
           [...ref.ids].some(k => incoming.ids.has(k)) ||
