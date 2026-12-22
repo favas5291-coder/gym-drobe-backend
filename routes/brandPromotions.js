@@ -38,7 +38,7 @@ router.get("/admin", async (_req, res) => {
   const published = rows.filter(r => r.state === "published" && r.endsAt > now);
   res.json({
     success: true, paused: Boolean(control?.paused), measuredDays: 90,
-    layout: control?.layout, layoutRevision: control?.layoutRevision || 0,
+    layout: control?.layout, layouts: control?.layouts || [], layoutRevision: control?.layoutRevision || 0,
     campaigns: rows.map(row => ({
       ...data(row), conflicts: conflicts(row, published, now),
       metrics: counts.get(String(row._id)) || { impressions: 0, clicks: 0 },
@@ -58,7 +58,10 @@ router.patch("/admin/layout", async (req, res) => {
       $setOnInsert: { paused: false },
       $set: { layout: next },
       $inc: { layoutRevision: 1 },
-      $push: { history: revision(audit(req, "layout", revisionNumber + 1)) },
+      $push: {
+        history: revision(audit(req, "layout", revisionNumber + 1)),
+        layouts: { $each: [{ layout: next, revision: revisionNumber + 1, at: new Date() }], $slice: -10 },
+      },
     }, { upsert: revisionNumber === 0, new: true }).lean();
   } catch (err) {
     if (err.code !== 11000) throw err;
@@ -150,7 +153,7 @@ router.get("/", async (req, res) => {
   };
   const control = await Control.findById(settingsKey).lean();
   const send = campaigns => res.json({ success: true, campaigns,
-    layout: placement === "home" ? activeLayout(control?.layout) : undefined });
+    layout: placement === "home" && !control?.paused ? activeLayout(control?.layout) : undefined });
   if (control?.paused) return send([]);
   const rows = await Campaign.find({ ...live(new Date()), placements: placement })
     .sort({ priority: -1, startsAt: -1, _id: 1 }).select("-history").lean();

@@ -38,6 +38,7 @@ campaign.index({ updatedAt: -1 });
 const control = new Schema({
   _id: String,
   layout: Schema.Types.Mixed,
+  layouts: { type: [Schema.Types.Mixed], default: undefined },
   layoutRevision: { type: Number, default: 0 },
   paused: { type: Boolean, required: true },
   history: [history],
