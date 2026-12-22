@@ -8,6 +8,7 @@ const { promotionProducts } = require("../utils/promotionProducts");
 const { PLACEMENTS, idPattern, check, field, draft, status, transition,
   matches, conflicts, publicCampaign } = require("../utils/brandPromotions");
 
+const { layout, activeLayout } = require("../utils/promotionLayout");
 const router = express.Router();
 const settingsKey = "storefront";
 const unavailable = "This promotion is no longer available.";
@@ -21,8 +22,8 @@ const data = row => ({ ...row, history: undefined, status: status(row) });
 router.use("/admin", protect, adminOnly);
 
 router.get("/admin", async (_req, res) => {
-  const [rows, stopped] = await Promise.all([
-    Campaign.find().sort({ updatedAt: -1 }).select("-history").lean(), paused(),
+  const [rows, control] = await Promise.all([
+    Campaign.find().sort({ updatedAt: -1 }).select("-history").lean(), Control.findById(settingsKey).lean(),
   ]);
   const metrics = await Event.aggregate([
     { $match: { at: { $gte: new Date(Date.now() - 90 * 86400000) } } },
@@ -36,12 +37,34 @@ router.get("/admin", async (_req, res) => {
   const now = new Date();
   const published = rows.filter(r => r.state === "published" && r.endsAt > now);
   res.json({
-    success: true, paused: stopped, measuredDays: 90,
+    success: true, paused: Boolean(control?.paused), measuredDays: 90,
+    layout: control?.layout, layoutRevision: control?.layoutRevision || 0,
     campaigns: rows.map(row => ({
       ...data(row), conflicts: conflicts(row, published, now),
       metrics: counts.get(String(row._id)) || { impressions: 0, clicks: 0 },
     })),
   });
+});
+
+router.patch("/admin/layout", async (req, res) => {
+  const next = layout(req.body);
+  const revisionNumber = req.body.revision;
+  const filter = { _id: settingsKey };
+  if (revisionNumber === 0) filter.$or = [{ layoutRevision: 0 }, { layoutRevision: { $exists: false } }];
+  else filter.layoutRevision = revisionNumber;
+  let saved;
+  try {
+    saved = await Control.findOneAndUpdate(filter, {
+      $setOnInsert: { paused: false },
+      $set: { layout: next },
+      $inc: { layoutRevision: 1 },
+      $push: { history: revision(audit(req, "layout", revisionNumber + 1)) },
+    }, { upsert: revisionNumber === 0, new: true }).lean();
+  } catch (err) {
+    if (err.code !== 11000) throw err;
+  }
+  check(saved, "Another admin changed the homepage. Refresh your layout.", 409);
+  res.json({ success: true, layout: saved.layout, layoutRevision: saved.layoutRevision });
 });
 
 router.patch("/admin/settings", async (req, res) => {
@@ -125,8 +148,10 @@ router.get("/", async (req, res) => {
     placement, q: field(req.query.q, 150, "search"),
     category: field(req.query.category, 100, "category"), brand: field(req.query.brand, 100, "brand"),
   };
-  const send = campaigns => res.json({ success: true, campaigns });
-  if (await paused()) return send([]);
+  const control = await Control.findById(settingsKey).lean();
+  const send = campaigns => res.json({ success: true, campaigns,
+    layout: placement === "home" ? activeLayout(control?.layout) : undefined });
+  if (control?.paused) return send([]);
   const rows = await Campaign.find({ ...live(new Date()), placements: placement })
     .sort({ priority: -1, startsAt: -1, _id: 1 }).select("-history").lean();
   const candidates = rows.filter(row => matches(row, filters));
