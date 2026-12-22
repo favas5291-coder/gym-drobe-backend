@@ -157,20 +157,23 @@ router.get("/", async (req, res) => {
   const candidates = rows.filter(row => matches(row, filters));
   const results = [];
   // Check two shelves at a time. An unavailable shelf yields its slot to the next match.
-  const max = placement === "home" ? 4 : 2;
-  for (let i = 0; i < candidates.length && results.length < max; i += 2) {
-    const batch = await Promise.all(candidates.slice(i, i + 2).map(row => hydrate(row, 6)));
+  const max = placement === "home" ? 3 : 1;
+  for (let i = 0; i < candidates.length && results.length < max;) {
+    const batch = await Promise.all(candidates.slice(i, i + Math.min(2, max - results.length)).map(row => hydrate(row, 1)));
     for (let j = 0; j < batch.length; j++) {
       if (batch[j]) results.push({ campaign: batch[j], version: candidates[i + j].version });
     }
+    i += batch.length;
+    if (placement === "home" && results[0]?.campaign.kind === "homepage-takeover") break;
   }
   if (!results.length || await paused()) return send([]);
   const current = await Campaign.find({
     ...live(new Date()), _id: { $in: results.map(item => item.campaign._id) },
   }).select("_id version").lean();
   const versions = new Map(current.map(row => [String(row._id), row.version]));
+  const count = placement === "home" && results[0]?.campaign.kind === "homepage-takeover" ? 1 : max;
   return send(results.filter(item => versions.get(String(item.campaign._id)) === item.version)
-    .slice(0, max).map(item => item.campaign));
+    .slice(0, count).map(item => item.campaign));
 });
 
 router.get("/:id", async (req, res) => {
