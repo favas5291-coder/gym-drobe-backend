@@ -139,7 +139,7 @@ if (accessMetrics) {
   app.use([
     "/api/auth", "/api/admin", "/api/payments", "/api/billing",
     "/api/brands/admin", "/api/cart-addons/admin", "/api/kits/admin",
-    "/api/marketing/admin", "/api/marketplace/admin", "/api/orders/admin",
+    "/api/promotions/admin", "/api/marketing/admin", "/api/marketplace/admin", "/api/orders/admin",
     "/api/products/admin", "/api/reminders/admin", "/api/supplier-portal/admin",
     "/api/support/admin",
   ], (req, res, next) => speed.isProbe(req) ? next() : accessMetrics.observe(req, res, next));
@@ -150,7 +150,7 @@ app.use("/api/reminders",reminders.router);
 const shopMetrics = process.env.PARTNER_IMPORT_ENABLED === "true"
   ? require("./utils/operations/traffic").meter()
   : null;
-if (shopMetrics) app.use(["/api/products", "/api/brands"],
+if (shopMetrics) app.use(["/api/products", "/api/brands", "/api/promotions"],
   (req, res, next) => speed.isProbe(req) ? next() : shopMetrics.observe(req, res, next));
 app.use("/api/products", productRoutes);
 if (process.env.PARTNER_IMPORT_ENABLED === "true") {
@@ -197,6 +197,8 @@ app.use(
 
 app.use("/api/cart-addons", cartAddonRoutes);
 app.use("/api/marketing", marketingRoutes);
+app.use("/api/promotions", require("./routes/promotionArtwork"));
+app.use("/api/promotions", require("./routes/brandPromotions"));
 
 app.use((req, res) => {
   res.status(404).json({
@@ -363,6 +365,7 @@ async function boot() {
   await initializeIndexes([
     require("./models/Address"),
     ...Object.values(require("./models/ShoppingReminder")),
+    ...Object.values(require("./models/BrandPromotion")),
     ...Object.values(require("./models/Communication")),
     ...Object.values(require("./models/NativeNotification")),
     Brand,
