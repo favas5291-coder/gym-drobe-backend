@@ -91,3 +91,9 @@ test("public output excludes administration, analytics and product allowlists", 
     assert.equal(Object.hasOwn(payload, key), false);
   }
 });
+
+test("category slots need a target and legitimate product names can contain Off", () => {
+  const row = { ...fixture({ placements: ["category"], headline: "Off Duty Hoodie" }), state: "draft" };
+  assert.throws(() => transition(row, "publish", start));
+  assert.equal(transition({ ...row, category: "Hoodies" }, "publish", start), "published");
+});
