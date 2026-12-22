@@ -198,6 +198,7 @@ app.use(
 app.use("/api/cart-addons", cartAddonRoutes);
 app.use("/api/marketing", marketingRoutes);
 app.use("/api/promotions", require("./routes/promotionArtwork"));
+app.use("/api/promotions", require("./routes/promotionPartners"));
 app.use("/api/promotions", require("./routes/brandPromotions"));
 
 app.use((req, res) => {
@@ -366,6 +367,7 @@ async function boot() {
     require("./models/Address"),
     ...Object.values(require("./models/ShoppingReminder")),
     ...Object.values(require("./models/BrandPromotion")),
+    require("./models/PromotionPartner"),
     ...Object.values(require("./models/Communication")),
     ...Object.values(require("./models/NativeNotification")),
     Brand,
