@@ -81,10 +81,11 @@ function transition(row, action, now = new Date()) {
   if (action === "pause") return "paused";
   if (action === "end") return "ended";
   check(row.headline && row.cta && row.placements.length, "Add a headline, button and placement.");
+  check(!row.placements.includes("category") || row.category, "Choose a category for category placement.");
   check(row.startsAt && row.endsAt && row.endsAt > row.startsAt && row.endsAt > now,
     "Set a valid campaign period ending in the future.");
   // Campaign copy is not a coupon. Price claims need a verified offer source.
-  check(!/(?:%|₹|\b(?:rs\.?|inr|percent|off|cashback|free gift|coupon)\b)/i
+  check(!/(?:%|₹|\d+\s+off\b|\b(?:rs\.?|inr|percent|cashback|free gift|coupon)\b)/i
     .test([row.headline, row.description, row.cta].join(" ")),
     "Use editorial copy. Product cards display the current verified prices and savings.");
   return "published";
